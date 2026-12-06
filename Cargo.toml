@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+resolver = "2"
+members = [
+    "crates/acdcr-jcs",
+    "crates/acdcr-evidence",
+    "crates/acdcr-verify",
+    "crates/acdcr-broker",
+    "crates/acdcr-ref-agent",
+    "crates/acdcr-supervisor",
+    "crates/acdcr-detector",
+    "crates/acdcr-recovery-verifier",
+]
+
+[workspace.package]
+version = "0.1.0-draft"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/acdcr/acdcr"
+
+[workspace.dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+hex = "0.4"
+libc = "0.2"
+sha2 = "0.10"
+unicode-normalization = "0.1"

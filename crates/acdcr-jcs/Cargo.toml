@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-jcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Normative Restricted RFC 8785 JCS parser, validator, and canonicalizer for ACDCR v0.1-draft"
+
+[dependencies]
+unicode-normalization.workspace = true

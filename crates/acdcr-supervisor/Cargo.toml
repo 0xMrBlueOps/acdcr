@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux OS Execution Supervisor: parent cgroup v2 freezer, netns isolation, seccomp deny-by-default, and fail-closed startup self-test"
+
+[dependencies]
+acdcr-evidence = { path = "../acdcr-evidence" }
+acdcr-jcs = { path = "../acdcr-jcs" }
+hex.workspace = true
+libc.workspace = true
+sha2.workspace = true

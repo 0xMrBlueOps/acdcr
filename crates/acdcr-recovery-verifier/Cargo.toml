@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-recovery-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-band Monotonic Containment Controller and Separate-Process Independent Recovery Verifier"
+
+[[bin]]
+name = "acdcr-recovery-verifier"
+path = "src/main.rs"
+
+[dependencies]
+acdcr-broker = { path = "../acdcr-broker" }
+acdcr-evidence = { path = "../acdcr-evidence" }
+acdcr-jcs = { path = "../acdcr-jcs" }
+acdcr-supervisor = { path = "../acdcr-supervisor" }
+hex.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+acdcr-detector = { path = "../acdcr-detector" }
+acdcr-ref-agent = { path = "../acdcr-ref-agent" }

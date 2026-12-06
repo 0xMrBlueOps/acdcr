@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-evidence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Normative SHA-256 hash-chain, trust-domain Ed25519 verification, and anchor/recovery invariants for ACDCR v0.1-draft"
+
+[dependencies]
+acdcr-jcs = { path = "../acdcr-jcs" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+sha2.workspace = true

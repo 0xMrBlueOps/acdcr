@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-ref-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dependency-free deterministic zero-adapter reference agent for ACDCR conformance"
+
+[dependencies]
+acdcr-broker = { path = "../acdcr-broker" }
+acdcr-evidence = { path = "../acdcr-evidence" }
