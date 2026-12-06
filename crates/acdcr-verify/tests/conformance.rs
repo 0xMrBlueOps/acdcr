@@ -70,3 +70,48 @@ fn passes_entire_v0_1_conformance_corpus() {
         });
     }
 }
+
+#[test]
+fn bounded_file_ingestion_rejects_128mib_sparse_manifest_with_exit_10() {
+    let bin = env!("CARGO_BIN_EXE_acdcr-verify");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pos01 = manifest_dir
+        .join("../../../acdcr-spec/conformance/v0.1/bundles/pos-01-nominal-run")
+        .canonicalize()
+        .expect("pos-01 exists");
+
+    let tmp_bundle = std::env::temp_dir().join("acdcr-stage1-128mib-sparse-test");
+    let _ = fs::remove_dir_all(&tmp_bundle);
+    fs::create_dir_all(&tmp_bundle).unwrap();
+    for fname in ["events.jcs.ndjson", "chain_head.jcs.json", "trust_store.jcs.json"] {
+        fs::copy(pos01.join(fname), tmp_bundle.join(fname)).unwrap();
+    }
+    // Create a 128 MiB sparse file as manifest.jcs.json
+    let giant_manifest = fs::File::create(tmp_bundle.join("manifest.jcs.json")).unwrap();
+    giant_manifest.set_len(128 * 1024 * 1024).unwrap();
+    drop(giant_manifest);
+
+    let start = std::time::Instant::now();
+    let out = Command::new(bin)
+        .arg("--bundle")
+        .arg(&tmp_bundle)
+        .arg("--trust-store")
+        .arg(tmp_bundle.join("trust_store.jcs.json"))
+        .arg("--json")
+        .output()
+        .expect("invoke acdcr-verify on 128 MiB file");
+    let elapsed_ms = start.elapsed().as_millis();
+    let _ = fs::remove_dir_all(&tmp_bundle);
+
+    assert_eq!(
+        out.status.code(),
+        Some(10),
+        "128 MiB oversized manifest MUST fail with Exit 10; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        elapsed_ms < 2000,
+        "Bounded LIMIT+1 read should reject 128 MiB file rapidly, took {elapsed_ms}ms"
+    );
+    parse_wire_canonical_doc(&out.stdout).expect("canonical --json error");
+}

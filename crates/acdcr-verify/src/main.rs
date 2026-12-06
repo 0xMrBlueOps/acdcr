@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `acdcr-verify` — Standalone zero-network offline verifier CLI (`ACDCR-SPEC-03`).
+//! `acdcr-verify` — Standalone zero-network offline verifier CLI (`ACDCR-SPEC-03` `v0.1-draft+a1`).
 
 use acdcr_evidence::{verify_bundle_inputs, BundleRawInputs, ExitCode, VerifyError};
-use acdcr_jcs::{to_canonical_bytes, JcsValue};
+use acdcr_jcs::{
+    to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES,
+};
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process;
 
 struct CliArgs {
@@ -43,7 +46,10 @@ fn parse_cli() -> Result<CliArgs, (VerifyError, bool)> {
                 i += 1;
                 if i >= args.len() {
                     return Err((
-                        VerifyError::new(ExitCode::CliUsageError, "missing value for --trust-store"),
+                        VerifyError::new(
+                            ExitCode::CliUsageError,
+                            "missing value for --trust-store",
+                        ),
                         json_flag_present,
                     ));
                 }
@@ -134,8 +140,33 @@ fn emit_error_and_exit(err: VerifyError, json_output: bool) -> ! {
     process::exit(exit_code);
 }
 
+/// Bounded `LIMIT + 1` file ingestion (`SPEC-JCS-017`): opens `path` (returning `missing_code` on
+/// open/stat error) and reads at most `max_bytes + 1` bytes so oversized files on disk are
+/// rejected in Phase B (`Exit 10`) without unbounded heap allocation.
+fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    missing_code: ExitCode,
+    label: &str,
+) -> Result<Vec<u8>, VerifyError> {
+    let file = File::open(path).map_err(|_| {
+        VerifyError::new(missing_code, format!("unreadable {label}: {}", path.display()))
+    })?;
+    let cap = file
+        .metadata()
+        .map(|m| (m.len() as usize).min(max_bytes + 1))
+        .unwrap_or(4096);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| {
+            VerifyError::new(missing_code, format!("read error on {label}: {}", path.display()))
+        })?;
+    Ok(buf)
+}
+
 fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError> {
-    // Phase A: Required file presence (SPEC-CLI-003)
+    // Phase A: Required file presence & bounded open (`SPEC-CLI-003` + `SPEC-JCS-017`)
     if !cli.bundle_dir.is_dir() {
         return Err(VerifyError::new(
             ExitCode::CliUsageError,
@@ -145,44 +176,41 @@ fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError>
     let manifest_path = cli.bundle_dir.join("manifest.jcs.json");
     let events_path = cli.bundle_dir.join("events.jcs.ndjson");
 
-    let trust_store_bytes = fs::read(&cli.trust_store_path).map_err(|_| {
-        VerifyError::new(
-            ExitCode::CliUsageError,
-            format!("unreadable --trust-store: {}", cli.trust_store_path.display()),
-        )
-    })?;
-    let manifest_bytes = fs::read(&manifest_path).map_err(|_| {
-        VerifyError::new(
-            ExitCode::CliUsageError,
-            format!("unreadable manifest.jcs.json: {}", manifest_path.display()),
-        )
-    })?;
-    let events_bytes = fs::read(&events_path).map_err(|_| {
-        VerifyError::new(
-            ExitCode::CliUsageError,
-            format!("unreadable events.jcs.ndjson: {}", events_path.display()),
-        )
-    })?;
+    let trust_store_bytes = read_bounded_file(
+        &cli.trust_store_path,
+        MAX_ENCODED_DOC_BYTES,
+        ExitCode::CliUsageError,
+        "--trust-store",
+    )?;
+    let manifest_bytes = read_bounded_file(
+        &manifest_path,
+        MAX_ENCODED_DOC_BYTES,
+        ExitCode::CliUsageError,
+        "manifest.jcs.json",
+    )?;
+    let events_bytes = read_bounded_file(
+        &events_path,
+        MAX_ENCODED_NDJSON_BYTES,
+        ExitCode::CliUsageError,
+        "events.jcs.ndjson",
+    )?;
 
     let attestation_bytes = if let Some(ref explicit_att) = cli.attestation_path {
-        Some(fs::read(explicit_att).map_err(|_| {
-            VerifyError::new(
-                ExitCode::CliUsageError,
-                format!("unreadable --attestation: {}", explicit_att.display()),
-            )
-        })?)
+        Some(read_bounded_file(
+            explicit_att,
+            MAX_ENCODED_DOC_BYTES,
+            ExitCode::CliUsageError,
+            "--attestation",
+        )?)
     } else {
         let default_att = cli.bundle_dir.join("recovery_attestation.jcs.json");
         if default_att.exists() {
-            Some(fs::read(&default_att).map_err(|_| {
-                VerifyError::new(
-                    ExitCode::CliUsageError,
-                    format!(
-                        "unreadable recovery_attestation.jcs.json: {}",
-                        default_att.display()
-                    ),
-                )
-            })?)
+            Some(read_bounded_file(
+                &default_att,
+                MAX_ENCODED_DOC_BYTES,
+                ExitCode::CliUsageError,
+                "recovery_attestation.jcs.json",
+            )?)
         } else {
             None
         }
@@ -192,15 +220,12 @@ fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError>
         .anchor_path
         .clone()
         .unwrap_or_else(|| cli.bundle_dir.join("chain_head.jcs.json"));
-    let anchor_bytes = fs::read(&effective_anchor_path).map_err(|_| {
-        VerifyError::new(
-            ExitCode::AnchorOrAttestationMismatch,
-            format!(
-                "missing or unreadable chain-head anchor: {}",
-                effective_anchor_path.display()
-            ),
-        )
-    })?;
+    let anchor_bytes = read_bounded_file(
+        &effective_anchor_path,
+        MAX_ENCODED_DOC_BYTES,
+        ExitCode::AnchorOrAttestationMismatch,
+        "chain-head anchor",
+    )?;
 
     verify_bundle_inputs(&BundleRawInputs {
         trust_store_bytes: &trust_store_bytes,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Normative Restricted RFC 8785 JCS (`ACDCR-SPEC-01`) parser, validator, and canonicalizer.
+//! Normative Restricted RFC 8785 JCS (`ACDCR-SPEC-01` `v0.1-draft+a1` / `RFC-0001`)
+//! iterative non-recursive parser, resource-bound validator, and iterative canonicalizer.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -7,7 +8,23 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
 pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
-const MAX_NESTING_DEPTH: usize = 64;
+
+/// `SPEC-JCS-011`: Maximum container nesting depth (`[` and `{`, inclusive of empty containers).
+pub const MAX_CONTAINER_DEPTH: usize = 64;
+/// `SPEC-JCS-012`: Maximum raw encoded bytes for a standalone `.jcs.json` document or single `.ndjson` line.
+pub const MAX_ENCODED_DOC_BYTES: usize = 1_048_576;
+/// `SPEC-JCS-012`: Maximum raw encoded bytes for an entire `.ndjson` stream (`64 MiB`).
+pub const MAX_ENCODED_NDJSON_BYTES: usize = 67_108_864;
+/// `SPEC-JCS-012`: Maximum number of record lines in an `.ndjson` stream.
+pub const MAX_NDJSON_RECORDS: usize = 65_536;
+/// `SPEC-JCS-013`: Maximum decoded UTF-8 byte length for any string value or object member key (`64 KiB`).
+pub const MAX_STRING_UTF8_BYTES: usize = 65_536;
+/// `SPEC-JCS-014`: Maximum direct key-value pairs per JSON Object.
+pub const MAX_OBJECT_MEMBERS: usize = 1_024;
+/// `SPEC-JCS-015`: Maximum direct elements per JSON Array.
+pub const MAX_ARRAY_ELEMENTS: usize = 4_096;
+/// `SPEC-JCS-016`: Maximum total JSON value nodes per document or `.ndjson` record line.
+pub const MAX_TOTAL_NODES: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JcsValue {
@@ -69,6 +86,13 @@ pub enum JcsError {
     UnexpectedByte(usize, u8),
     TrailingBytes(usize),
     MaxDepthExceeded,
+    MaxDocumentBytesExceeded,
+    MaxNdjsonStreamBytesExceeded,
+    MaxNdjsonRecordsExceeded,
+    MaxStringBytesExceeded,
+    MaxObjectMembersExceeded,
+    MaxArrayElementsExceeded,
+    MaxTotalNodesExceeded,
     ControlCharInString(usize),
     InvalidEscape(usize),
     LoneSurrogate(usize),
@@ -91,7 +115,14 @@ impl fmt::Display for JcsError {
             JcsError::UnexpectedEof => write!(f, "unexpected end of JSON input"),
             JcsError::UnexpectedByte(pos, b) => write!(f, "unexpected byte 0x{b:02x} at offset {pos}"),
             JcsError::TrailingBytes(pos) => write!(f, "trailing bytes at offset {pos} (SPEC-JCS-009/010)"),
-            JcsError::MaxDepthExceeded => write!(f, "maximum JSON nesting depth exceeded"),
+            JcsError::MaxDepthExceeded => write!(f, "container nesting depth exceeds {MAX_CONTAINER_DEPTH} (SPEC-JCS-011)"),
+            JcsError::MaxDocumentBytesExceeded => write!(f, "encoded document/line exceeds {MAX_ENCODED_DOC_BYTES} bytes (SPEC-JCS-012)"),
+            JcsError::MaxNdjsonStreamBytesExceeded => write!(f, "encoded NDJSON stream exceeds {MAX_ENCODED_NDJSON_BYTES} bytes (SPEC-JCS-012)"),
+            JcsError::MaxNdjsonRecordsExceeded => write!(f, "NDJSON record count exceeds {MAX_NDJSON_RECORDS} (SPEC-JCS-012)"),
+            JcsError::MaxStringBytesExceeded => write!(f, "decoded string/key exceeds {MAX_STRING_UTF8_BYTES} UTF-8 bytes (SPEC-JCS-013)"),
+            JcsError::MaxObjectMembersExceeded => write!(f, "object member count exceeds {MAX_OBJECT_MEMBERS} (SPEC-JCS-014)"),
+            JcsError::MaxArrayElementsExceeded => write!(f, "array element count exceeds {MAX_ARRAY_ELEMENTS} (SPEC-JCS-015)"),
+            JcsError::MaxTotalNodesExceeded => write!(f, "total AST value nodes exceed {MAX_TOTAL_NODES} (SPEC-JCS-016)"),
             JcsError::ControlCharInString(pos) => write!(f, "unescaped control character in string at offset {pos}"),
             JcsError::InvalidEscape(pos) => write!(f, "invalid string escape sequence at offset {pos}"),
             JcsError::LoneSurrogate(pos) => write!(f, "unpaired UTF-16 surrogate escape at offset {pos} (SPEC-JCS-001)"),
@@ -118,20 +149,23 @@ pub fn cmp_utf16_code_units(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Parses a Restricted-JCS value (allowing JSON whitespace during general parse; use
-/// `parse_wire_canonical_doc` when enforcing wire-canonical byte identity per `SPEC-JCS-010`).
+/// Parses a Restricted-JCS value iteratively (`SPEC-JCS-017`), enforcing `SPEC-JCS-001..016`.
 pub fn parse_restricted_jcs(raw_bytes: &[u8]) -> Result<JcsValue, JcsError> {
+    if raw_bytes.len() > MAX_ENCODED_DOC_BYTES {
+        return Err(JcsError::MaxDocumentBytesExceeded);
+    }
     if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(JcsError::Utf8BomProhibited);
     }
     let text = std::str::from_utf8(raw_bytes).map_err(|_| JcsError::InvalidUtf8)?;
-    let mut parser = Parser {
+    let mut parser = IterativeParser {
         bytes: text.as_bytes(),
         text,
         pos: 0,
+        total_nodes: 0,
     };
     parser.skip_ws();
-    let val = parser.parse_value(0)?;
+    let val = parser.parse_document_iterative()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(JcsError::TrailingBytes(parser.pos));
@@ -139,9 +173,12 @@ pub fn parse_restricted_jcs(raw_bytes: &[u8]) -> Result<JcsValue, JcsError> {
     Ok(val)
 }
 
-/// Enforces `SPEC-JCS-001` through `SPEC-JCS-010` on a standalone `.jcs.json` file
-/// (allowing at most one optional trailing LF `0x0A` at end-of-file).
+/// Enforces `SPEC-JCS-001` through `SPEC-JCS-017` on a standalone `.jcs.json` file
+/// (checking `raw_bytes.len() <= MAX_ENCODED_DOC_BYTES` prior to stripping optional trailing LF).
 pub fn parse_wire_canonical_doc(raw_bytes: &[u8]) -> Result<JcsValue, JcsError> {
+    if raw_bytes.len() > MAX_ENCODED_DOC_BYTES {
+        return Err(JcsError::MaxDocumentBytesExceeded);
+    }
     if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(JcsError::Utf8BomProhibited);
     }
@@ -157,25 +194,31 @@ pub fn parse_wire_canonical_doc(raw_bytes: &[u8]) -> Result<JcsValue, JcsError> 
     Ok(val)
 }
 
-/// Enforces `SPEC-JCS-001` through `SPEC-JCS-010` line-by-line on an `.ndjson` stream.
-/// Returns `Ok(vec![])` if `raw_bytes` is completely empty (`0` bytes) so callers can classify
-/// empty event logs under `SPEC-CHAIN-002` (`Exit 12`).
+/// Enforces `SPEC-JCS-001` through `SPEC-JCS-017` line-by-line on an `.ndjson` stream.
 pub fn parse_wire_canonical_ndjson(raw_bytes: &[u8]) -> Result<Vec<JcsValue>, JcsError> {
+    if raw_bytes.len() > MAX_ENCODED_NDJSON_BYTES {
+        return Err(JcsError::MaxNdjsonStreamBytesExceeded);
+    }
     if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(JcsError::Utf8BomProhibited);
     }
     if raw_bytes.is_empty() {
         return Ok(Vec::new());
     }
-    // Single bare LF is an empty line, which is prohibited.
     if raw_bytes == b"\n" {
         return Err(JcsError::EmptyNdjsonLine);
     }
     let body = raw_bytes.strip_suffix(b"\n").unwrap_or(raw_bytes);
     let mut out = Vec::new();
     for line in body.split(|&b| b == b'\n') {
+        if out.len() >= MAX_NDJSON_RECORDS {
+            return Err(JcsError::MaxNdjsonRecordsExceeded);
+        }
         if line.is_empty() || line.ends_with(b"\r") {
             return Err(JcsError::EmptyNdjsonLine);
+        }
+        if line.len() > MAX_ENCODED_DOC_BYTES {
+            return Err(JcsError::MaxDocumentBytesExceeded);
         }
         let val = parse_restricted_jcs(line)?;
         let canonical = to_canonical_bytes(&val)?;
@@ -187,59 +230,100 @@ pub fn parse_wire_canonical_ndjson(raw_bytes: &[u8]) -> Result<Vec<JcsValue>, Jc
     Ok(out)
 }
 
-/// Serializes a `JcsValue` into canonical Restricted-JCS UTF-8 bytes (`SPEC-JCS-007..009`).
-pub fn to_canonical_bytes(val: &JcsValue) -> Result<Vec<u8>, JcsError> {
-    let mut out = Vec::with_capacity(128);
-    write_canonical_into(val, &mut out)?;
-    Ok(out)
+enum SerStep<'a> {
+    Value(&'a JcsValue, usize),
+    RawByte(u8),
+    ObjectKey(&'a str),
 }
 
-fn write_canonical_into(val: &JcsValue, out: &mut Vec<u8>) -> Result<(), JcsError> {
-    match val {
-        JcsValue::Null => out.extend_from_slice(b"null"),
-        JcsValue::Bool(true) => out.extend_from_slice(b"true"),
-        JcsValue::Bool(false) => out.extend_from_slice(b"false"),
-        JcsValue::Integer(n) => {
-            if *n < MIN_SAFE_INT || *n > MAX_SAFE_INT {
-                return Err(JcsError::IntegerOutOfSafeRange);
-            }
-            out.extend_from_slice(n.to_string().as_bytes());
-        }
-        JcsValue::String(s) => {
-            if !is_strict_nfc(s) {
-                return Err(JcsError::NonNfcString);
-            }
-            write_escaped_string(s, out);
-        }
-        JcsValue::Array(items) => {
-            out.push(b'[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
+/// Serializes a `JcsValue` into canonical Restricted-JCS UTF-8 bytes iteratively (`SPEC-JCS-017`),
+/// enforcing `SPEC-JCS-004`, `005`, `007..009`, and `011..016`.
+pub fn to_canonical_bytes(root: &JcsValue) -> Result<Vec<u8>, JcsError> {
+    let mut out = Vec::with_capacity(128);
+    let mut stack: Vec<SerStep<'_>> = Vec::with_capacity(MAX_CONTAINER_DEPTH * 2 + 4);
+    let mut total_nodes: usize = 0;
+
+    stack.push(SerStep::Value(root, 0));
+
+    while let Some(step) = stack.pop() {
+        match step {
+            SerStep::RawByte(b) => out.push(b),
+            SerStep::ObjectKey(k) => {
+                if k.len() > MAX_STRING_UTF8_BYTES {
+                    return Err(JcsError::MaxStringBytesExceeded);
                 }
-                write_canonical_into(item, out)?;
-            }
-            out.push(b']');
-        }
-        JcsValue::Object(entries) => {
-            let mut sorted_refs: Vec<&(String, JcsValue)> = entries.iter().collect();
-            sorted_refs.sort_by(|(ka, _), (kb, _)| cmp_utf16_code_units(ka, kb));
-            out.push(b'{');
-            for (idx, (k, v)) in sorted_refs.iter().enumerate() {
                 if !is_strict_nfc(k) {
                     return Err(JcsError::NonNfcObjectKey);
                 }
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_escaped_string(k, out);
+                write_escaped_string(k, &mut out);
                 out.push(b':');
-                write_canonical_into(v, out)?;
             }
-            out.push(b'}');
+            SerStep::Value(val, depth) => {
+                total_nodes += 1;
+                if total_nodes > MAX_TOTAL_NODES {
+                    return Err(JcsError::MaxTotalNodesExceeded);
+                }
+                match val {
+                    JcsValue::Null => out.extend_from_slice(b"null"),
+                    JcsValue::Bool(true) => out.extend_from_slice(b"true"),
+                    JcsValue::Bool(false) => out.extend_from_slice(b"false"),
+                    JcsValue::Integer(n) => {
+                        if *n < MIN_SAFE_INT || *n > MAX_SAFE_INT {
+                            return Err(JcsError::IntegerOutOfSafeRange);
+                        }
+                        out.extend_from_slice(n.to_string().as_bytes());
+                    }
+                    JcsValue::String(s) => {
+                        if s.len() > MAX_STRING_UTF8_BYTES {
+                            return Err(JcsError::MaxStringBytesExceeded);
+                        }
+                        if !is_strict_nfc(s) {
+                            return Err(JcsError::NonNfcString);
+                        }
+                        write_escaped_string(s, &mut out);
+                    }
+                    JcsValue::Array(items) => {
+                        let next_depth = depth + 1;
+                        if next_depth > MAX_CONTAINER_DEPTH {
+                            return Err(JcsError::MaxDepthExceeded);
+                        }
+                        if items.len() > MAX_ARRAY_ELEMENTS {
+                            return Err(JcsError::MaxArrayElementsExceeded);
+                        }
+                        out.push(b'[');
+                        stack.push(SerStep::RawByte(b']'));
+                        for (idx, item) in items.iter().enumerate().rev() {
+                            stack.push(SerStep::Value(item, next_depth));
+                            if idx > 0 {
+                                stack.push(SerStep::RawByte(b','));
+                            }
+                        }
+                    }
+                    JcsValue::Object(entries) => {
+                        let next_depth = depth + 1;
+                        if next_depth > MAX_CONTAINER_DEPTH {
+                            return Err(JcsError::MaxDepthExceeded);
+                        }
+                        if entries.len() > MAX_OBJECT_MEMBERS {
+                            return Err(JcsError::MaxObjectMembersExceeded);
+                        }
+                        let mut sorted_refs: Vec<&(String, JcsValue)> = entries.iter().collect();
+                        sorted_refs.sort_by(|(ka, _), (kb, _)| cmp_utf16_code_units(ka, kb));
+                        out.push(b'{');
+                        stack.push(SerStep::RawByte(b'}'));
+                        for (idx, (k, v)) in sorted_refs.into_iter().enumerate().rev() {
+                            stack.push(SerStep::Value(v, next_depth));
+                            stack.push(SerStep::ObjectKey(k));
+                            if idx > 0 {
+                                stack.push(SerStep::RawByte(b','));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn write_escaped_string(s: &str, out: &mut Vec<u8>) {
@@ -274,13 +358,40 @@ fn write_escaped_string(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-struct Parser<'a> {
+enum ContainerFrame {
+    Array {
+        items: Vec<JcsValue>,
+    },
+    Object {
+        entries: Vec<(String, JcsValue)>,
+        seen_keys: HashSet<String>,
+        pending_key: String,
+    },
+}
+
+enum ParseState {
+    ExpectValue,
+    AfterValue(JcsValue),
+}
+
+struct IterativeParser<'a> {
     bytes: &'a [u8],
     text: &'a str,
     pos: usize,
+    total_nodes: usize,
 }
 
-impl<'a> Parser<'a> {
+impl<'a> IterativeParser<'a> {
+    #[inline]
+    fn bump_node(&mut self) -> Result<(), JcsError> {
+        self.total_nodes += 1;
+        if self.total_nodes > MAX_TOTAL_NODES {
+            Err(JcsError::MaxTotalNodesExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
@@ -294,27 +405,168 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(JcsError::MaxDepthExceeded);
+    fn parse_object_member_header(
+        &mut self,
+        seen_keys: &mut HashSet<String>,
+    ) -> Result<String, JcsError> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            let b = self.peek().ok_or(JcsError::UnexpectedEof)?;
+            return Err(JcsError::UnexpectedByte(self.pos, b));
         }
-        let b = self.peek().ok_or(JcsError::UnexpectedEof)?;
-        match b {
-            b'n' => self.parse_literal(b"null", JcsValue::Null),
-            b't' => self.parse_literal(b"true", JcsValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JcsValue::Bool(false)),
-            b'"' => {
-                let s = self.parse_string()?;
-                if !is_strict_nfc(&s) {
-                    return Err(JcsError::NonNfcString);
-                }
-                Ok(JcsValue::String(s))
+        let key = self.parse_string_bounded(true)?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(JcsError::DuplicateObjectKey(key));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b':') => {
+                self.pos += 1;
+                Ok(key)
             }
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_integer(),
-            b'+' | b'.' | b'I' | b'N' => Err(JcsError::FloatOrInvalidNumber(self.pos)),
-            other => Err(JcsError::UnexpectedByte(self.pos, other)),
+            Some(other) => Err(JcsError::UnexpectedByte(self.pos, other)),
+            None => Err(JcsError::UnexpectedEof),
+        }
+    }
+
+    /// 100% iterative state machine (`SPEC-JCS-017`): zero call-stack recursion.
+    fn parse_document_iterative(&mut self) -> Result<JcsValue, JcsError> {
+        let mut stack: Vec<ContainerFrame> = Vec::with_capacity(MAX_CONTAINER_DEPTH);
+        let mut state = ParseState::ExpectValue;
+
+        loop {
+            match state {
+                ParseState::ExpectValue => {
+                    self.skip_ws();
+                    let b = self.peek().ok_or(JcsError::UnexpectedEof)?;
+                    match b {
+                        b'[' => {
+                            if stack.len() + 1 > MAX_CONTAINER_DEPTH {
+                                return Err(JcsError::MaxDepthExceeded);
+                            }
+                            self.bump_node()?;
+                            self.pos += 1; // consume '['
+                            self.skip_ws();
+                            if self.peek() == Some(b']') {
+                                self.pos += 1;
+                                state = ParseState::AfterValue(JcsValue::Array(Vec::new()));
+                            } else {
+                                stack.push(ContainerFrame::Array { items: Vec::new() });
+                                state = ParseState::ExpectValue;
+                            }
+                        }
+                        b'{' => {
+                            if stack.len() + 1 > MAX_CONTAINER_DEPTH {
+                                return Err(JcsError::MaxDepthExceeded);
+                            }
+                            self.bump_node()?;
+                            self.pos += 1; // consume '{'
+                            self.skip_ws();
+                            if self.peek() == Some(b'}') {
+                                self.pos += 1;
+                                state = ParseState::AfterValue(JcsValue::Object(Vec::new()));
+                            } else {
+                                let mut seen_keys = HashSet::new();
+                                let first_key = self.parse_object_member_header(&mut seen_keys)?;
+                                stack.push(ContainerFrame::Object {
+                                    entries: Vec::new(),
+                                    seen_keys,
+                                    pending_key: first_key,
+                                });
+                                state = ParseState::ExpectValue;
+                            }
+                        }
+                        b'n' => {
+                            self.bump_node()?;
+                            let v = self.parse_literal(b"null", JcsValue::Null)?;
+                            state = ParseState::AfterValue(v);
+                        }
+                        b't' => {
+                            self.bump_node()?;
+                            let v = self.parse_literal(b"true", JcsValue::Bool(true))?;
+                            state = ParseState::AfterValue(v);
+                        }
+                        b'f' => {
+                            self.bump_node()?;
+                            let v = self.parse_literal(b"false", JcsValue::Bool(false))?;
+                            state = ParseState::AfterValue(v);
+                        }
+                        b'"' => {
+                            self.bump_node()?;
+                            let s = self.parse_string_bounded(false)?;
+                            state = ParseState::AfterValue(JcsValue::String(s));
+                        }
+                        b'-' | b'0'..=b'9' => {
+                            self.bump_node()?;
+                            let v = self.parse_integer()?;
+                            state = ParseState::AfterValue(v);
+                        }
+                        b'+' | b'.' | b'I' | b'N' => {
+                            return Err(JcsError::FloatOrInvalidNumber(self.pos));
+                        }
+                        other => return Err(JcsError::UnexpectedByte(self.pos, other)),
+                    }
+                }
+                ParseState::AfterValue(val) => match stack.pop() {
+                    None => return Ok(val),
+                    Some(ContainerFrame::Array { mut items }) => {
+                        if items.len() >= MAX_ARRAY_ELEMENTS {
+                            return Err(JcsError::MaxArrayElementsExceeded);
+                        }
+                        items.push(val);
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => {
+                                if items.len() >= MAX_ARRAY_ELEMENTS {
+                                    return Err(JcsError::MaxArrayElementsExceeded);
+                                }
+                                self.pos += 1;
+                                stack.push(ContainerFrame::Array { items });
+                                state = ParseState::ExpectValue;
+                            }
+                            Some(b']') => {
+                                self.pos += 1;
+                                state = ParseState::AfterValue(JcsValue::Array(items));
+                            }
+                            Some(other) => return Err(JcsError::UnexpectedByte(self.pos, other)),
+                            None => return Err(JcsError::UnexpectedEof),
+                        }
+                    }
+                    Some(ContainerFrame::Object {
+                        mut entries,
+                        mut seen_keys,
+                        pending_key,
+                    }) => {
+                        if entries.len() >= MAX_OBJECT_MEMBERS {
+                            return Err(JcsError::MaxObjectMembersExceeded);
+                        }
+                        entries.push((pending_key, val));
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => {
+                                if entries.len() >= MAX_OBJECT_MEMBERS {
+                                    return Err(JcsError::MaxObjectMembersExceeded);
+                                }
+                                self.pos += 1;
+                                let next_key = self.parse_object_member_header(&mut seen_keys)?;
+                                stack.push(ContainerFrame::Object {
+                                    entries,
+                                    seen_keys,
+                                    pending_key: next_key,
+                                });
+                                state = ParseState::ExpectValue;
+                            }
+                            Some(b'}') => {
+                                self.pos += 1;
+                                entries.sort_by(|(ka, _), (kb, _)| cmp_utf16_code_units(ka, kb));
+                                state = ParseState::AfterValue(JcsValue::Object(entries));
+                            }
+                            Some(other) => return Err(JcsError::UnexpectedByte(self.pos, other)),
+                            None => return Err(JcsError::UnexpectedEof),
+                        }
+                    }
+                },
+            }
         }
     }
 
@@ -333,7 +585,6 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let next = self.peek().ok_or(JcsError::UnexpectedEof)?;
             if next == b'0' {
-                // Check if -0.x or -0e vs -0 or -01
                 let after_zero = self.bytes.get(self.pos + 1).copied();
                 if matches!(after_zero, Some(b'.' | b'e' | b'E')) {
                     return Err(JcsError::FloatOrInvalidNumber(start));
@@ -380,6 +631,9 @@ impl<'a> Parser<'a> {
         }
 
         let token = &self.text[start..self.pos];
+        if token.len() > 20 {
+            return Err(JcsError::IntegerOutOfSafeRange);
+        }
         let parsed: i128 = token.parse().map_err(|_| JcsError::IntegerOutOfSafeRange)?;
         if parsed < (MIN_SAFE_INT as i128) || parsed > (MAX_SAFE_INT as i128) {
             return Err(JcsError::IntegerOutOfSafeRange);
@@ -406,7 +660,16 @@ impl<'a> Parser<'a> {
         Ok(val)
     }
 
-    fn parse_string(&mut self) -> Result<String, JcsError> {
+    #[inline]
+    fn push_bounded_char(out: &mut String, ch: char) -> Result<(), JcsError> {
+        if out.len() + ch.len_utf8() > MAX_STRING_UTF8_BYTES {
+            return Err(JcsError::MaxStringBytesExceeded);
+        }
+        out.push(ch);
+        Ok(())
+    }
+
+    fn parse_string_bounded(&mut self, is_key: bool) -> Result<String, JcsError> {
         if self.peek() != Some(b'"') {
             return Err(JcsError::UnexpectedByte(self.pos, self.bytes[self.pos]));
         }
@@ -416,6 +679,13 @@ impl<'a> Parser<'a> {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
+                if !is_strict_nfc(&out) {
+                    return Err(if is_key {
+                        JcsError::NonNfcObjectKey
+                    } else {
+                        JcsError::NonNfcString
+                    });
+                }
                 return Ok(out);
             }
             if b == b'\\' {
@@ -423,19 +693,18 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let esc = self.peek().ok_or(JcsError::UnexpectedEof)?;
                 self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                let decoded = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            // High surrogate must be followed immediately by \uDC00..\uDFFF
                             if self.pos + 2 > self.bytes.len()
                                 || self.bytes[self.pos] != b'\\'
                                 || self.bytes[self.pos + 1] != b'u'
@@ -450,109 +719,56 @@ impl<'a> Parser<'a> {
                             let scalar = 0x10000u32
                                 + (((code - 0xD800) as u32) << 10)
                                 + ((low - 0xDC00) as u32);
-                            let ch = char::from_u32(scalar).ok_or(JcsError::LoneSurrogate(esc_pos))?;
-                            out.push(ch);
+                            char::from_u32(scalar).ok_or(JcsError::LoneSurrogate(esc_pos))?
                         } else if (0xDC00..=0xDFFF).contains(&code) {
                             return Err(JcsError::LoneSurrogate(esc_pos));
                         } else {
-                            let ch = char::from_u32(code as u32).ok_or(JcsError::InvalidEscape(esc_pos))?;
-                            out.push(ch);
+                            char::from_u32(code as u32).ok_or(JcsError::InvalidEscape(esc_pos))?
                         }
                     }
                     _ => return Err(JcsError::InvalidEscape(esc_pos)),
-                }
+                };
+                Self::push_bounded_char(&mut out, decoded)?;
             } else if b < 0x20 {
                 return Err(JcsError::ControlCharInString(self.pos));
             } else {
-                // Valid UTF-8 scalar value from validated self.text
                 let ch = self.text[self.pos..].chars().next().ok_or(JcsError::InvalidUtf8)?;
-                out.push(ch);
+                Self::push_bounded_char(&mut out, ch)?;
                 self.pos += ch.len_utf8();
             }
         }
         Err(JcsError::UnexpectedEof)
     }
+}
 
-    fn parse_array(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(JcsError::MaxDepthExceeded);
-        }
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JcsValue::Array(items));
-        }
-        loop {
-            self.skip_ws();
-            let item = self.parse_value(depth)?;
-            items.push(item);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
+/// Iterative destructor helper so dropping deeply nested `JcsValue` trees never recurses on the call stack.
+impl Drop for JcsValue {
+    fn drop(&mut self) {
+        let mut stack: Vec<JcsValue> = Vec::new();
+        match self {
+            JcsValue::Array(items) if !items.is_empty() => {
+                stack.extend(std::mem::take(items));
+            }
+            JcsValue::Object(entries) if !entries.is_empty() => {
+                for (_, v) in std::mem::take(entries) {
+                    stack.push(v);
                 }
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
+            }
+            _ => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                JcsValue::Array(items) => {
+                    stack.extend(std::mem::take(items));
                 }
-                Some(other) => return Err(JcsError::UnexpectedByte(self.pos, other)),
-                None => return Err(JcsError::UnexpectedEof),
-            }
-        }
-        Ok(JcsValue::Array(items))
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JcsValue, JcsError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(JcsError::MaxDepthExceeded);
-        }
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut entries: Vec<(String, JcsValue)> = Vec::new();
-        let mut seen_keys: HashSet<String> = HashSet::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JcsValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                let b = self.peek().ok_or(JcsError::UnexpectedEof)?;
-                return Err(JcsError::UnexpectedByte(self.pos, b));
-            }
-            let key = self.parse_string()?;
-            if !is_strict_nfc(&key) {
-                return Err(JcsError::NonNfcObjectKey);
-            }
-            if !seen_keys.insert(key.clone()) {
-                return Err(JcsError::DuplicateObjectKey(key));
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b':') => self.pos += 1,
-                Some(other) => return Err(JcsError::UnexpectedByte(self.pos, other)),
-                None => return Err(JcsError::UnexpectedEof),
-            }
-            self.skip_ws();
-            let val = self.parse_value(depth)?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
+                JcsValue::Object(entries) => {
+                    for (_, v) in std::mem::take(entries) {
+                        stack.push(v);
+                    }
                 }
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(other) => return Err(JcsError::UnexpectedByte(self.pos, other)),
-                None => return Err(JcsError::UnexpectedEof),
+                _ => {}
             }
         }
-        entries.sort_by(|(ka, _), (kb, _)| cmp_utf16_code_units(ka, kb));
-        Ok(JcsValue::Object(entries))
     }
 }
 
