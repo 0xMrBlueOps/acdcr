@@ -104,6 +104,7 @@ pub enum JcsError {
     LeadingZeroProhibited(usize),
     IntegerOutOfSafeRange,
     EmptyNdjsonLine,
+    UnterminatedNdjsonRecord,
     WireNonCanonical,
 }
 
@@ -134,6 +135,7 @@ impl fmt::Display for JcsError {
             JcsError::LeadingZeroProhibited(pos) => write!(f, "leading zero in integer is prohibited at offset {pos} (SPEC-JCS-003)"),
             JcsError::IntegerOutOfSafeRange => write!(f, "integer outside safe range [-9007199254740991, 9007199254740991] (SPEC-JCS-004)"),
             JcsError::EmptyNdjsonLine => write!(f, "empty or CRLF line in NDJSON stream (SPEC-JCS-010)"),
+            JcsError::UnterminatedNdjsonRecord => write!(f, "non-empty NDJSON stream missing terminating 0x0A LF on final record (SPEC-JCS-010)"),
             JcsError::WireNonCanonical => write!(f, "stored document bytes deviate from canonical Restricted-JCS output (SPEC-JCS-010)"),
         }
     }
@@ -208,7 +210,10 @@ pub fn parse_wire_canonical_ndjson(raw_bytes: &[u8]) -> Result<Vec<JcsValue>, Jc
     if raw_bytes == b"\n" {
         return Err(JcsError::EmptyNdjsonLine);
     }
-    let body = raw_bytes.strip_suffix(b"\n").unwrap_or(raw_bytes);
+    if !raw_bytes.ends_with(b"\n") {
+        return Err(JcsError::UnterminatedNdjsonRecord);
+    }
+    let body = &raw_bytes[..raw_bytes.len() - 1];
     let mut out = Vec::new();
     for line in body.split(|&b| b == b'\n') {
         if out.len() >= MAX_NDJSON_RECORDS {

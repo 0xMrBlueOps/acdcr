@@ -13,3 +13,6 @@ path = "src/main.rs"
 [dependencies]
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

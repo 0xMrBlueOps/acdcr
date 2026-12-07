@@ -79,6 +79,7 @@ version = "0.1.0-draft"
 dependencies = [
  "acdcr-evidence",
  "acdcr-jcs",
+ "libc",
 ]
 
 [[package]]

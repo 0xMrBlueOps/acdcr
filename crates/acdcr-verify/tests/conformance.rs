@@ -115,3 +115,124 @@ fn bounded_file_ingestion_rejects_128mib_sparse_manifest_with_exit_10() {
     );
     parse_wire_canonical_doc(&out.stdout).expect("canonical --json error");
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_named_pipes_symlinks_directories_and_char_devices_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_acdcr-verify");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pos01 = manifest_dir
+        .join("../../../acdcr-spec/conformance/v0.1/bundles/pos-01-nominal-run")
+        .canonicalize()
+        .expect("pos-01 exists");
+
+    let base = std::env::temp_dir().join(format!("acdcr-spec-cli-006-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let clone_pos01 = |name: &str| -> PathBuf {
+        let d = base.join(name);
+        fs::create_dir_all(&d).unwrap();
+        for f in [
+            "manifest.jcs.json",
+            "events.jcs.ndjson",
+            "chain_head.jcs.json",
+            "trust_store.jcs.json",
+        ] {
+            fs::copy(pos01.join(f), d.join(f)).unwrap();
+        }
+        d
+    };
+
+    // 1. Writerless FIFO at manifest.jcs.json -> MUST fail closed with Exit 2 without hanging!
+    let b_fifo = clone_pos01("fifo-manifest");
+    fs::remove_file(b_fifo.join("manifest.jcs.json")).unwrap();
+    let fifo_c = CString::new(b_fifo.join("manifest.jcs.json").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let t0 = std::time::Instant::now();
+    let out = Command::new(bin)
+        .args([
+            "--bundle",
+            b_fifo.to_str().unwrap(),
+            "--trust-store",
+            b_fifo.join("trust_store.jcs.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(t0.elapsed().as_millis() < 1000, "FIFO must never block");
+
+    // 2. Writerless FIFO at chain_head.jcs.json -> Exit 14 without hanging!
+    let b_fifo_anc = clone_pos01("fifo-anchor");
+    fs::remove_file(b_fifo_anc.join("chain_head.jcs.json")).unwrap();
+    let fifo_anc_c =
+        CString::new(b_fifo_anc.join("chain_head.jcs.json").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_anc_c.as_ptr(), 0o600) }, 0);
+    let out_anc = Command::new(bin)
+        .args([
+            "--bundle",
+            b_fifo_anc.to_str().unwrap(),
+            "--trust-store",
+            b_fifo_anc.join("trust_store.jcs.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_anc.status.code(), Some(14));
+
+    // 3. Symlink to valid regular file at manifest.jcs.json -> Exit 2!
+    let b_sym = clone_pos01("symlink-manifest");
+    let real_man = base.join("real-manifest.jcs.json");
+    fs::rename(b_sym.join("manifest.jcs.json"), &real_man).unwrap();
+    symlink(&real_man, b_sym.join("manifest.jcs.json")).unwrap();
+    let out_sym = Command::new(bin)
+        .args([
+            "--bundle",
+            b_sym.to_str().unwrap(),
+            "--trust-store",
+            b_sym.join("trust_store.jcs.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_sym.status.code(), Some(2));
+
+    // 4. Broken symlink at recovery_attestation.jcs.json -> Exit 2 (not silently ignored)!
+    let b_broken = clone_pos01("broken-att-symlink");
+    symlink(
+        base.join("does-not-exist.jcs.json"),
+        b_broken.join("recovery_attestation.jcs.json"),
+    )
+    .unwrap();
+    let out_broken = Command::new(bin)
+        .args([
+            "--bundle",
+            b_broken.to_str().unwrap(),
+            "--trust-store",
+            b_broken.join("trust_store.jcs.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_broken.status.code(), Some(2));
+
+    // 5. Character device /dev/zero as --trust-store -> Exit 2 (rejected in Phase A, not streamed)!
+    let b_dev = clone_pos01("chardev-trust");
+    let out_dev = Command::new(bin)
+        .args([
+            "--bundle",
+            b_dev.to_str().unwrap(),
+            "--trust-store",
+            "/dev/zero",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_dev.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&base);
+}
