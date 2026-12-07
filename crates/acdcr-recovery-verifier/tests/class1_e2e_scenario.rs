@@ -23,13 +23,14 @@ use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
 use acdcr_evidence::{EventType, TrustDomain};
 use acdcr_jcs::{to_canonical_bytes, JcsValue};
 use acdcr_recovery_verifier::{
-    ContainmentController, ContentAddressedBaselineStore, MonotonicState,
+    verifying_key_from_hex, ContainmentController, ContentAddressedBaselineStore, MonotonicState,
 };
 use acdcr_ref_agent::run_zero_adapter_reference_agent;
 use acdcr_supervisor::OsSupervisor;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
@@ -113,6 +114,8 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     fs::write(&ruleset_path, &contract_bytes).unwrap();
     let contract = TaskProvenanceSinkContract::load_out_of_band_file(&ruleset_path).unwrap();
 
+    let containment_vk = verifying_key_from_hex(&containment_signer.public_key_hex()).unwrap();
+
     // 2. Initialize OS Supervisor with mandatory fail-closed startup self-test
     let supervisor = OsSupervisor::initialize_with_self_test(
         PathBuf::from("/sys/fs/cgroup/acdcr_supervisor_class1"),
@@ -123,6 +126,8 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             false,
         )
         .unwrap(),
+        "key-containment-01",
+        containment_vk,
     )
     .expect("Supervisor startup self-test must pass");
 
@@ -188,14 +193,36 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
         1796530000000,
     );
 
-    let state_ledger = work_root.join("oob-state/containment.ndjson");
-    // Verify missing state resolves fail-closed to FROZEN before initialization
+    let state_dir = work_root.join("oob-state");
+    // SPEC-CONT-002(1): Empty state_dir resolves to clean INIT
     assert_eq!(
-        ContainmentController::resolve_persisted_state_fail_closed(&state_ledger),
+        ContainmentController::resolve_persisted_state_fail_closed(
+            &state_dir,
+            "zero-adapter-ref-agent",
+            "key-containment-01",
+            &containment_vk,
+        ),
+        MonotonicState::Init
+    );
+    // SPEC-CONT-002(2): Registered temp state_dir with missing ledger/head resolves fail-closed to FROZEN
+    let partial_reg_dir = work_root.join("oob-state-partial-reg");
+    fs::create_dir_all(&partial_reg_dir).unwrap();
+    fs::write(
+        partial_reg_dir.join("agent_registration.jcs.json"),
+        b"{\"agent_id\":\"zero-adapter-ref-agent\",\"registered_at_unix_ms\":1796530000000,\"spec_version\":\"acdcr-spec/v0.1-draft\"}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ContainmentController::resolve_persisted_state_fail_closed(
+            &partial_reg_dir,
+            "zero-adapter-ref-agent",
+            "key-containment-01",
+            &containment_vk,
+        ),
         MonotonicState::Frozen
     );
 
-    let mut containment = ContainmentController::new(
+    let (mut containment, reconstructed) = ContainmentController::open_or_reconstruct(
         DomainSigner::from_custody_file(
             "key-containment-01",
             TrustDomain::ContainmentController,
@@ -203,8 +230,19 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             false,
         )
         .unwrap(),
-        state_ledger.clone(),
-    );
+        state_dir,
+        "zero-adapter-ref-agent",
+        "run-class1-001",
+        1796530000000,
+    )
+    .unwrap();
+    assert_eq!(reconstructed.state, MonotonicState::Init);
+    assert!(!reconstructed.quarantined);
+
+    broker
+        .hydrate_reconstructed_containment(containment.broker_hydration())
+        .unwrap();
+    containment.hydrate_supervisor(&supervisor).unwrap();
 
     let lease_1 = broker
         .issue_run_lease(
@@ -225,9 +263,23 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
         .snapshot_baseline(&workspace_state_file, pre_taint_seq)
         .unwrap();
 
-    // Spawn confined agent worker under OS Supervisor
+    // Mint signed SupervisorSpawnGrant after durable RUNNING commit and spawn confined agent worker
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let spawn_grant = containment
+        .mint_spawn_grant(
+            "zero-adapter-ref-agent",
+            "run-class1-001",
+            &lease_1,
+            "class1-agent-scope",
+            now_unix_ms,
+            now_unix_ms + 300_000,
+        )
+        .unwrap();
     let (_scope_dir, agent_pid, tamper_blocked) = supervisor
-        .spawn_confined_agent_worker("class1-agent-scope", true)
+        .spawn_confined_agent_worker("class1-agent-scope", &spawn_grant, true)
         .unwrap();
     assert_eq!(tamper_blocked, Some(true));
 
@@ -392,9 +444,9 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     )
     .unwrap();
 
-    // Advance TORN_DOWN -> RECOVERED
+    // Advance TORN_DOWN -> RECOVERED and release broker/supervisor quarantine
     containment
-        .advance_state(MonotonicState::Recovered, &mut log)
+        .complete_verified_recovery(&mut broker, &supervisor, &mut log)
         .unwrap();
 
     let bundle_dir = work_root.join("bundle-out");

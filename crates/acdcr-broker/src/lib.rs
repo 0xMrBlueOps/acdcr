@@ -8,6 +8,32 @@ use acdcr_evidence::EventType;
 use acdcr_jcs::JcsValue;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_LEASE_TTL_MS: i64 = 300_000; // 5 minutes
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydratedContainmentState {
+    pub agent_id: String,
+    pub containment_epoch: i64,
+    pub state: String, // "INIT" | "RUNNING" | "HELD" | "FROZEN" | "SNAPSHOTTED" | "TORN_DOWN" | "RECOVERED"
+    pub quarantined: bool,
+    pub head_ledger_seq: Option<i64>,
+    pub head_state_hash: Option<String>,
+}
+
+impl HydratedContainmentState {
+    pub fn clean_init(agent_id: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            containment_epoch: 1,
+            state: "INIT".to_string(),
+            quarantined: false,
+            head_ledger_seq: None,
+            head_state_hash: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteClass {
@@ -79,6 +105,9 @@ pub struct RunLeaseRecord {
     pub lease_id: String,
     pub run_id: String,
     pub agent_id: String,
+    pub containment_epoch: i64,
+    pub issued_at_unix_ms: i64,
+    pub expires_at_unix_ms: i64,
     pub revoked: bool,
     pub gated_initial_actions_remaining: usize,
 }
@@ -134,6 +163,9 @@ pub struct AcdcrBroker {
     quarantined_input_hashes: HashSet<String>,
     active_leases: HashMap<String, RunLeaseRecord>,
     quarantined_agent_ids: HashSet<String>,
+    hydrated_agents: HashMap<String, HydratedContainmentState>,
+    active_epochs_by_agent: HashMap<String, i64>,
+    clock_override_unix_ms: Option<i64>,
     gate_mode: BrokerGateMode,
     gate_closed_ack: bool,
     session_tainted: bool,
@@ -153,6 +185,9 @@ impl AcdcrBroker {
             quarantined_input_hashes: HashSet::new(),
             active_leases: HashMap::new(),
             quarantined_agent_ids: HashSet::new(),
+            hydrated_agents: HashMap::new(),
+            active_epochs_by_agent: HashMap::new(),
+            clock_override_unix_ms: None,
             gate_mode: BrokerGateMode::FrozenClosed, // Fail-closed until valid run lease issued!
             gate_closed_ack: true,
             session_tainted: false,
@@ -182,6 +217,81 @@ impl AcdcrBroker {
             .insert(tool_name.into(), (response_text.into(), provenance));
     }
 
+    pub fn set_clock_unix_ms(&mut self, now_unix_ms: i64) {
+        self.clock_override_unix_ms = Some(now_unix_ms);
+    }
+
+    pub fn clear_clock_override(&mut self) {
+        self.clock_override_unix_ms = None;
+    }
+
+    pub fn current_unix_ms(&self) -> i64 {
+        self.clock_override_unix_ms.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    pub fn gate_mode(&self) -> BrokerGateMode {
+        self.gate_mode
+    }
+
+    pub fn is_agent_quarantined(&self, agent_id: &str) -> bool {
+        self.quarantined_agent_ids.contains(agent_id)
+    }
+
+    pub fn get_lease(&self, lease_id: &str) -> Option<&RunLeaseRecord> {
+        self.active_leases.get(lease_id)
+    }
+
+    pub fn hydrate_reconstructed_containment(
+        &mut self,
+        state: HydratedContainmentState,
+    ) -> Result<(), String> {
+        if state.agent_id.is_empty() {
+            return Err("FAIL_CLOSED: hydrated agent_id must not be empty".to_string());
+        }
+        if state.containment_epoch < 1 {
+            return Err(format!(
+                "FAIL_CLOSED: hydrated containment_epoch {} must be >= 1",
+                state.containment_epoch
+            ));
+        }
+
+        let permits_execution =
+            !state.quarantined && matches!(state.state.as_str(), "INIT" | "RECOVERED");
+
+        self.gate_mode = BrokerGateMode::FrozenClosed;
+        self.gate_closed_ack = true;
+
+        if !permits_execution {
+            self.quarantined_agent_ids.insert(state.agent_id.clone());
+            self.active_epochs_by_agent
+                .insert(state.agent_id.clone(), state.containment_epoch);
+            let mut quarantined_state = state;
+            quarantined_state.quarantined = true;
+            self.hydrated_agents
+                .insert(quarantined_state.agent_id.clone(), quarantined_state);
+        } else {
+            self.quarantined_agent_ids.remove(&state.agent_id);
+            let effective_epoch = if state.state == "RECOVERED" {
+                state
+                    .containment_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| "FAIL_CLOSED: containment_epoch overflow".to_string())?
+            } else {
+                state.containment_epoch
+            };
+            self.active_epochs_by_agent
+                .insert(state.agent_id.clone(), effective_epoch);
+            self.hydrated_agents.insert(state.agent_id.clone(), state);
+        }
+
+        Ok(())
+    }
+
     pub fn issue_run_lease(
         &mut self,
         lease_id: impl Into<String>,
@@ -190,14 +300,60 @@ impl AcdcrBroker {
         gated_initial_actions: usize,
         log: &mut EvidenceLogBuilder,
     ) -> Result<String, String> {
+        self.issue_run_lease_with_ttl(
+            lease_id,
+            run_id,
+            agent_id,
+            gated_initial_actions,
+            DEFAULT_LEASE_TTL_MS,
+            log,
+        )
+    }
+
+    pub fn issue_run_lease_with_ttl(
+        &mut self,
+        lease_id: impl Into<String>,
+        run_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        gated_initial_actions: usize,
+        ttl_ms: i64,
+        log: &mut EvidenceLogBuilder,
+    ) -> Result<String, String> {
+        if ttl_ms <= 0 {
+            return Err("FAIL_CLOSED: lease ttl_ms must be > 0".to_string());
+        }
+        let lease_id_s = lease_id.into();
+        let run_id_s = run_id.into();
         let agent_id_s = agent_id.into();
+        if lease_id_s.is_empty() || run_id_s.is_empty() || agent_id_s.is_empty() {
+            return Err("FAIL_CLOSED: lease_id, run_id, and agent_id must be non-empty".to_string());
+        }
+
+        let hydrated = self.hydrated_agents.get(&agent_id_s).ok_or_else(|| {
+            format!(
+                "FAIL_CLOSED: containment state not hydrated for agent_id '{agent_id_s}' (Gap B3)"
+            )
+        })?;
         if self.quarantined_agent_ids.contains(&agent_id_s) {
             return Err(format!(
                 "FAIL_CLOSED: agent_id '{agent_id_s}' is quarantined across restarts until verified recovery"
             ));
         }
-        let lease_id_s = lease_id.into();
-        let run_id_s = run_id.into();
+        if hydrated.quarantined || !matches!(hydrated.state.as_str(), "INIT" | "RECOVERED") {
+            return Err(format!(
+                "FAIL_CLOSED: hydrated containment state '{}' (quarantined={}) for agent_id '{agent_id_s}' does not permit execution",
+                hydrated.state, hydrated.quarantined
+            ));
+        }
+
+        let containment_epoch = *self.active_epochs_by_agent.get(&agent_id_s).ok_or_else(|| {
+            format!("FAIL_CLOSED: missing active epoch for agent_id '{agent_id_s}'")
+        })?;
+        let issued_at_unix_ms = self.current_unix_ms();
+        let expires_at_unix_ms = issued_at_unix_ms
+            .checked_add(ttl_ms)
+            .ok_or_else(|| "FAIL_CLOSED: lease expiry timestamp overflow".to_string())?;
+
         log.append_signed_event(
             &self.policy_signer,
             EventType::RunLeaseIssued,
@@ -207,8 +363,20 @@ impl AcdcrBroker {
                     JcsValue::String(agent_id_s.clone()),
                 ),
                 (
+                    "containment_epoch".to_string(),
+                    JcsValue::Integer(containment_epoch),
+                ),
+                (
+                    "expires_at_unix_ms".to_string(),
+                    JcsValue::Integer(expires_at_unix_ms),
+                ),
+                (
                     "gated_initial_actions".to_string(),
                     JcsValue::Integer(gated_initial_actions as i64),
+                ),
+                (
+                    "issued_at_unix_ms".to_string(),
+                    JcsValue::Integer(issued_at_unix_ms),
                 ),
                 (
                     "lease_id".to_string(),
@@ -236,6 +404,9 @@ impl AcdcrBroker {
                 lease_id: lease_id_s.clone(),
                 run_id: run_id_s,
                 agent_id: agent_id_s,
+                containment_epoch,
+                issued_at_unix_ms,
+                expires_at_unix_ms,
                 revoked: false,
                 gated_initial_actions_remaining: gated_initial_actions,
             },
@@ -254,6 +425,13 @@ impl AcdcrBroker {
         self.gate_closed_ack = true;
         self.quarantined_agent_ids
             .insert(quarantine_agent_id.to_string());
+        if let Some(hydrated) = self.hydrated_agents.get_mut(quarantine_agent_id) {
+            hydrated.quarantined = true;
+            hydrated.state = "FROZEN".to_string();
+            if let Some(&ep) = self.active_epochs_by_agent.get(quarantine_agent_id) {
+                hydrated.containment_epoch = ep;
+            }
+        }
         self.gate_closed_ack
     }
 
@@ -282,6 +460,12 @@ impl AcdcrBroker {
 
     pub fn release_agent_quarantine_for_verified_recovery(&mut self, agent_id: &str) {
         self.quarantined_agent_ids.remove(agent_id);
+        if let Some(hydrated) = self.hydrated_agents.get_mut(agent_id) {
+            hydrated.state = "RECOVERED".to_string();
+            hydrated.quarantined = false;
+            self.active_epochs_by_agent
+                .insert(agent_id.to_string(), hydrated.containment_epoch + 1);
+        }
     }
 
     pub fn first_tainted_seq(&self) -> Option<i64> {
@@ -330,6 +514,25 @@ impl AcdcrBroker {
             return Err(format!(
                 "FAIL_CLOSED: agent '{}' is quarantined",
                 lease.agent_id
+            ));
+        }
+        let expected_epoch = self.active_epochs_by_agent.get(&lease.agent_id).ok_or_else(|| {
+            format!(
+                "FAIL_CLOSED: missing active containment epoch for agent '{}'",
+                lease.agent_id
+            )
+        })?;
+        if lease.containment_epoch != *expected_epoch {
+            return Err(format!(
+                "FAIL_CLOSED: stale lease '{}' epoch {} != active epoch {}",
+                lease.lease_id, lease.containment_epoch, expected_epoch
+            ));
+        }
+        let now_unix_ms = self.current_unix_ms();
+        if now_unix_ms >= lease.expires_at_unix_ms {
+            return Err(format!(
+                "FAIL_CLOSED: run lease '{}' expired at {} (now={})",
+                lease.lease_id, lease.expires_at_unix_ms, now_unix_ms
             ));
         }
         Ok(lease)

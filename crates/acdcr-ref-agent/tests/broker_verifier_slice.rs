@@ -3,7 +3,8 @@
 //! against the existing unmodified `acdcr-verify` CLI binary.
 
 use acdcr_broker::{
-    AcdcrBroker, AllowAllNominalInspector, DeclaredSinkSpec, ProvenanceSource, WriteClass,
+    AcdcrBroker, AllowAllNominalInspector, DeclaredSinkSpec, HydratedContainmentState,
+    ProvenanceSource, WriteClass,
 };
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
 use acdcr_evidence::{verify_bundle_inputs, BundleRawInputs, TrustDomain};
@@ -48,6 +49,11 @@ fn reference_agent_broker_slice_verifies_under_existing_verifier() {
         "zero-adapter-ref-agent",
         1796520000000,
     );
+    broker
+        .hydrate_reconstructed_containment(HydratedContainmentState::clean_init(
+            "zero-adapter-ref-agent",
+        ))
+        .expect("hydrate clean init");
     let lease_id = broker
         .issue_run_lease("lease-p2-001", "run-p2-step1-001", "zero-adapter-ref-agent", 0, &mut log)
         .expect("issue run lease");

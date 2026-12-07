@@ -50,7 +50,9 @@ dependencies = [
  "acdcr-jcs",
  "acdcr-ref-agent",
  "acdcr-supervisor",
+ "ed25519-dalek",
  "hex",
+ "libc",
  "sha2",
 ]
 
@@ -68,6 +70,7 @@ version = "0.1.0-draft"
 dependencies = [
  "acdcr-evidence",
  "acdcr-jcs",
+ "ed25519-dalek",
  "hex",
  "libc",
  "sha2",

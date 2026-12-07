@@ -9,6 +9,7 @@ description = "Linux OS Execution Supervisor: parent cgroup v2 freezer, netns is
 [dependencies]
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
+ed25519-dalek.workspace = true
 hex.workspace = true
 libc.workspace = true
 sha2.workspace = true

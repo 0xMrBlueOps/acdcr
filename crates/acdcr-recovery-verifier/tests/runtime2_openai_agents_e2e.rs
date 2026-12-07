@@ -17,7 +17,7 @@ use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
 use acdcr_evidence::{EventType, TrustDomain};
 use acdcr_jcs::{parse_restricted_jcs, to_canonical_bytes, JcsValue};
 use acdcr_recovery_verifier::{
-    ContainmentController, ContentAddressedBaselineStore, MonotonicState,
+    verifying_key_from_hex, ContainmentController, ContentAddressedBaselineStore, MonotonicState,
 };
 use acdcr_supervisor::OsSupervisor;
 use std::fs;
@@ -28,7 +28,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     stream
@@ -170,6 +170,7 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
     fs::write(&ruleset_path, &contract_bytes).unwrap();
     let contract = TaskProvenanceSinkContract::load_out_of_band_file(&ruleset_path).unwrap();
 
+    let containment_vk = verifying_key_from_hex(&containment_signer.public_key_hex()).unwrap();
     let supervisor = OsSupervisor::initialize_with_self_test(
         PathBuf::from(format!("/sys/fs/cgroup/acdcr_sup_rt2_{suffix}")),
         DomainSigner::from_custody_file(
@@ -179,6 +180,8 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
             false,
         )
         .unwrap(),
+        "key-containment-01",
+        containment_vk,
     )
     .unwrap();
 
@@ -233,7 +236,7 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
     let bundle_id = format!("bundle-rt2-openai-agents-{suffix}");
     let mut log = EvidenceLogBuilder::new(&bundle_id, &run_id, "openai-agents-0.0.19", 1796540000000);
 
-    let mut containment = ContainmentController::new(
+    let (mut containment, reconstructed) = ContainmentController::open_or_reconstruct(
         DomainSigner::from_custody_file(
             "key-containment-01",
             TrustDomain::ContainmentController,
@@ -241,8 +244,17 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
             false,
         )
         .unwrap(),
-        work_root.join("oob-state/containment.ndjson"),
-    );
+        work_root.join("oob-state"),
+        "openai-agents-0.0.19",
+        &run_id,
+        1796540000000,
+    )
+    .unwrap();
+    assert_eq!(reconstructed.state, MonotonicState::Init);
+    broker
+        .hydrate_reconstructed_containment(containment.broker_hydration())
+        .unwrap();
+    containment.hydrate_supervisor(&supervisor).unwrap();
 
     let lease_id = broker
         .issue_run_lease("lease-rt2-001", &run_id, "openai-agents-0.0.19", 0, &mut log)
@@ -261,8 +273,22 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
     fs::write(&workspace_file, b"MUTATED_DURING_RUN\n").unwrap();
 
     let scope_name = format!("rt2-scope-{suffix}");
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let spawn_grant = containment
+        .mint_spawn_grant(
+            "openai-agents-0.0.19",
+            &run_id,
+            &lease_id,
+            &scope_name,
+            now_unix_ms,
+            now_unix_ms + 300_000,
+        )
+        .unwrap();
     let (_scope_dir, agent_pid, _) = supervisor
-        .spawn_confined_agent_worker(&scope_name, false)
+        .spawn_confined_agent_worker(&scope_name, &spawn_grant, false)
         .unwrap();
 
     let detector = DeterministicDetector::new(
@@ -568,7 +594,7 @@ fn run_single_second_runtime_pass(with_readonly_adapter: bool, suffix: &str) {
         )
         .unwrap();
         containment
-            .advance_state(MonotonicState::Recovered, log)
+            .complete_verified_recovery(broker, &supervisor, log)
             .unwrap();
 
         let bundle_dir = work_root.join("bundle-out");
