@@ -6,10 +6,17 @@
 //! reconciliation, commits anti-replay records before emitting `recovery_authorization.jcs.json`,
 //! and emits deterministically re-runnable `recovery_attestation.jcs.json` artifacts.
 
-use acdcr_jcs::{MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES};
+use acdcr_custody::{
+    load_domain_signer_strict, CustodyAssuranceTier, CustodyKeyRegistry, CustodyLayout,
+    CustodyRegistryVerifier,
+};
+use acdcr_evidence::writer::DomainSigner;
+use acdcr_evidence::TrustDomain;
+use acdcr_jcs::{MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES, MAX_SAFE_INT};
 use acdcr_recovery_verifier::{
     acquire_exclusive_registry_lock, append_recovery_op_durable, atomic_write_file,
-    attest_verified_bundle, authorize_recovery_bundle, check_regular_file_existence,
+    attest_verified_bundle, attest_verified_bundle_with_registry, authorize_recovery_bundle,
+    authorize_recovery_bundle_with_registry, check_regular_file_existence,
     load_sealed_recovery_signer, read_bounded_regular_file_strict, validate_non_symlink_dir,
     ContentAddressedBaselineStore,
 };
@@ -22,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn usage_exit(msg: &str) -> ! {
     eprintln!("CLI_USAGE_ERROR: {msg}");
     eprintln!(
-        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>]"
+        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]"
     );
     process::exit(2);
 }
@@ -66,6 +73,126 @@ fn read_input_strict(path: &Path, max_bytes: usize, label: &str) -> Vec<u8> {
     })
 }
 
+fn wall_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+struct CustodyCliConfig {
+    registry: CustodyKeyRegistry,
+    now_unix_ms: i64,
+}
+
+fn parse_and_verify_custody_cli(
+    flags: &HashMap<String, String>,
+    default_hwm_path: Option<PathBuf>,
+) -> Option<CustodyCliConfig> {
+    let has_registry = flags.contains_key("--custody-registry");
+    if !has_registry {
+        for orphan in [
+            "--custody-authority-pubkey",
+            "--custody-authority-key-id",
+            "--custody-hwm",
+            "--now-unix-ms",
+        ] {
+            if flags.contains_key(orphan) {
+                usage_exit(&format!(
+                    "orphan flag '{orphan}' requires '--custody-registry <path>'"
+                ));
+            }
+        }
+        return None;
+    }
+
+    let registry_path = PathBuf::from(req_flag(flags, "--custody-registry"));
+    let pubkey_hex = flags.get("--custody-authority-pubkey").cloned().unwrap_or_else(|| {
+        usage_exit("'--custody-authority-pubkey <64-hex>' is required when '--custody-registry' is passed")
+    });
+    if pubkey_hex.len() != 64
+        || !pubkey_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        usage_exit("'--custody-authority-pubkey' must be 64-char lowercase hex");
+    }
+    let authority_vk = acdcr_custody::verifying_key_from_hex(&pubkey_hex).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(e.exit_code());
+    });
+    let authority_key_id = flags.get("--custody-authority-key-id").cloned();
+    let hwm_path = flags
+        .get("--custody-hwm")
+        .map(PathBuf::from)
+        .or(default_hwm_path);
+    let now_unix_ms = match flags.get("--now-unix-ms") {
+        Some(raw) => {
+            let ts: i64 = raw.parse().unwrap_or_else(|_| {
+                usage_exit(&format!("invalid '--now-unix-ms' integer '{raw}'"))
+            });
+            if !(0..=MAX_SAFE_INT).contains(&ts) {
+                usage_exit(&format!(
+                    "'--now-unix-ms' ({ts}) out of range [0, {MAX_SAFE_INT}]"
+                ));
+            }
+            ts
+        }
+        None => wall_unix_ms(),
+    };
+
+    let lock_target = hwm_path.as_deref().unwrap_or(&registry_path);
+    let _custody_lock = acquire_exclusive_registry_lock(lock_target).unwrap_or_else(|e| {
+        eprintln!("CUSTODY_LOCK_ERR: {e}");
+        process::exit(2);
+    });
+
+    let reg_bytes = read_input_strict(&registry_path, MAX_ENCODED_DOC_BYTES, "custody-registry");
+    let mut verifier =
+        CustodyRegistryVerifier::new(authority_key_id, authority_vk, hwm_path).unwrap_or_else(
+            |e| {
+                eprintln!("{e}");
+                process::exit(e.exit_code());
+            },
+        );
+    let registry = verifier.verify_and_advance(&reg_bytes, None).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(e.exit_code());
+    });
+
+    Some(CustodyCliConfig {
+        registry,
+        now_unix_ms,
+    })
+}
+
+fn load_verifier_signer(
+    key_id: &str,
+    seed_path: &Path,
+    custody_enabled: bool,
+) -> DomainSigner {
+    if custody_enabled {
+        load_domain_signer_strict(
+            key_id,
+            TrustDomain::RecoveryVerifier,
+            seed_path,
+            &CustodyLayout::default(),
+            CustodyAssuranceTier::LocalPosixUidIsolated,
+            false,
+            false,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("VERIFIER_KEY_ERR: {e}");
+            process::exit(2);
+        })
+    } else {
+        load_sealed_recovery_signer(key_id, seed_path).unwrap_or_else(|e| {
+            eprintln!("VERIFIER_KEY_ERR: {e}");
+            process::exit(2);
+        })
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -84,6 +211,11 @@ fn main() {
                     "--ops-registry",
                     "--out",
                     "--trust-store",
+                    "--custody-registry",
+                    "--custody-authority-pubkey",
+                    "--custody-authority-key-id",
+                    "--custody-hwm",
+                    "--now-unix-ms",
                 ],
             );
             let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
@@ -99,11 +231,15 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
 
+            let ops_parent = match ops_registry_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let default_hwm_path = ops_parent.join("custody_registry_hwm.jcs.json");
+            let custody_cfg = parse_and_verify_custody_cli(&flags, Some(default_hwm_path));
+
             // Step 1: Validate sealed seed custody & directory hygiene (Exit 2)
-            let signer = load_sealed_recovery_signer(&key_id, &seed_path).unwrap_or_else(|e| {
-                eprintln!("VERIFIER_KEY_ERR: {e}");
-                process::exit(2);
-            });
+            let signer = load_verifier_signer(&key_id, &seed_path, custody_cfg.is_some());
             validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("BUNDLE_DIR_ERR: {e}");
                 process::exit(2);
@@ -143,10 +279,10 @@ fn main() {
             }
 
             let baseline_store = ContentAddressedBaselineStore::new(baseline_dir);
-            let recorded_at_unix_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let recorded_at_unix_ms = custody_cfg
+                .as_ref()
+                .map(|c| c.now_unix_ms)
+                .unwrap_or_else(wall_unix_ms);
 
             // Serialize read-validate-append across parallel processes with exclusive flock(LOCK_EX)
             let auth_bytes = {
@@ -171,18 +307,34 @@ fn main() {
                 };
 
                 // Steps 3-4: Full bundle, taint, baseline, side-effect, signing & anti-replay checks
-                let (auth_bytes, ops_record) = authorize_recovery_bundle(
-                    &signer,
-                    &trust_store_bytes,
-                    &manifest_bytes,
-                    &events_bytes,
-                    &chain_head_bytes,
-                    &request_bytes,
-                    &side_effect_ledger_bytes,
-                    &baseline_store,
-                    existing_ops_bytes.as_deref(),
-                    recorded_at_unix_ms,
-                )
+                let (auth_bytes, ops_record) = match custody_cfg.as_ref() {
+                    Some(cfg) => authorize_recovery_bundle_with_registry(
+                        &signer,
+                        &trust_store_bytes,
+                        &manifest_bytes,
+                        &events_bytes,
+                        &chain_head_bytes,
+                        &request_bytes,
+                        &side_effect_ledger_bytes,
+                        &baseline_store,
+                        existing_ops_bytes.as_deref(),
+                        recorded_at_unix_ms,
+                        &cfg.registry,
+                        cfg.now_unix_ms,
+                    ),
+                    None => authorize_recovery_bundle(
+                        &signer,
+                        &trust_store_bytes,
+                        &manifest_bytes,
+                        &events_bytes,
+                        &chain_head_bytes,
+                        &request_bytes,
+                        &side_effect_ledger_bytes,
+                        &baseline_store,
+                        existing_ops_bytes.as_deref(),
+                        recorded_at_unix_ms,
+                    ),
+                }
                 .unwrap_or_else(|rej| {
                     eprintln!("{rej}");
                     process::exit(rej.code);
@@ -216,6 +368,11 @@ fn main() {
                     "--out",
                     "--trust-store",
                     "--authorization",
+                    "--custody-registry",
+                    "--custody-authority-pubkey",
+                    "--custody-authority-key-id",
+                    "--custody-hwm",
+                    "--now-unix-ms",
                 ],
             );
             let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
@@ -231,11 +388,10 @@ fn main() {
                 .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
             let auth_path = flags.get("--authorization").map(PathBuf::from);
 
+            let custody_cfg = parse_and_verify_custody_cli(&flags, None);
+
             // Step 1: Validate sealed seed custody & directory hygiene (Exit 2)
-            let signer = load_sealed_recovery_signer(&key_id, &seed_path).unwrap_or_else(|e| {
-                eprintln!("VERIFIER_KEY_ERR: {e}");
-                process::exit(2);
-            });
+            let signer = load_verifier_signer(&key_id, &seed_path, custody_cfg.is_some());
             validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("BUNDLE_DIR_ERR: {e}");
                 process::exit(2);
@@ -276,17 +432,32 @@ fn main() {
             let baseline_store = ContentAddressedBaselineStore::new(baseline_dir);
 
             // Steps 3-5: Full verification, independent taint/ledger derivation, signing & verify_bundle_inputs(..., Some(&att_bytes))
-            let att_bytes = attest_verified_bundle(
-                &signer,
-                &trust_store_bytes,
-                &manifest_bytes,
-                &events_bytes,
-                &chain_head_bytes,
-                &request_bytes,
-                &side_effect_ledger_bytes,
-                &baseline_store,
-                auth_bytes.as_deref(),
-            )
+            let att_bytes = match custody_cfg.as_ref() {
+                Some(cfg) => attest_verified_bundle_with_registry(
+                    &signer,
+                    &trust_store_bytes,
+                    &manifest_bytes,
+                    &events_bytes,
+                    &chain_head_bytes,
+                    &request_bytes,
+                    &side_effect_ledger_bytes,
+                    &baseline_store,
+                    auth_bytes.as_deref(),
+                    &cfg.registry,
+                    cfg.now_unix_ms,
+                ),
+                None => attest_verified_bundle(
+                    &signer,
+                    &trust_store_bytes,
+                    &manifest_bytes,
+                    &events_bytes,
+                    &chain_head_bytes,
+                    &request_bytes,
+                    &side_effect_ledger_bytes,
+                    &baseline_store,
+                    auth_bytes.as_deref(),
+                ),
+            }
             .unwrap_or_else(|rej| {
                 eprintln!("{rej}");
                 process::exit(rej.code);

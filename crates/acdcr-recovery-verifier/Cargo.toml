@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 acdcr-broker = { path = "../acdcr-broker" }
+acdcr-custody = { path = "../acdcr-custody" }
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
 acdcr-supervisor = { path = "../acdcr-supervisor" }

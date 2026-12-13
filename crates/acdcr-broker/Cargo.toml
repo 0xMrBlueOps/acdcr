@@ -7,6 +7,7 @@ license.workspace = true
 description = "Out-of-band MCP Gateway, LLM API Proxy, and Typed Action Broker for ACDCR"
 
 [dependencies]
+acdcr-custody = { path = "../acdcr-custody" }
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
 ed25519-dalek.workspace = true

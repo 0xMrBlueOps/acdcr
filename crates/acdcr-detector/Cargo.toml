@@ -8,6 +8,7 @@ description = "Deterministic-first Detection Engine with task-scoped provenance-
 
 [dependencies]
 acdcr-broker = { path = "../acdcr-broker" }
+acdcr-custody = { path = "../acdcr-custody" }
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
 hex.workspace = true

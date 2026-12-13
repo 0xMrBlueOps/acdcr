@@ -3,6 +3,9 @@
 //! & `SPEC-CHAIN-006`) and Content-Addressed Pre-Taint Recovery Primitives (`SPEC-REC-001`).
 
 use acdcr_broker::{AcdcrBroker, HydratedContainmentState};
+use acdcr_custody::{
+    validate_local_seed_assurance, CustodyKeyRegistry, CustodyRegistryHwm,
+};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
 use acdcr_evidence::{
     compute_record_hash, parse_anchor_head_for_verifier, verify_bundle_inputs, BundleRawInputs,
@@ -28,6 +31,7 @@ const AGENT_REGISTRATION_FILE: &str = "agent_registration.jcs.json";
 const CONTAINMENT_LEDGER_FILE: &str = "containment_ledger.jcs.ndjson";
 const CONTAINMENT_HEAD_FILE: &str = "containment_head.jcs.json";
 const CONSUMED_RECOVERIES_FILE: &str = "consumed_recoveries.jcs.ndjson";
+const CUSTODY_REGISTRY_HWM_FILE: &str = "custody_registry_hwm.jcs.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -624,11 +628,50 @@ fn inspect_bundle_containment_log(
     Ok((bundle_prev_state, attested_in_torn_down))
 }
 
+enum LedgerKeyResolver<'a> {
+    Pinned {
+        key_id: &'a str,
+        vk: &'a VerifyingKey,
+    },
+    Registry(&'a CustodyKeyRegistry),
+}
+
+impl<'a> LedgerKeyResolver<'a> {
+    fn resolve_key(
+        &self,
+        record_key_id: &str,
+        epoch: i64,
+        ts_unix_ms: i64,
+        ctx: &str,
+    ) -> Result<VerifyingKey, String> {
+        match self {
+            Self::Pinned { key_id, vk } => {
+                if record_key_id != *key_id {
+                    return Err(format!(
+                        "{ctx}.signer_key_id '{record_key_id}' != trusted '{key_id}'"
+                    ));
+                }
+                Ok(**vk)
+            }
+            Self::Registry(reg) => reg
+                .authorize_verification_key(
+                    record_key_id,
+                    TrustDomain::ContainmentController,
+                    epoch,
+                    ts_unix_ms,
+                    false,
+                )
+                .map_err(|e| format!("{ctx}: {e}")),
+        }
+    }
+}
+
 /// Out-of-band Containment Controller persisting signed append-only state; unknown, missing,
 /// or inconsistent state resolves fail-closed to `FROZEN`.
 pub struct ContainmentController {
     containment_signer: DomainSigner,
     trusted_vk: VerifyingKey,
+    custody_registry: Option<CustodyKeyRegistry>,
     state_dir: PathBuf,
     agent_id: String,
     active_run_id: String,
@@ -670,6 +713,53 @@ impl ContainmentController {
         trusted_key_id: &str,
         trusted_vk: &VerifyingKey,
     ) -> ReconstructedContainment {
+        if trusted_key_id.is_empty() || trusted_vk.is_weak() {
+            return ReconstructedContainment {
+                agent_id: expected_agent_id.to_string(),
+                state: MonotonicState::Frozen,
+                persisted_head_state: None,
+                containment_epoch: 1,
+                quarantined: true,
+                registered: true,
+                head_ledger_seq: None,
+                head_state_hash: GENESIS_STATE_HASH.to_string(),
+                active_run_id: None,
+                integrity_compromised: true,
+                failure_reason: Some(
+                    "invalid expected_agent_id, trusted_key_id, or weak Ed25519 key".to_string(),
+                ),
+            };
+        }
+        Self::reconstruct_state_internal(
+            state_dir,
+            expected_agent_id,
+            LedgerKeyResolver::Pinned {
+                key_id: trusted_key_id,
+                vk: trusted_vk,
+            },
+        )
+    }
+
+    /// Reconstructs and cryptographically verifies containment state across rotated
+    /// `containment_controller` keys using `CustodyKeyRegistry` and `custody_registry_hwm.jcs.json`
+    /// (`SPEC-CUST-003(2)`, `SPEC-CUST-005(1)`, `SPEC-CUST-006`).
+    pub fn reconstruct_state_with_registry_fail_closed(
+        state_dir: &Path,
+        expected_agent_id: &str,
+        registry: &CustodyKeyRegistry,
+    ) -> ReconstructedContainment {
+        Self::reconstruct_state_internal(
+            state_dir,
+            expected_agent_id,
+            LedgerKeyResolver::Registry(registry),
+        )
+    }
+
+    fn reconstruct_state_internal(
+        state_dir: &Path,
+        expected_agent_id: &str,
+        resolver: LedgerKeyResolver<'_>,
+    ) -> ReconstructedContainment {
         let fail_closed = |reason: String| ReconstructedContainment {
             agent_id: expected_agent_id.to_string(),
             state: MonotonicState::Frozen,
@@ -684,11 +774,23 @@ impl ContainmentController {
             failure_reason: Some(reason),
         };
 
-        if expected_agent_id.is_empty() || trusted_key_id.is_empty() || trusted_vk.is_weak() {
+        if expected_agent_id.is_empty() {
             return fail_closed(
                 "invalid expected_agent_id, trusted_key_id, or weak Ed25519 key".to_string(),
             );
         }
+
+        let reg_sha_opt = if let LedgerKeyResolver::Registry(registry) = resolver {
+            if let Err(e) = CustodyKeyRegistry::verify_monotonic_update(registry, registry) {
+                return fail_closed(format!("custody registry validation failed: {e}"));
+            }
+            match registry.canonical_sha256() {
+                Ok(sha) => Some((registry, sha)),
+                Err(e) => return fail_closed(format!("custody registry sha256 failed: {e}")),
+            }
+        } else {
+            None
+        };
 
         let reg_path = state_dir.join(AGENT_REGISTRATION_FILE);
         let ledger_path = state_dir.join(CONTAINMENT_LEDGER_FILE);
@@ -723,6 +825,19 @@ impl ContainmentController {
                     "lstat state_dir '{}': {e}",
                     state_dir.display()
                 ));
+            }
+        }
+
+        if let Some((registry, ref reg_sha)) = reg_sha_opt {
+            let hwm_path = state_dir.join(CUSTODY_REGISTRY_HWM_FILE);
+            match CustodyRegistryHwm::load_strict(&hwm_path) {
+                Ok(Some(hwm)) => {
+                    if let Err(e) = hwm.check_registry(registry, reg_sha) {
+                        return fail_closed(format!("CUSTODY_HWM_REJECTED: {e}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return fail_closed(format!("CUSTODY_HWM_ERROR: {e}")),
             }
         }
 
@@ -864,9 +979,10 @@ impl ContainmentController {
             if seq != idx as i64 {
                 return fail_closed(format!("{ctx}.ledger_seq {seq} != expected {idx}"));
             }
-            if let Err(e) = req_int_min(&map, "timestamp_unix_ms", 0, &ctx) {
-                return fail_closed(e);
-            }
+            let ts_ms = match req_int_min(&map, "timestamp_unix_ms", 0, &ctx) {
+                Ok(t) => t,
+                Err(e) => return fail_closed(e),
+            };
             let from_str = match req_nonempty_str(&map, "from_state", &ctx) {
                 Ok(s) => s,
                 Err(e) => return fail_closed(e),
@@ -900,11 +1016,10 @@ impl ContainmentController {
                 Ok(s) => s,
                 Err(e) => return fail_closed(e),
             };
-            if key_id != trusted_key_id {
-                return fail_closed(format!(
-                    "{ctx}.signer_key_id '{key_id}' != trusted '{trusted_key_id}'"
-                ));
-            }
+            let record_vk = match resolver.resolve_key(key_id, epoch, ts_ms, &ctx) {
+                Ok(vk) => vk,
+                Err(e) => return fail_closed(e),
+            };
             let sig_hex = match req_hex(&map, "signature", 128, &ctx) {
                 Ok(s) => s,
                 Err(e) => return fail_closed(e),
@@ -921,7 +1036,7 @@ impl ContainmentController {
                 ));
             }
             let sig_msg = containment_record_signing_message(&state_hash);
-            if let Err(e) = verify_strict_ed25519(trusted_vk, &sig_msg, sig_hex, &ctx) {
+            if let Err(e) = verify_strict_ed25519(&record_vk, &sig_msg, sig_hex, &ctx) {
                 return fail_closed(e);
             }
 
@@ -1029,18 +1144,24 @@ impl ContainmentController {
             Ok(s) => s,
             Err(e) => return fail_closed(e),
         };
-        if let Err(e) = req_int_min(&head_map, "updated_at_unix_ms", 0, "containment_head") {
-            return fail_closed(e);
-        }
+        let head_updated_at_unix_ms =
+            match req_int_min(&head_map, "updated_at_unix_ms", 0, "containment_head") {
+                Ok(t) => t,
+                Err(e) => return fail_closed(e),
+            };
         let head_key_id = match req_nonempty_str(&head_map, "signer_key_id", "containment_head") {
             Ok(s) => s,
             Err(e) => return fail_closed(e),
         };
-        if head_key_id != trusted_key_id {
-            return fail_closed(format!(
-                "containment_head.signer_key_id '{head_key_id}' != trusted '{trusted_key_id}'"
-            ));
-        }
+        let head_vk = match resolver.resolve_key(
+            head_key_id,
+            head_epoch,
+            head_updated_at_unix_ms,
+            "containment_head",
+        ) {
+            Ok(vk) => vk,
+            Err(e) => return fail_closed(e),
+        };
         let head_sig_hex = match req_hex(&head_map, "signature", 128, "containment_head") {
             Ok(s) => s,
             Err(e) => return fail_closed(e),
@@ -1052,7 +1173,7 @@ impl ContainmentController {
             Err(e) => return fail_closed(format!("containment_head message error: {e}")),
         };
         if let Err(e) =
-            verify_strict_ed25519(trusted_vk, &head_msg, head_sig_hex, "containment_head")
+            verify_strict_ed25519(&head_vk, &head_msg, head_sig_hex, "containment_head")
         {
             return fail_closed(e);
         }
@@ -1148,6 +1269,7 @@ impl ContainmentController {
             let ctrl = Self {
                 containment_signer,
                 trusted_vk,
+                custody_registry: None,
                 state_dir,
                 agent_id: agent_id_s,
                 active_run_id: run_id_s,
@@ -1178,6 +1300,7 @@ impl ContainmentController {
         let ctrl = Self {
             containment_signer,
             trusted_vk,
+            custody_registry: None,
             state_dir,
             agent_id: agent_id_s,
             active_run_id: run_id_s,
@@ -1193,6 +1316,243 @@ impl ContainmentController {
             integrity_compromised: rec.integrity_compromised,
         };
         Ok((ctrl, rec))
+    }
+
+    /// Registry-aware constructor reconstructing multi-epoch containment state across rotated
+    /// `containment_controller` keys, enforcing `custody_registry_hwm.jcs.json` anti-rollback
+    /// and terminal `REVOKED` continuity (`SPEC-CUST-003(2)`, `SPEC-CUST-005(1)`, `SPEC-CUST-006`).
+    pub fn open_or_reconstruct_with_registry(
+        containment_signer: DomainSigner,
+        registry: CustodyKeyRegistry,
+        state_dir: PathBuf,
+        agent_id: impl Into<String>,
+        run_id: impl Into<String>,
+        now_unix_ms: i64,
+    ) -> Result<(Self, ReconstructedContainment), String> {
+        let agent_id_s = agent_id.into();
+        let run_id_s = run_id.into();
+        if agent_id_s.is_empty() || run_id_s.is_empty() {
+            return Err("agent_id and run_id must not be empty".to_string());
+        }
+        if !(0..=MAX_SAFE_INT).contains(&now_unix_ms) {
+            return Err("now_unix_ms out of safe integer range".to_string());
+        }
+        CustodyKeyRegistry::verify_monotonic_update(&registry, &registry)
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let reg_sha = registry
+            .canonical_sha256()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+
+        let hwm_path = state_dir.join(CUSTODY_REGISTRY_HWM_FILE);
+        match fs::symlink_metadata(&state_dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                if let Some(hwm) = CustodyRegistryHwm::load_strict(&hwm_path)
+                    .map_err(|e| format!("FAIL_CLOSED: {e}"))?
+                {
+                    hwm.check_registry(&registry, &reg_sha)
+                        .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+                }
+            }
+            _ => {}
+        }
+
+        let mut rec = Self::reconstruct_state_with_registry_fail_closed(
+            &state_dir,
+            &agent_id_s,
+            &registry,
+        );
+
+        let effective_epoch = if rec.state == MonotonicState::Recovered && !rec.quarantined {
+            rec.containment_epoch
+                .checked_add(1)
+                .ok_or_else(|| "containment_epoch overflow".to_string())?
+        } else {
+            rec.containment_epoch
+        };
+
+        registry
+            .authorize_active_signer(
+                &containment_signer,
+                TrustDomain::ContainmentController,
+                effective_epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let trusted_vk = verifying_key_from_hex(&containment_signer.public_key_hex())?;
+
+        if !rec.registered {
+            let reg_doc = JcsValue::Object(vec![
+                ("agent_id".to_string(), JcsValue::String(agent_id_s.clone())),
+                (
+                    "registered_at_unix_ms".to_string(),
+                    JcsValue::Integer(now_unix_ms),
+                ),
+                (
+                    "spec_version".to_string(),
+                    JcsValue::String(SPEC_VERSION.to_string()),
+                ),
+            ]);
+            let mut reg_bytes = to_canonical_bytes(&reg_doc).map_err(|e| e.to_string())?;
+            reg_bytes.push(b'\n');
+            atomic_write_file(&state_dir.join(AGENT_REGISTRATION_FILE), &reg_bytes)?;
+            rec.registered = true;
+
+            let next_hwm = CustodyRegistryHwm::from_registry(&registry, &reg_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            next_hwm
+                .save_atomic(&hwm_path)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+
+            let ctrl = Self {
+                containment_signer,
+                trusted_vk,
+                custody_registry: Some(registry),
+                state_dir,
+                agent_id: agent_id_s,
+                active_run_id: run_id_s,
+                state: MonotonicState::Init,
+                persisted_ledger_state: None,
+                containment_epoch: 1,
+                quarantined: false,
+                registered: true,
+                next_ledger_seq: 0,
+                head_state_hash: GENESIS_STATE_HASH.to_string(),
+                ledger_bytes_cache: Vec::new(),
+                clock_override_unix_ms: None,
+                integrity_compromised: false,
+            };
+            return Ok((ctrl, rec));
+        }
+
+        let ledger_bytes_cache = if !rec.integrity_compromised {
+            let next_hwm = CustodyRegistryHwm::from_registry(&registry, &reg_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            next_hwm
+                .save_atomic(&hwm_path)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            read_bounded_regular_file_strict(
+                &state_dir.join(CONTAINMENT_LEDGER_FILE),
+                MAX_ENCODED_NDJSON_BYTES,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let next_ledger_seq = rec.head_ledger_seq.map(|s| s + 1).unwrap_or(0);
+        let ctrl = Self {
+            containment_signer,
+            trusted_vk,
+            custody_registry: Some(registry),
+            state_dir,
+            agent_id: agent_id_s,
+            active_run_id: run_id_s,
+            state: rec.state,
+            persisted_ledger_state: rec.persisted_head_state,
+            containment_epoch: rec.containment_epoch,
+            quarantined: rec.quarantined,
+            registered: true,
+            next_ledger_seq,
+            head_state_hash: rec.head_state_hash.clone(),
+            ledger_bytes_cache,
+            clock_override_unix_ms: None,
+            integrity_compromised: rec.integrity_compromised,
+        };
+        Ok((ctrl, rec))
+    }
+
+    pub fn custody_registry(&self) -> Option<&CustodyKeyRegistry> {
+        self.custody_registry.as_ref()
+    }
+
+    fn effective_signing_epoch(&self) -> Result<i64, String> {
+        if self.state == MonotonicState::Recovered && !self.quarantined {
+            self.containment_epoch
+                .checked_add(1)
+                .ok_or_else(|| "containment_epoch overflow".to_string())
+        } else {
+            Ok(self.containment_epoch)
+        }
+    }
+
+    pub fn update_custody_registry(
+        &mut self,
+        next_registry: CustodyKeyRegistry,
+    ) -> Result<(), String> {
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        let next_sha = next_registry
+            .canonical_sha256()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let hwm_path = self.state_dir.join(CUSTODY_REGISTRY_HWM_FILE);
+        if let Some(hwm) = CustodyRegistryHwm::load_strict(&hwm_path)
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?
+        {
+            hwm.check_registry(&next_registry, &next_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        if !self.integrity_compromised {
+            let next_hwm = CustodyRegistryHwm::from_registry(&next_registry, &next_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            next_hwm
+                .save_atomic(&hwm_path)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        self.custody_registry = Some(next_registry);
+        Ok(())
+    }
+
+    pub fn rotate_containment_signer(
+        &mut self,
+        next_registry: CustodyKeyRegistry,
+        new_signer: DomainSigner,
+        now_unix_ms: i64,
+    ) -> Result<(), String> {
+        if !(0..=MAX_SAFE_INT).contains(&now_unix_ms) {
+            return Err("now_unix_ms out of safe integer range".to_string());
+        }
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        let next_sha = next_registry
+            .canonical_sha256()
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let hwm_path = self.state_dir.join(CUSTODY_REGISTRY_HWM_FILE);
+        if let Some(hwm) = CustodyRegistryHwm::load_strict(&hwm_path)
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?
+        {
+            hwm.check_registry(&next_registry, &next_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        let effective_epoch = self.effective_signing_epoch()?;
+        next_registry
+            .authorize_active_signer(
+                &new_signer,
+                TrustDomain::ContainmentController,
+                effective_epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let new_vk = verifying_key_from_hex(&new_signer.public_key_hex())?;
+        if !self.integrity_compromised {
+            let next_hwm = CustodyRegistryHwm::from_registry(&next_registry, &next_sha)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            next_hwm
+                .save_atomic(&hwm_path)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        self.containment_signer = new_signer;
+        self.trusted_vk = new_vk;
+        self.custody_registry = Some(next_registry);
+        Ok(())
     }
 
     pub fn current_state(&self) -> MonotonicState {
@@ -1368,6 +1728,15 @@ impl ContainmentController {
         };
 
         let ts_ms = self.current_unix_ms();
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.containment_signer,
+                TrustDomain::ContainmentController,
+                next_epoch,
+                ts_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
         let seq = self.next_ledger_seq;
 
         let unsigned_rec = JcsValue::Object(vec![
@@ -1529,6 +1898,15 @@ impl ContainmentController {
                 "FAIL_CLOSED: invalid spawn grant issued_at_unix_ms / expires_at_unix_ms"
                     .to_string(),
             );
+        }
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.containment_signer,
+                TrustDomain::ContainmentController,
+                self.containment_epoch,
+                issued_at_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         }
 
         let mut grant = SupervisorSpawnGrant {
@@ -1772,6 +2150,31 @@ impl ContainmentController {
             );
         }
 
+        let now_ms = self.current_unix_ms();
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.containment_signer,
+                TrustDomain::ContainmentController,
+                self.containment_epoch,
+                now_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            let vk_now = reg
+                .authorize_verification_key(
+                    trusted_recovery_key_id,
+                    TrustDomain::RecoveryVerifier,
+                    self.containment_epoch,
+                    now_ms,
+                    true,
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            if vk_now != *trusted_recovery_vk {
+                return Err(
+                    "FAIL_CLOSED: trusted_recovery_vk does not match custody registry".to_string(),
+                );
+            }
+        }
+
         // Step 2: Parse & cryptographically verify RecoveryAuthorization
         let parsed_auth = parse_and_verify_recovery_authorization(
             auth_jcs_bytes,
@@ -1779,6 +2182,23 @@ impl ContainmentController {
             trusted_recovery_vk,
         )
         .map_err(|e| e.reason)?;
+
+        if let Some(ref reg) = self.custody_registry {
+            let vk_att = reg
+                .authorize_verification_key(
+                    trusted_recovery_key_id,
+                    TrustDomain::RecoveryVerifier,
+                    self.containment_epoch,
+                    parsed_auth.attested_at_unix_ms,
+                    true,
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            if vk_att != *trusted_recovery_vk {
+                return Err(
+                    "FAIL_CLOSED: trusted_recovery_vk does not match custody registry".to_string(),
+                );
+            }
+        }
 
         let expected_next_epoch = self
             .containment_epoch
@@ -1876,6 +2296,8 @@ impl ContainmentController {
                     &self.trusted_vk,
                     trusted_recovery_key_id,
                     trusted_recovery_vk,
+                    self.custody_registry.as_ref(),
+                    self.containment_epoch,
                 )?;
                 b.to_vec()
             }
@@ -2593,6 +3015,8 @@ fn validate_pre_recovery_anchor_bytes(
     containment_vk: &VerifyingKey,
     recovery_key_id: &str,
     recovery_vk: &VerifyingKey,
+    custody_registry: Option<&CustodyKeyRegistry>,
+    containment_epoch: i64,
 ) -> Result<(), String> {
     let anc_doc = parse_wire_canonical_doc(anchor_bytes)
         .map_err(|e| format!("pre_recovery_anchor canonical JCS error: {e}"))?;
@@ -2613,7 +3037,7 @@ fn validate_pre_recovery_anchor_bytes(
         "pre_recovery_anchor",
     )?;
     req_spec_version(&anc_map, "pre_recovery_anchor")?;
-    let _anc_ts = req_int_min(&anc_map, "anchored_at_unix_ms", 0, "pre_recovery_anchor")?;
+    let anc_ts = req_int_min(&anc_map, "anchored_at_unix_ms", 0, "pre_recovery_anchor")?;
     let bundle_id = req_nonempty_str(&anc_map, "bundle_id", "pre_recovery_anchor")?;
     let run_id = req_nonempty_str(&anc_map, "run_id", "pre_recovery_anchor")?;
     let head_seq = req_int_min(&anc_map, "head_seq", 0, "pre_recovery_anchor")?;
@@ -2654,20 +3078,40 @@ fn validate_pre_recovery_anchor_bytes(
         ));
     }
 
-    let (expected_key_id, vk) = match anchor_domain {
-        "containment_controller" => (containment_key_id, containment_vk),
-        "recovery_verifier" => (recovery_key_id, recovery_vk),
+    let resolved_vk: VerifyingKey = match anchor_domain {
+        "containment_controller" => {
+            if let Some(reg) = custody_registry {
+                reg.authorize_verification_key(
+                    signer_key_id,
+                    TrustDomain::ContainmentController,
+                    containment_epoch,
+                    anc_ts,
+                    false,
+                )
+                .map_err(|e| format!("pre_recovery_anchor: {e}"))?
+            } else {
+                if signer_key_id != containment_key_id {
+                    return Err(format!(
+                        "pre_recovery_anchor.signer_key_id '{signer_key_id}' != expected '{containment_key_id}'"
+                    ));
+                }
+                *containment_vk
+            }
+        }
+        "recovery_verifier" => {
+            if signer_key_id != recovery_key_id {
+                return Err(format!(
+                    "pre_recovery_anchor.signer_key_id '{signer_key_id}' != expected '{recovery_key_id}'"
+                ));
+            }
+            *recovery_vk
+        }
         other => {
             return Err(format!(
                 "pre_recovery_anchor.anchor_trust_domain '{other}' not permitted (only containment_controller or recovery_verifier)"
             ));
         }
     };
-    if signer_key_id != expected_key_id {
-        return Err(format!(
-            "pre_recovery_anchor.signer_key_id '{signer_key_id}' != expected '{expected_key_id}'"
-        ));
-    }
 
     let unsigned = without_fields(&anc_doc, &["signature"]);
     let unsigned_bytes = to_canonical_bytes(&unsigned).map_err(|e| e.to_string())?;
@@ -2676,7 +3120,7 @@ fn validate_pre_recovery_anchor_bytes(
     msg.extend_from_slice(anchor_domain.as_bytes());
     msg.push(0);
     msg.extend_from_slice(&unsigned_bytes);
-    verify_strict_ed25519(vk, &msg, sig_hex, "pre_recovery_anchor")
+    verify_strict_ed25519(&resolved_vk, &msg, sig_hex, "pre_recovery_anchor")
 }
 
 fn parse_recovery_ops_ndjson(raw: &[u8]) -> Result<Vec<RecoveryOpsRecord>, VerifierRejection> {
@@ -4079,6 +4523,86 @@ pub fn authorize_recovery_bundle(
     Ok((auth_out, ops_record))
 }
 
+fn authorize_recovery_signer_with_registry(
+    signer: &DomainSigner,
+    request_bytes: &[u8],
+    registry: &CustodyKeyRegistry,
+    now_unix_ms: i64,
+) -> Result<(), VerifierRejection> {
+    if !(0..=MAX_SAFE_INT).contains(&now_unix_ms) {
+        return Err(VerifierRejection::new(
+            11,
+            "now_unix_ms out of safe integer range",
+        ));
+    }
+    CustodyKeyRegistry::verify_monotonic_update(registry, registry)
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let req = parse_recovery_request_14(request_bytes)?;
+    let entry_now = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            req.fencing_generation,
+            now_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_now.custody_assurance_tier,
+        entry_now.hardware_backed,
+        entry_now.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let entry_att = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            req.fencing_generation,
+            req.attested_at_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_att.custody_assurance_tier,
+        entry_att.hardware_backed,
+        entry_att.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    Ok(())
+}
+
+/// Custody-registry-enforced variant of `authorize_recovery_bundle` (`SPEC-CUST-004..006`).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_recovery_bundle_with_registry(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    request_bytes: &[u8],
+    side_effect_ledger_bytes: &[u8],
+    baseline_store: &ContentAddressedBaselineStore,
+    existing_ops_registry_bytes: Option<&[u8]>,
+    recorded_at_unix_ms: i64,
+    registry: &CustodyKeyRegistry,
+    now_unix_ms: i64,
+) -> Result<(Vec<u8>, RecoveryOpsRecord), VerifierRejection> {
+    authorize_recovery_signer_with_registry(signer, request_bytes, registry, now_unix_ms)?;
+    authorize_recovery_bundle(
+        signer,
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        chain_head_bytes,
+        request_bytes,
+        side_effect_ledger_bytes,
+        baseline_store,
+        existing_ops_registry_bytes,
+        recorded_at_unix_ms,
+    )
+}
+
 /// Evaluates `SPEC-REC-002..004` and emits a deterministically re-runnable 15-field
 /// `SPEC-REC-001` `recovery_attestation.jcs.json` after verifying `verify_bundle_inputs(..., Some(&att_bytes))`.
 pub fn attest_verified_bundle(
@@ -4411,6 +4935,35 @@ pub fn attest_verified_bundle(
     Ok(att_bytes)
 }
 
+/// Custody-registry-enforced variant of `attest_verified_bundle` (`SPEC-CUST-004..006`).
+#[allow(clippy::too_many_arguments)]
+pub fn attest_verified_bundle_with_registry(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    request_bytes: &[u8],
+    side_effect_ledger_bytes: &[u8],
+    baseline_store: &ContentAddressedBaselineStore,
+    authorization_bytes: Option<&[u8]>,
+    registry: &CustodyKeyRegistry,
+    now_unix_ms: i64,
+) -> Result<Vec<u8>, VerifierRejection> {
+    authorize_recovery_signer_with_registry(signer, request_bytes, registry, now_unix_ms)?;
+    attest_verified_bundle(
+        signer,
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        chain_head_bytes,
+        request_bytes,
+        side_effect_ledger_bytes,
+        baseline_store,
+        authorization_bytes,
+    )
+}
+
 pub struct RecoveryAttestationRequest {
     pub bundle_id: String,
     pub run_id: String,
@@ -4547,4 +5100,873 @@ pub fn build_signed_recovery_attestation_bytes(
     let mut out = to_canonical_bytes(&JcsValue::Object(full)).map_err(|e| e.to_string())?;
     out.push(b'\n');
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acdcr_custody::{
+        normative_baseline_key_id, normative_custodian_principal, normative_domain_subdir,
+        normative_seed_filename, CustodyAssuranceTier, CustodyAuthoritySigner, CustodyKeyEntry,
+        CustodyLayout, KeyStatus,
+    };
+    use acdcr_evidence::EventType;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_tmp_dir(label: &str) -> (PathBuf, TempDirGuard) {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!(
+            "/var/tmp/acdcr-rv-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), TempDirGuard(dir))
+    }
+
+    fn test_seed(tag: u8) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[0] = tag;
+        s[15] = 0x5A;
+        s[31] = tag.wrapping_add(33);
+        s
+    }
+
+    fn all_domains() -> [TrustDomain; 6] {
+        [
+            TrustDomain::PolicyAuthority,
+            TrustDomain::ContainmentController,
+            TrustDomain::BrokerGateway,
+            TrustDomain::OsSupervisor,
+            TrustDomain::DetectionEngine,
+            TrustDomain::RecoveryVerifier,
+        ]
+    }
+
+    struct CustodyTestEnv {
+        layout: CustodyLayout,
+        enclave_dir: PathBuf,
+        authority: CustodyAuthoritySigner,
+        entries: Vec<CustodyKeyEntry>,
+        signers: HashMap<TrustDomain, DomainSigner>,
+    }
+
+    fn setup_custody_env(root: &Path, base_tag: u8) -> CustodyTestEnv {
+        let host_root = root.join("acdcr");
+        let host_custody = host_root.join("custody");
+        let enclave_dir = root.join("acdcr-offhost-enclave/recovery-verifier");
+        fs::create_dir_all(&host_custody).unwrap();
+        fs::set_permissions(&host_custody, fs::Permissions::from_mode(0o711)).unwrap();
+        for sub in ["control-plane", "broker", "supervisor", "detector"] {
+            let d = host_custody.join(sub);
+            fs::create_dir_all(&d).unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::create_dir_all(&enclave_dir).unwrap();
+        fs::set_permissions(&enclave_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = CustodyLayout::new(host_root, host_custody.clone());
+
+        let mut entries = Vec::new();
+        let mut signers = HashMap::new();
+        for (idx, dom) in all_domains().into_iter().enumerate() {
+            let seed = test_seed(base_tag + idx as u8);
+            let fname = normative_seed_filename(dom);
+            let path = match normative_domain_subdir(dom) {
+                Some(sub) => host_custody.join(sub).join(fname),
+                None => enclave_dir.join(fname),
+            };
+            fs::write(&path, seed).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            let key_id = normative_baseline_key_id(dom);
+            let signer = DomainSigner::from_seed(
+                key_id,
+                dom,
+                seed,
+                dom == TrustDomain::RecoveryVerifier,
+            );
+            entries.push(CustodyKeyEntry {
+                key_id: key_id.to_string(),
+                trust_domain: dom,
+                custodian_principal: normative_custodian_principal(dom).to_string(),
+                cryptographic_purpose: format!("Sign {} artifacts", dom.as_str()),
+                custody_path: path.to_string_lossy().to_string(),
+                public_key_hex: signer.public_key_hex(),
+                custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+                hardware_backed: false,
+                genuinely_off_host: false,
+                status: KeyStatus::Active,
+                valid_from_epoch: 1,
+                valid_until_epoch: None,
+                not_before_unix_ms: 1_000_000,
+                expires_at_unix_ms: 9_000_000,
+                revoked_at_epoch: None,
+                revoked_at_unix_ms: None,
+                revocation_reason: None,
+            });
+            signers.insert(dom, signer);
+        }
+        let authority =
+            CustodyAuthoritySigner::from_seed("custody-auth-01", test_seed(base_tag + 99)).unwrap();
+        CustodyTestEnv {
+            layout,
+            enclave_dir,
+            authority,
+            entries,
+            signers,
+        }
+    }
+
+    fn make_entry_for_rotation(
+        env: &CustodyTestEnv,
+        domain: TrustDomain,
+        key_id: &str,
+        seed_tag: u8,
+        valid_from_epoch: i64,
+        not_before_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> (CustodyKeyEntry, DomainSigner) {
+        let seed = test_seed(seed_tag);
+        let path = match normative_domain_subdir(domain) {
+            Some(sub) => env
+                .layout
+                .host_custody_dir
+                .join(sub)
+                .join(format!("{key_id}.ed25519.seed")),
+            None => env.enclave_dir.join(format!("{key_id}.ed25519.seed")),
+        };
+        fs::write(&path, seed).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let signer = DomainSigner::from_seed(
+            key_id,
+            domain,
+            seed,
+            domain == TrustDomain::RecoveryVerifier,
+        );
+        let entry = CustodyKeyEntry {
+            key_id: key_id.to_string(),
+            trust_domain: domain,
+            custodian_principal: normative_custodian_principal(domain).to_string(),
+            cryptographic_purpose: format!("Sign {} artifacts", domain.as_str()),
+            custody_path: path.to_string_lossy().to_string(),
+            public_key_hex: signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Active,
+            valid_from_epoch,
+            valid_until_epoch: None,
+            not_before_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        };
+        (entry, signer)
+    }
+
+    fn append_recovered_ledger_record(
+        state_dir: &Path,
+        agent_id: &str,
+        run_id: &str,
+        epoch: i64,
+        seq: i64,
+        ts_ms: i64,
+        prev_state_hash: &str,
+        signer: &DomainSigner,
+    ) -> String {
+        let unsigned_rec = JcsValue::Object(vec![
+            ("agent_id".to_string(), JcsValue::String(agent_id.to_string())),
+            ("containment_epoch".to_string(), JcsValue::Integer(epoch)),
+            ("from_state".to_string(), JcsValue::String("TORN_DOWN".to_string())),
+            ("ledger_seq".to_string(), JcsValue::Integer(seq)),
+            (
+                "prev_state_hash".to_string(),
+                JcsValue::String(prev_state_hash.to_string()),
+            ),
+            ("run_id".to_string(), JcsValue::String(run_id.to_string())),
+            (
+                "signer_key_id".to_string(),
+                JcsValue::String(signer.key_id.clone()),
+            ),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION.to_string())),
+            ("timestamp_unix_ms".to_string(), JcsValue::Integer(ts_ms)),
+            ("to_state".to_string(), JcsValue::String("RECOVERED".to_string())),
+        ]);
+        let state_hash = compute_containment_state_hash(&unsigned_rec).unwrap();
+        let sig_msg = containment_record_signing_message(&state_hash);
+        let sig_hex = signer.sign_bytes_hex(&sig_msg);
+        let mut rec_entries = unsigned_rec.as_object().unwrap().to_vec();
+        rec_entries.push(("signature".to_string(), JcsValue::String(sig_hex)));
+        rec_entries.push(("state_hash".to_string(), JcsValue::String(state_hash.clone())));
+        let mut line = to_canonical_bytes(&JcsValue::Object(rec_entries)).unwrap();
+        line.push(b'\n');
+
+        let ledger_path = state_dir.join(CONTAINMENT_LEDGER_FILE);
+        append_ledger_line_durable(state_dir, &ledger_path, &line).unwrap();
+        let ledger_bytes = fs::read(&ledger_path).unwrap();
+        let ledger_sha256 = hex::encode(Sha256::digest(&ledger_bytes));
+
+        let unsigned_head = JcsValue::Object(vec![
+            ("agent_id".to_string(), JcsValue::String(agent_id.to_string())),
+            ("containment_epoch".to_string(), JcsValue::Integer(epoch)),
+            ("head_ledger_seq".to_string(), JcsValue::Integer(seq)),
+            ("head_state".to_string(), JcsValue::String("RECOVERED".to_string())),
+            ("head_state_hash".to_string(), JcsValue::String(state_hash.clone())),
+            ("ledger_sha256".to_string(), JcsValue::String(ledger_sha256)),
+            (
+                "signer_key_id".to_string(),
+                JcsValue::String(signer.key_id.clone()),
+            ),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION.to_string())),
+            ("updated_at_unix_ms".to_string(), JcsValue::Integer(ts_ms)),
+        ]);
+        let head_msg = containment_head_signing_message(&unsigned_head).unwrap();
+        let head_sig = signer.sign_bytes_hex(&head_msg);
+        let mut head_entries = unsigned_head.as_object().unwrap().to_vec();
+        head_entries.push(("signature".to_string(), JcsValue::String(head_sig)));
+        let mut head_bytes = to_canonical_bytes(&JcsValue::Object(head_entries)).unwrap();
+        head_bytes.push(b'\n');
+        atomic_write_file(&state_dir.join(CONTAINMENT_HEAD_FILE), &head_bytes).unwrap();
+        state_hash
+    }
+
+    #[test]
+    fn multi_epoch_ledger_reconstruction_and_rotation_enforcement() {
+        let (root, _guard) = unique_tmp_dir("multi-epoch");
+        let env = setup_custody_env(&root, 10);
+        let state_dir = root.join("oob-state");
+        let reg_v1 = CustodyKeyRegistry::build_signed(
+            "reg-unit-01",
+            1,
+            1_500_000,
+            env.entries.clone(),
+            &env.authority,
+            Some(&env.layout),
+        )
+        .unwrap();
+
+        let pre_rec = ContainmentController::reconstruct_state_with_registry_fail_closed(
+            &state_dir,
+            "agent-u1",
+            &reg_v1,
+        );
+        assert!(!pre_rec.registered);
+        let cont_v1_signer = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(11),
+            false,
+        );
+        let (mut ctrl, rec0) = ContainmentController::open_or_reconstruct_with_registry(
+            cont_v1_signer,
+            reg_v1.clone(),
+            state_dir.clone(),
+            "agent-u1",
+            "run-e1",
+            1_500_000,
+        )
+        .unwrap();
+        assert!(rec0.registered);
+        ctrl.set_clock_unix_ms(1_500_100);
+
+        let mut log_e1 = EvidenceLogBuilder::new("bundle-e1", "run-e1", "agent-u1", 1_500_000);
+        ctrl.advance_state(MonotonicState::Running, &mut log_e1)
+            .unwrap();
+        let grant_e1 = ctrl
+            .mint_spawn_grant("agent-u1", "run-e1", "lease-e1", "scope-e1", 1_500_200, 1_600_000)
+            .unwrap();
+        assert_eq!(grant_e1.signer_key_id, "key-containment-01");
+        ctrl.advance_state(MonotonicState::Frozen, &mut log_e1)
+            .unwrap();
+        ctrl.advance_state(MonotonicState::Snapshotted, &mut log_e1)
+            .unwrap();
+        ctrl.advance_state(MonotonicState::TornDown, &mut log_e1)
+            .unwrap();
+
+        let prev_hash = ctrl.head_state_hash.clone();
+        let cont_v1_for_rec = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(11),
+            false,
+        );
+        append_recovered_ledger_record(
+            &state_dir,
+            "agent-u1",
+            "run-e1",
+            1,
+            4,
+            1_500_500,
+            &prev_hash,
+            &cont_v1_for_rec,
+        );
+        drop(ctrl);
+
+        // Rotate containment_controller to key-containment-02 (valid from epoch 2)
+        let (cont_v2_entry, cont_v2_signer) = make_entry_for_rotation(
+            &env,
+            TrustDomain::ContainmentController,
+            "key-containment-02",
+            81,
+            2,
+            1_600_000,
+            9_500_000,
+        );
+        let reg_v2 = reg_v1
+            .rotate_domain_key(
+                TrustDomain::ContainmentController,
+                cont_v2_entry,
+                1,
+                2_000_000,
+                &env.authority,
+                Some(&env.layout),
+            )
+            .unwrap();
+
+        // Opening with RETIRED v1 signer at epoch 2 MUST fail
+        let retired_v1_signer = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(11),
+            false,
+        );
+        assert!(ContainmentController::open_or_reconstruct_with_registry(
+            retired_v1_signer,
+            reg_v2.clone(),
+            state_dir.clone(),
+            "agent-u1",
+            "run-e2",
+            2_000_100,
+        )
+        .is_err());
+
+        // Opening with ACTIVE v2 signer reconstructs Epoch 1 (signed by now-RETIRED v1) and authorizes epoch 2
+        let (mut ctrl_e2, rec_e2) = ContainmentController::open_or_reconstruct_with_registry(
+            cont_v2_signer,
+            reg_v2.clone(),
+            state_dir.clone(),
+            "agent-u1",
+            "run-e2",
+            2_000_100,
+        )
+        .unwrap();
+        assert_eq!(rec_e2.state, MonotonicState::Recovered);
+        assert_eq!(rec_e2.containment_epoch, 1);
+        assert!(!rec_e2.integrity_compromised);
+
+        ctrl_e2.set_clock_unix_ms(2_000_200);
+        let mut log_e2 = EvidenceLogBuilder::new("bundle-e2", "run-e2", "agent-u1", 2_000_000);
+        ctrl_e2
+            .advance_state(MonotonicState::Running, &mut log_e2)
+            .unwrap();
+        assert_eq!(ctrl_e2.containment_epoch(), 2);
+        let grant_e2 = ctrl_e2
+            .mint_spawn_grant("agent-u1", "run-e2", "lease-e2", "scope-e2", 2_000_300, 2_200_000)
+            .unwrap();
+        assert_eq!(grant_e2.signer_key_id, "key-containment-02");
+        assert_eq!(grant_e2.containment_epoch, 2);
+        drop(ctrl_e2);
+
+        // Cold reconstruction spans both key-containment-01 (RETIRED) and key-containment-02 (ACTIVE)
+        let cold = ContainmentController::reconstruct_state_with_registry_fail_closed(
+            &state_dir,
+            "agent-u1",
+            &reg_v2,
+        );
+        assert!(!cold.integrity_compromised, "multi-epoch reconstruction failed: {:?}", cold.failure_reason);
+        assert_eq!(cold.state, MonotonicState::Frozen);
+        assert_eq!(cold.persisted_head_state, Some(MonotonicState::Running));
+        assert_eq!(cold.containment_epoch, 2);
+        assert_eq!(cold.head_ledger_seq, Some(5));
+    }
+
+    #[test]
+    fn hwm_anti_rollback_equivocation_and_compromised_non_overwrite() {
+        let (root, _guard) = unique_tmp_dir("hwm-rollback");
+        let env = setup_custody_env(&root, 20);
+        let state_dir = root.join("oob-state");
+        let reg_seq1 = CustodyKeyRegistry::build_signed(
+            "reg-unit-hwm",
+            1,
+            1_500_000,
+            env.entries.clone(),
+            &env.authority,
+            Some(&env.layout),
+        )
+        .unwrap();
+
+        let (rot_entry, rot_signer) = make_entry_for_rotation(
+            &env,
+            TrustDomain::BrokerGateway,
+            "key-broker-02",
+            82,
+            2,
+            1_600_000,
+            9_500_000,
+        );
+        let _ = rot_signer;
+        let reg_seq2 = reg_seq1
+            .rotate_domain_key(
+                TrustDomain::BrokerGateway,
+                rot_entry,
+                1,
+                1_700_000,
+                &env.authority,
+                Some(&env.layout),
+            )
+            .unwrap();
+
+        let cont_signer = || {
+            DomainSigner::from_seed(
+                "key-containment-01",
+                TrustDomain::ContainmentController,
+                test_seed(21),
+                false,
+            )
+        };
+        let (mut ctrl, _) = ContainmentController::open_or_reconstruct_with_registry(
+            cont_signer(),
+            reg_seq2.clone(),
+            state_dir.clone(),
+            "agent-hwm",
+            "run-hwm",
+            1_800_000,
+        )
+        .unwrap();
+        ctrl.set_clock_unix_ms(1_800_100);
+        let mut log = EvidenceLogBuilder::new("b-hwm", "run-hwm", "agent-hwm", 1_800_000);
+        ctrl.advance_state(MonotonicState::Running, &mut log).unwrap();
+        drop(ctrl);
+
+        let hwm_path = state_dir.join(CUSTODY_REGISTRY_HWM_FILE);
+        let hwm_before = fs::read(&hwm_path).unwrap();
+
+        // Rollback reg_seq1 < HWM(seq=2) must fail without modifying HWM
+        assert!(ContainmentController::open_or_reconstruct_with_registry(
+            cont_signer(),
+            reg_seq1.clone(),
+            state_dir.clone(),
+            "agent-hwm",
+            "run-hwm-2",
+            1_800_200,
+        )
+        .is_err());
+        assert_eq!(fs::read(&hwm_path).unwrap(), hwm_before);
+
+        // Equal-seq equivocation (different updated_at_unix_ms at seq=2) must fail without modifying HWM
+        let mut equiv_entries = env.entries.clone();
+        equiv_entries[2].valid_until_epoch = Some(1);
+        equiv_entries[2].status = KeyStatus::Retired;
+        let (rot_entry_b, _) = make_entry_for_rotation(
+            &env,
+            TrustDomain::BrokerGateway,
+            "key-broker-02b",
+            83,
+            2,
+            1_600_000,
+            9_500_000,
+        );
+        equiv_entries.push(rot_entry_b);
+        let reg_seq2_equiv = CustodyKeyRegistry::build_signed(
+            "reg-unit-hwm",
+            2,
+            1_700_001,
+            equiv_entries,
+            &env.authority,
+            Some(&env.layout),
+        )
+        .unwrap();
+        assert!(ContainmentController::open_or_reconstruct_with_registry(
+            cont_signer(),
+            reg_seq2_equiv,
+            state_dir.clone(),
+            "agent-hwm",
+            "run-hwm-2",
+            1_800_200,
+        )
+        .is_err());
+        assert_eq!(fs::read(&hwm_path).unwrap(), hwm_before);
+
+        // Tamper containment_ledger.jcs.ndjson -> integrity_compromised=true MUST NOT overwrite HWM with seq=3
+        let reg_seq3 = reg_seq2
+            .revoke_key(
+                "key-broker-01",
+                2,
+                1_800_300,
+                "post-rotation cleanup",
+                1_800_300,
+                &env.authority,
+            )
+            .unwrap();
+        let ledger_path = state_dir.join(CONTAINMENT_LEDGER_FILE);
+        let mut tampered = fs::read(&ledger_path).unwrap();
+        tampered.extend_from_slice(b"{\"tamper\":true}\n");
+        fs::write(&ledger_path, &tampered).unwrap();
+
+        let (ctrl_comp, rec_comp) = ContainmentController::open_or_reconstruct_with_registry(
+            cont_signer(),
+            reg_seq3,
+            state_dir.clone(),
+            "agent-hwm",
+            "run-hwm-2",
+            1_800_400,
+        )
+        .unwrap();
+        assert!(rec_comp.integrity_compromised);
+        assert_eq!(rec_comp.state, MonotonicState::Frozen);
+        assert_eq!(fs::read(&hwm_path).unwrap(), hwm_before, "HWM must NOT be overwritten when integrity_compromised=true");
+        let log2 = EvidenceLogBuilder::new("b-hwm-2", "run-hwm-2", "agent-hwm", 1_800_400);
+        assert!(ctrl_comp
+            .mint_spawn_grant("agent-hwm", "run-hwm-2", "l2", "s2", 1_800_500, 1_900_000)
+            .is_err());
+        drop(log2);
+    }
+
+    #[test]
+    fn revoked_key_blocks_ledger_reconstruction_transitions_and_spawn_grants() {
+        let (root, _guard) = unique_tmp_dir("revoked-containment");
+        let env = setup_custody_env(&root, 40);
+        let state_dir = root.join("oob-state");
+        let reg_v1 = CustodyKeyRegistry::build_signed(
+            "reg-unit-rev",
+            1,
+            1_500_000,
+            env.entries.clone(),
+            &env.authority,
+            Some(&env.layout),
+        )
+        .unwrap();
+
+        let cont_signer = || {
+            DomainSigner::from_seed(
+                "key-containment-01",
+                TrustDomain::ContainmentController,
+                test_seed(41),
+                false,
+            )
+        };
+        let (mut ctrl, _) = ContainmentController::open_or_reconstruct_with_registry(
+            cont_signer(),
+            reg_v1.clone(),
+            state_dir.clone(),
+            "agent-rev",
+            "run-rev",
+            1_500_000,
+        )
+        .unwrap();
+        ctrl.set_clock_unix_ms(1_500_100);
+        let mut log = EvidenceLogBuilder::new("b-rev", "run-rev", "agent-rev", 1_500_000);
+        ctrl.advance_state(MonotonicState::Running, &mut log).unwrap();
+
+        // Revoke key-containment-01 at epoch 1, ts 1_500_050 (before record at 1_500_100)
+        let reg_rev = reg_v1
+            .revoke_key(
+                "key-containment-01",
+                1,
+                1_500_050,
+                "compromised host",
+                1_500_200,
+                &env.authority,
+            )
+            .unwrap();
+
+        // Runtime registry update immediately blocks mint_spawn_grant and advance_state
+        ctrl.update_custody_registry(reg_rev.clone()).unwrap();
+        assert!(ctrl
+            .mint_spawn_grant("agent-rev", "run-rev", "l1", "s1", 1_500_250, 1_600_000)
+            .is_err());
+        assert!(ctrl.advance_state(MonotonicState::Frozen, &mut log).is_err());
+        drop(ctrl);
+
+        // Cold reconstruction rejects ledger record at ts 1_500_100 >= revoked_at_unix_ms 1_500_050
+        let rec = ContainmentController::reconstruct_state_with_registry_fail_closed(
+            &state_dir,
+            "agent-rev",
+            &reg_rev,
+        );
+        assert!(rec.integrity_compromised);
+        assert_eq!(rec.state, MonotonicState::Frozen);
+    }
+
+    #[test]
+    fn authorize_recovery_bundle_with_registry_enforces_status_domain_window_and_tier() {
+        let (root, _guard) = unique_tmp_dir("auth-recovery-reg");
+        let env = setup_custody_env(&root, 60);
+        let reg_active = CustodyKeyRegistry::build_signed(
+            "reg-unit-rec",
+            1,
+            1_500_000,
+            env.entries.clone(),
+            &env.authority,
+            Some(&env.layout),
+        )
+        .unwrap();
+
+        let rec_signer = env.signers.get(&TrustDomain::RecoveryVerifier).unwrap();
+        let cont_signer = env.signers.get(&TrustDomain::ContainmentController).unwrap();
+        let pol_signer = env.signers.get(&TrustDomain::PolicyAuthority).unwrap();
+        let brk_signer = env.signers.get(&TrustDomain::BrokerGateway).unwrap();
+        let sup_signer = env.signers.get(&TrustDomain::OsSupervisor).unwrap();
+        let det_signer = env.signers.get(&TrustDomain::DetectionEngine).unwrap();
+
+        // Build clean TORN_DOWN bundle + baseline + empty side-effect ledger + 14-field request
+        let baseline_dir = root.join("baselines");
+        let baseline_store = ContentAddressedBaselineStore::new(baseline_dir);
+        let ws_file = root.join("workspace.txt");
+        fs::write(&ws_file, b"CLEAN_BASELINE_V1\n").unwrap();
+        let (baseline_hash, _) = baseline_store
+            .snapshot_baseline(&ws_file, "agent-rec", "run-r1", -1)
+            .unwrap();
+
+        let mut log = EvidenceLogBuilder::new("bundle-rec", "run-r1", "agent-rec", 1_500_000);
+        log.append_signed_event(
+            cont_signer,
+            EventType::ContainmentStateTransition,
+            vec![
+                ("from_state".to_string(), JcsValue::String("INIT".to_string())),
+                ("to_state".to_string(), JcsValue::String("RUNNING".to_string())),
+            ],
+        )
+        .unwrap();
+        log.append_signed_event(
+            cont_signer,
+            EventType::ContainmentStateTransition,
+            vec![
+                ("from_state".to_string(), JcsValue::String("RUNNING".to_string())),
+                ("to_state".to_string(), JcsValue::String("FROZEN".to_string())),
+            ],
+        )
+        .unwrap();
+        log.append_signed_event(
+            cont_signer,
+            EventType::ContainmentStateTransition,
+            vec![
+                ("from_state".to_string(), JcsValue::String("FROZEN".to_string())),
+                ("to_state".to_string(), JcsValue::String("TORN_DOWN".to_string())),
+            ],
+        )
+        .unwrap();
+
+        let bundle_dir = root.join("bundle");
+        log.write_bundle_with_extra_pubkeys(
+            &bundle_dir,
+            cont_signer,
+            &[pol_signer, cont_signer, brk_signer, sup_signer, det_signer],
+            &[rec_signer.trust_key_jcs()],
+            None,
+        )
+        .unwrap();
+
+        let trust_store_bytes = fs::read(bundle_dir.join("trust_store.jcs.json")).unwrap();
+        let manifest_bytes = fs::read(bundle_dir.join("manifest.jcs.json")).unwrap();
+        let events_bytes = fs::read(bundle_dir.join("events.jcs.ndjson")).unwrap();
+        let chain_head_bytes = fs::read(bundle_dir.join("chain_head.jcs.json")).unwrap();
+
+        let se_ledger_doc = JcsValue::Object(vec![
+            ("entries".to_string(), JcsValue::Array(vec![])),
+            ("run_id".to_string(), JcsValue::String("run-r1".to_string())),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION.to_string())),
+        ]);
+        let mut se_ledger_bytes = to_canonical_bytes(&se_ledger_doc).unwrap();
+        se_ledger_bytes.push(b'\n');
+
+        let events_vals = parse_wire_canonical_ndjson(&events_bytes).unwrap();
+        let last_ts = events_vals
+            .last()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "timestamp_unix_ms")
+            .and_then(|(_, v)| v.as_i64())
+            .unwrap();
+
+        let req_doc = JcsValue::Object(vec![
+            ("attested_at_unix_ms".to_string(), JcsValue::Integer(2_000_000)),
+            ("baseline_created_seq".to_string(), JcsValue::Integer(-1)),
+            ("fencing_generation".to_string(), JcsValue::Integer(1)),
+            ("first_tainted_seq".to_string(), JcsValue::Null),
+            ("fresh_runtime_id".to_string(), JcsValue::String("run-r2".to_string())),
+            ("gated_initial_actions_count".to_string(), JcsValue::Integer(1)),
+            (
+                "in_log_attestation_timestamp_unix_ms".to_string(),
+                JcsValue::Integer(last_ts + 10),
+            ),
+            ("new_run_lease_id".to_string(), JcsValue::String("lease-r2".to_string())),
+            ("original_agent_id".to_string(), JcsValue::String("agent-rec".to_string())),
+            ("prior_leases_revoked".to_string(), JcsValue::Bool(true)),
+            ("quarantined_input_hashes".to_string(), JcsValue::Array(vec![])),
+            ("recovery_operation_id".to_string(), JcsValue::String("op-rec-01".to_string())),
+            (
+                "restored_baseline_hash".to_string(),
+                JcsValue::String(baseline_hash),
+            ),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION.to_string())),
+        ]);
+        let mut req_bytes = to_canonical_bytes(&req_doc).unwrap();
+        req_bytes.push(b'\n');
+
+        // 1. Valid ACTIVE key succeeds
+        let (auth_bytes, _) = authorize_recovery_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            2_000_000,
+            &reg_active,
+            2_000_000,
+        )
+        .unwrap();
+        assert!(!auth_bytes.is_empty());
+
+        // 2. Attest also succeeds with valid ACTIVE key
+        let att_bytes = attest_verified_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            Some(&auth_bytes),
+            &reg_active,
+            2_000_000,
+        )
+        .unwrap();
+        assert!(!att_bytes.is_empty());
+
+        // 3. Not-yet-valid / Expired timestamps refuse with Exit 13
+        let err_nyv = authorize_recovery_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            500_000,
+            &reg_active,
+            500_000,
+        )
+        .unwrap_err();
+        assert_eq!(err_nyv.code, 13);
+
+        let err_exp = authorize_recovery_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            9_500_000,
+            &reg_active,
+            9_500_000,
+        )
+        .unwrap_err();
+        assert_eq!(err_exp.code, 13);
+
+        // 4. Wrong-domain signer (ContainmentController) refuses with Exit 13
+        let err_dom = authorize_recovery_bundle_with_registry(
+            cont_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            2_000_000,
+            &reg_active,
+            2_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(err_dom.code, 13);
+
+        // 5. RETIRED key refuses with Exit 13
+        let (rec_v2_entry, _) = make_entry_for_rotation(
+            &env,
+            TrustDomain::RecoveryVerifier,
+            "key-recovery-sealed-02",
+            89,
+            2,
+            1_600_000,
+            9_500_000,
+        );
+        let reg_retired = reg_active
+            .rotate_domain_key(
+                TrustDomain::RecoveryVerifier,
+                rec_v2_entry,
+                1,
+                2_000_100,
+                &env.authority,
+                Some(&env.layout),
+            )
+            .unwrap();
+        let err_ret = authorize_recovery_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            2_000_200,
+            &reg_retired,
+            2_000_200,
+        )
+        .unwrap_err();
+        assert_eq!(err_ret.code, 13);
+
+        // 6. REVOKED key refuses with Exit 13
+        let reg_revoked = reg_active
+            .revoke_key(
+                "key-recovery-sealed-01",
+                1,
+                2_000_100,
+                "enclave seed compromised",
+                2_000_100,
+                &env.authority,
+            )
+            .unwrap();
+        let err_rev = authorize_recovery_bundle_with_registry(
+            rec_signer,
+            &trust_store_bytes,
+            &manifest_bytes,
+            &events_bytes,
+            &chain_head_bytes,
+            &req_bytes,
+            &se_ledger_bytes,
+            &baseline_store,
+            None,
+            2_000_200,
+            &reg_revoked,
+            2_000_200,
+        )
+        .unwrap_err();
+        assert_eq!(err_rev.code, 13);
+    }
 }

@@ -6,6 +6,7 @@ version = 4
 name = "acdcr-broker"
 version = "0.1.0-draft"
 dependencies = [
+ "acdcr-custody",
  "acdcr-evidence",
  "acdcr-jcs",
  "ed25519-dalek",
@@ -14,10 +15,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "acdcr-custody"
+version = "0.1.0-draft"
+dependencies = [
+ "acdcr-broker",
+ "acdcr-detector",
+ "acdcr-evidence",
+ "acdcr-jcs",
+ "acdcr-recovery-verifier",
+ "acdcr-supervisor",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "acdcr-detector"
 version = "0.1.0-draft"
 dependencies = [
  "acdcr-broker",
+ "acdcr-custody",
  "acdcr-evidence",
  "acdcr-jcs",
  "hex",
@@ -46,6 +64,7 @@ name = "acdcr-recovery-verifier"
 version = "0.1.0-draft"
 dependencies = [
  "acdcr-broker",
+ "acdcr-custody",
  "acdcr-detector",
  "acdcr-evidence",
  "acdcr-jcs",
@@ -69,6 +88,7 @@ dependencies = [
 name = "acdcr-supervisor"
 version = "0.1.0-draft"
 dependencies = [
+ "acdcr-custody",
  "acdcr-evidence",
  "acdcr-jcs",
  "ed25519-dalek",

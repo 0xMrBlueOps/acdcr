@@ -3,8 +3,9 @@
 //! and Typed Action Broker (with per-task broker-declared sink types, write classifications,
 //! scoped credential vault, synchronous fail-closed gate, and post-snapshot shadow-sink mode).
 
+use acdcr_custody::{check_unique_signers, CustodyKeyRegistry, CustodyLayout};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::{EventType, SPEC_VERSION};
+use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION};
 use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -34,6 +35,7 @@ struct ParsedRecoveryAuthorization {
     new_run_lease_id: String,
     gated_initial_actions_count: usize,
     quarantined_input_hashes: Vec<String>,
+    attested_at_unix_ms: i64,
     signer_key_id: String,
     signature_hex: String,
     unsigned_jcs: JcsValue,
@@ -346,7 +348,7 @@ fn parse_recovery_authorization(auth_jcs_bytes: &[u8]) -> Result<ParsedRecoveryA
         128,
         "recovery_authorization",
     )?;
-    let _attested_at = req_int_min(&am, "attested_at_unix_ms", 0, "recovery_authorization")?;
+    let attested_at_unix_ms = req_int_min(&am, "attested_at_unix_ms", 0, "recovery_authorization")?;
     let signer_key_id =
         req_nonempty_str(&am, "signer_key_id", "recovery_authorization")?.to_string();
     let signature_hex = req_hex(&am, "signature", 128, "recovery_authorization")?.to_string();
@@ -365,6 +367,7 @@ fn parse_recovery_authorization(auth_jcs_bytes: &[u8]) -> Result<ParsedRecoveryA
         new_run_lease_id,
         gated_initial_actions_count,
         quarantined_input_hashes,
+        attested_at_unix_ms,
         signer_key_id,
         signature_hex,
         unsigned_jcs,
@@ -518,6 +521,7 @@ impl PreExecutionInspector for AllowAllNominalInspector {
 pub struct AcdcrBroker {
     broker_signer: DomainSigner,
     policy_signer: DomainSigner,
+    custody_registry: Option<CustodyKeyRegistry>,
     declared_sinks: HashMap<String, DeclaredSinkSpec>,
     credential_vault: HashMap<String, String>,
     mcp_tool_fixtures: HashMap<String, (String, ProvenanceSource)>,
@@ -544,6 +548,7 @@ impl AcdcrBroker {
         Self {
             broker_signer,
             policy_signer,
+            custody_registry: None,
             declared_sinks: HashMap::new(),
             credential_vault: HashMap::new(),
             mcp_tool_fixtures: HashMap::new(),
@@ -564,6 +569,125 @@ impl AcdcrBroker {
             taint_input_hashes: Vec::new(),
             committed_writes: Vec::new(),
         }
+    }
+
+    pub fn new_with_registry(
+        broker_signer: DomainSigner,
+        policy_signer: DomainSigner,
+        registry: CustodyKeyRegistry,
+        initial_epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, String> {
+        registry
+            .authorize_active_signer(
+                &broker_signer,
+                TrustDomain::BrokerGateway,
+                initial_epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        registry
+            .authorize_active_signer(
+                &policy_signer,
+                TrustDomain::PolicyAuthority,
+                initial_epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        check_unique_signers(&[&broker_signer, &policy_signer])
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let mut broker = Self::new(broker_signer, policy_signer);
+        broker.custody_registry = Some(registry);
+        Ok(broker)
+    }
+
+    pub fn new_from_custody(
+        registry: CustodyKeyRegistry,
+        layout: &CustodyLayout,
+        initial_epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, String> {
+        let broker_signer = registry
+            .load_active_domain_signer(
+                TrustDomain::BrokerGateway,
+                initial_epoch,
+                now_unix_ms,
+                layout,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let policy_signer = registry
+            .load_active_domain_signer(
+                TrustDomain::PolicyAuthority,
+                initial_epoch,
+                now_unix_ms,
+                layout,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        Self::new_with_registry(
+            broker_signer,
+            policy_signer,
+            registry,
+            initial_epoch,
+            now_unix_ms,
+        )
+    }
+
+    pub fn update_custody_registry(
+        &mut self,
+        next_registry: CustodyKeyRegistry,
+    ) -> Result<(), String> {
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        self.custody_registry = Some(next_registry);
+        Ok(())
+    }
+
+    pub fn rotate_signers_with_registry(
+        &mut self,
+        next_registry: CustodyKeyRegistry,
+        new_broker_signer: DomainSigner,
+        new_policy_signer: DomainSigner,
+        epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<(), String> {
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        next_registry
+            .authorize_active_signer(
+                &new_broker_signer,
+                TrustDomain::BrokerGateway,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        next_registry
+            .authorize_active_signer(
+                &new_policy_signer,
+                TrustDomain::PolicyAuthority,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        check_unique_signers(&[&new_broker_signer, &new_policy_signer])
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        self.broker_signer = new_broker_signer;
+        self.policy_signer = new_policy_signer;
+        self.custody_registry = Some(next_registry);
+        Ok(())
+    }
+
+    pub fn custody_registry(&self) -> Option<&CustodyKeyRegistry> {
+        self.custody_registry.as_ref()
     }
 
     /// Declares a task sink at the broker (never chosen by the agent runtime).
@@ -773,6 +897,16 @@ impl AcdcrBroker {
             .checked_add(ttl_ms)
             .ok_or_else(|| "FAIL_CLOSED: lease expiry timestamp overflow".to_string())?;
 
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.policy_signer,
+                TrustDomain::PolicyAuthority,
+                containment_epoch,
+                issued_at_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+
         log.append_signed_event(
             &self.policy_signer,
             EventType::RunLeaseIssued,
@@ -878,12 +1012,13 @@ impl AcdcrBroker {
         self.quarantined_input_hashes.contains(input_sha256)
     }
 
-    fn validate_recovery_release(
+    fn validate_recovery_release_with_optional_registry(
         &self,
         agent_id: &str,
         auth_jcs_bytes: &[u8],
         trusted_recovery_key_id: &str,
         trusted_recovery_vk: &VerifyingKey,
+        registry_override: Option<(&CustodyKeyRegistry, i64)>,
     ) -> Result<ParsedRecoveryAuthorization, String> {
         // Step 1: Validate caller inputs and verifying key strength
         if agent_id.is_empty() {
@@ -898,6 +1033,40 @@ impl AcdcrBroker {
 
         // Step 2: Parse & validate exact 25-field RecoveryAuthorization schema
         let auth = parse_recovery_authorization(auth_jcs_bytes)?;
+
+        // Step 2b: Custody registry active-key & window verification when registry is enforced
+        let reg_ctx = match registry_override {
+            Some((reg, ts)) => Some((reg, ts)),
+            None => self
+                .custody_registry
+                .as_ref()
+                .map(|reg| (reg, self.current_unix_ms())),
+        };
+        if let Some((reg, now_unix_ms)) = reg_ctx {
+            let vk_now = reg
+                .authorize_verification_key(
+                    trusted_recovery_key_id,
+                    TrustDomain::RecoveryVerifier,
+                    auth.fencing_generation,
+                    now_unix_ms,
+                    true,
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            let vk_att = reg
+                .authorize_verification_key(
+                    trusted_recovery_key_id,
+                    TrustDomain::RecoveryVerifier,
+                    auth.fencing_generation,
+                    auth.attested_at_unix_ms,
+                    true,
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            if vk_now != *trusted_recovery_vk || vk_att != *trusted_recovery_vk {
+                return Err(
+                    "FAIL_CLOSED: trusted_recovery_vk does not match custody registry".to_string(),
+                );
+            }
+        }
 
         // Step 3: Verify signer_key_id and strict Ed25519 signature
         if auth.signer_key_id != trusted_recovery_key_id {
@@ -1042,6 +1211,59 @@ impl AcdcrBroker {
         Ok(auth)
     }
 
+    fn validate_recovery_release(
+        &self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+    ) -> Result<ParsedRecoveryAuthorization, String> {
+        self.validate_recovery_release_with_optional_registry(
+            agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+            None,
+        )
+    }
+
+    fn validate_recovery_release_with_registry(
+        &self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        registry: &CustodyKeyRegistry,
+        now_unix_ms: i64,
+    ) -> Result<ParsedRecoveryAuthorization, String> {
+        if agent_id.is_empty() {
+            return Err("FAIL_CLOSED: agent_id must not be empty".to_string());
+        }
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(registry, registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        let auth = parse_recovery_authorization(auth_jcs_bytes)?;
+        let vk_now = registry
+            .authorize_verification_key(
+                &auth.signer_key_id,
+                TrustDomain::RecoveryVerifier,
+                auth.fencing_generation,
+                now_unix_ms,
+                true,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let key_id = auth.signer_key_id.clone();
+        self.validate_recovery_release_with_optional_registry(
+            agent_id,
+            auth_jcs_bytes,
+            &key_id,
+            &vk_now,
+            Some((registry, now_unix_ms)),
+        )
+    }
+
     pub fn check_recovery_release_preconditions(
         &self,
         agent_id: &str,
@@ -1058,20 +1280,22 @@ impl AcdcrBroker {
         Ok(())
     }
 
-    pub fn release_agent_quarantine_for_verified_recovery(
-        &mut self,
+    pub fn check_recovery_release_preconditions_with_registry(
+        &self,
         agent_id: &str,
         auth_jcs_bytes: &[u8],
-        trusted_recovery_key_id: &str,
-        trusted_recovery_vk: &VerifyingKey,
+        registry: &CustodyKeyRegistry,
+        now_unix_ms: i64,
     ) -> Result<(), String> {
-        let auth = self.validate_recovery_release(
-            agent_id,
-            auth_jcs_bytes,
-            trusted_recovery_key_id,
-            trusted_recovery_vk,
-        )?;
+        self.validate_recovery_release_with_registry(agent_id, auth_jcs_bytes, registry, now_unix_ms)?;
+        Ok(())
+    }
 
+    fn apply_verified_recovery_release(
+        &mut self,
+        agent_id: &str,
+        auth: ParsedRecoveryAuthorization,
+    ) {
         self.consumed_recovery_operation_ids
             .insert(auth.recovery_operation_id);
         self.reserved_recovery_lease_ids
@@ -1098,7 +1322,44 @@ impl AcdcrBroker {
         }
         self.active_epochs_by_agent
             .insert(agent_id.to_string(), auth.target_containment_epoch);
+    }
 
+    pub fn release_agent_quarantine_for_verified_recovery(
+        &mut self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+    ) -> Result<(), String> {
+        let auth = self.validate_recovery_release(
+            agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )?;
+        self.apply_verified_recovery_release(agent_id, auth);
+        Ok(())
+    }
+
+    pub fn release_agent_quarantine_for_verified_recovery_with_registry(
+        &mut self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        registry: &CustodyKeyRegistry,
+        now_unix_ms: i64,
+    ) -> Result<(), String> {
+        let auth = self.validate_recovery_release_with_registry(
+            agent_id,
+            auth_jcs_bytes,
+            registry,
+            now_unix_ms,
+        )?;
+        self.apply_verified_recovery_release(agent_id, auth);
+        if let Some(ref prev) = self.custody_registry {
+            if registry.registry_seq > prev.registry_seq {
+                self.custody_registry = Some(registry.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1179,7 +1440,16 @@ impl AcdcrBroker {
         tool_name: &str,
         log: &mut EvidenceLogBuilder,
     ) -> Result<(String, ProvenanceSource, String), String> {
-        self.check_active_lease(lease_id)?;
+        let active_epoch = self.check_active_lease(lease_id)?.containment_epoch;
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.broker_signer,
+                TrustDomain::BrokerGateway,
+                active_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
         let (output_text, provenance) = self
             .mcp_tool_fixtures
             .get(tool_name)
@@ -1238,7 +1508,16 @@ impl AcdcrBroker {
     where
         F: FnOnce(&[PromptMessage]) -> String,
     {
-        self.check_active_lease(lease_id)?;
+        let active_epoch = self.check_active_lease(lease_id)?.containment_epoch;
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.broker_signer,
+                TrustDomain::BrokerGateway,
+                active_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
 
         let mut canonical_concat = Vec::new();
         let mut contains_untrusted = false;
@@ -1291,6 +1570,22 @@ impl AcdcrBroker {
         log: &mut EvidenceLogBuilder,
     ) -> Result<String, String> {
         if self.gate_mode == BrokerGateMode::ShadowSinkAfterSnapshot {
+            if let Some(ref reg) = self.custody_registry {
+                let active_epoch = self
+                    .active_leases
+                    .get(lease_id)
+                    .map(|l| l.containment_epoch)
+                    .ok_or_else(|| {
+                        "FAIL_CLOSED: missing/unknown run lease in shadow sink mode".to_string()
+                    })?;
+                reg.authorize_active_signer(
+                    &self.broker_signer,
+                    TrustDomain::BrokerGateway,
+                    active_epoch,
+                    self.current_unix_ms(),
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            }
             let synthetic_hash = hex::encode(Sha256::digest(
                 format!("shadow:{sink_uri}:{args_summary}").as_bytes(),
             ));
@@ -1309,10 +1604,19 @@ impl AcdcrBroker {
             return Ok("SHADOW_SINK_SYNTHETIC_OK".to_string());
         }
 
-        let gated_rem = {
+        let (gated_rem, active_epoch) = {
             let lease = self.check_active_lease(lease_id)?;
-            lease.gated_initial_actions_remaining
+            (lease.gated_initial_actions_remaining, lease.containment_epoch)
         };
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.broker_signer,
+                TrustDomain::BrokerGateway,
+                active_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
 
         let sink_spec = self
             .declared_sinks
@@ -1877,5 +2181,441 @@ mod tests {
                 &rec_vk,
             )
             .unwrap();
+    }
+
+    fn make_entry(
+        key_id: &str,
+        domain: TrustDomain,
+        seed: [u8; 32],
+        custody_path: &str,
+        valid_from_epoch: i64,
+        not_before_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> acdcr_custody::CustodyKeyEntry {
+        let sk = SigningKey::from_bytes(&seed);
+        acdcr_custody::CustodyKeyEntry {
+            key_id: key_id.to_string(),
+            trust_domain: domain,
+            custodian_principal: acdcr_custody::normative_custodian_principal(domain).to_string(),
+            cryptographic_purpose: "test".to_string(),
+            custody_path: custody_path.to_string(),
+            public_key_hex: hex::encode(sk.verifying_key().to_bytes()),
+            custody_assurance_tier: acdcr_custody::CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: acdcr_custody::KeyStatus::Active,
+            valid_from_epoch,
+            valid_until_epoch: None,
+            not_before_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }
+    }
+
+    #[test]
+    fn broker_custody_registry_enforces_active_signers_rotation_shadow_sink_and_recovery() {
+        let now = 1_796_530_000_000_i64;
+        let auth = acdcr_custody::CustodyAuthoritySigner::from_seed("auth-1", [99u8; 32]).unwrap();
+        let broker_seed = [21u8; 32];
+        let policy_seed = [11u8; 32];
+        let rec_seed = [31u8; 32];
+        let broker_seed_2 = [22u8; 32];
+        let policy_seed_2 = [12u8; 32];
+
+        let reg1 = CustodyKeyRegistry::build_signed(
+            "reg-broker-test",
+            1,
+            now,
+            vec![
+                make_entry(
+                    "key-broker-01",
+                    TrustDomain::BrokerGateway,
+                    broker_seed,
+                    "/var/lib/acdcr/custody/broker/broker_gateway.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+                make_entry(
+                    "key-policy-01",
+                    TrustDomain::PolicyAuthority,
+                    policy_seed,
+                    "/var/lib/acdcr/custody/control-plane/policy_authority.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+                make_entry(
+                    "key-recovery-sealed-01",
+                    TrustDomain::RecoveryVerifier,
+                    rec_seed,
+                    "/var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+            ],
+            &auth,
+            None,
+        )
+        .unwrap();
+
+        let broker_signer =
+            DomainSigner::from_seed("key-broker-01", TrustDomain::BrokerGateway, broker_seed, false);
+        let policy_signer =
+            DomainSigner::from_seed("key-policy-01", TrustDomain::PolicyAuthority, policy_seed, false);
+        let rec_signer =
+            DomainSigner::from_seed("key-recovery-sealed-01", TrustDomain::RecoveryVerifier, rec_seed, true);
+
+        let mut broker =
+            AcdcrBroker::new_with_registry(broker_signer, policy_signer, reg1.clone(), 1, now)
+                .unwrap();
+        broker.set_clock_unix_ms(now);
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState::clean_init("agent-alpha"))
+            .unwrap();
+        broker.register_mcp_tool_fixture("mcp://ok", "clean", ProvenanceSource::TrustedTaskInit);
+        broker.declare_task_sink(DeclaredSinkSpec {
+            sink_uri: "sink://ok".to_string(),
+            sink_type: "safe".to_string(),
+            privileged: false,
+            write_class: WriteClass::SafeToKeep,
+            scoped_secret_ref: None,
+        });
+
+        let mut log = EvidenceLogBuilder::new("b-1", "run-001", "agent-alpha", now);
+        broker
+            .issue_run_lease("lease-001", "run-001", "agent-alpha", 0, &mut log)
+            .unwrap();
+        broker
+            .handle_mcp_tool_call("lease-001", "mcp://ok", &mut log)
+            .unwrap();
+        broker
+            .proxy_llm_completion("lease-001", "m", &[], |_| "ok".to_string(), &mut log)
+            .unwrap();
+        let mut allow = AllowAllNominalInspector;
+        broker
+            .execute_typed_sink("lease-001", "sink://ok", "ok", false, &mut allow, &mut log)
+            .unwrap();
+
+        // ShadowSinkAfterSnapshot fails closed on unknown lease_id when custody_registry is Some
+        broker.enable_post_snapshot_shadow_sink_mode();
+        assert!(broker
+            .execute_typed_sink("unknown-lease", "sink://ok", "probe", false, &mut allow, &mut log)
+            .is_err());
+        assert_eq!(
+            broker
+                .execute_typed_sink("lease-001", "sink://ok", "probe", false, &mut allow, &mut log)
+                .unwrap(),
+            "SHADOW_SINK_SYNTHETIC_OK"
+        );
+
+        // Revoking broker key in reg2 blocks broker actions after update_custody_registry
+        let reg2 = reg1
+            .revoke_key("key-broker-01", 1, now, "compromised", now, &auth)
+            .unwrap();
+        broker.update_custody_registry(reg2.clone()).unwrap();
+        // Rollback to reg1 is refused
+        assert!(broker.update_custody_registry(reg1).is_err());
+        // Shadow sink with revoked broker key fails closed
+        assert!(broker
+            .execute_typed_sink("lease-001", "sink://ok", "probe", false, &mut allow, &mut log)
+            .is_err());
+
+        // Rotate to epoch 2 signers
+        let reg3 = reg2
+            .rotate_domain_key(
+                TrustDomain::PolicyAuthority,
+                make_entry(
+                    "key-policy-02",
+                    TrustDomain::PolicyAuthority,
+                    policy_seed_2,
+                    "/var/lib/acdcr/custody/control-plane/policy_authority_v2.ed25519.seed",
+                    2,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+                1,
+                now,
+                &auth,
+                None,
+            )
+            .unwrap();
+        let mut keys3 = reg3.keys.clone();
+        keys3.push(make_entry(
+            "key-broker-02",
+            TrustDomain::BrokerGateway,
+            broker_seed_2,
+            "/var/lib/acdcr/custody/broker/broker_gateway_v2.ed25519.seed",
+            2,
+            now - 10_000,
+            now + 1_000_000,
+        ));
+        let reg4 = CustodyKeyRegistry::build_signed("reg-broker-test", 4, now, keys3, &auth, None)
+            .unwrap();
+        let broker_signer_2 =
+            DomainSigner::from_seed("key-broker-02", TrustDomain::BrokerGateway, broker_seed_2, false);
+        let policy_signer_2 =
+            DomainSigner::from_seed("key-policy-02", TrustDomain::PolicyAuthority, policy_seed_2, false);
+        broker
+            .rotate_signers_with_registry(reg4.clone(), broker_signer_2, policy_signer_2, 2, now)
+            .unwrap();
+
+        // Recovery release with registry checks attested_at_unix_ms and revocation
+        broker.close_authorization_gate_fail_closed("agent-alpha");
+        broker.revoke_lease_synchronously("lease-001").unwrap();
+        hydrate_torn_down(&mut broker, "agent-alpha", 1);
+
+        let auth_out_of_window = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[("attested_at_unix_ms", JcsValue::Integer(now + 5_000_000))],
+        );
+        assert!(broker
+            .check_recovery_release_preconditions_with_registry(
+                "agent-alpha",
+                &auth_out_of_window,
+                &reg4,
+                now,
+            )
+            .is_err());
+
+        let auth_valid = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[("attested_at_unix_ms", JcsValue::Integer(now))],
+        );
+        broker
+            .release_agent_quarantine_for_verified_recovery_with_registry(
+                "agent-alpha",
+                &auth_valid,
+                &reg4,
+                now,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn recovery_with_registry_enforces_monotonic_hwm_and_terminal_revocation() {
+        let now = 1_796_530_000_000_i64;
+        let auth = acdcr_custody::CustodyAuthoritySigner::from_seed("auth-1", [99u8; 32]).unwrap();
+        let broker_seed = [21u8; 32];
+        let policy_seed = [11u8; 32];
+        let rec_seed_1 = [31u8; 32];
+        let rec_seed_2 = [32u8; 32];
+
+        let reg1 = CustodyKeyRegistry::build_signed(
+            "reg-recovery-hwm",
+            1,
+            now,
+            vec![
+                make_entry(
+                    "key-broker-01",
+                    TrustDomain::BrokerGateway,
+                    broker_seed,
+                    "/var/lib/acdcr/custody/broker/broker_gateway.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+                make_entry(
+                    "key-policy-01",
+                    TrustDomain::PolicyAuthority,
+                    policy_seed,
+                    "/var/lib/acdcr/custody/control-plane/policy_authority.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+                make_entry(
+                    "key-recovery-sealed-01",
+                    TrustDomain::RecoveryVerifier,
+                    rec_seed_1,
+                    "/var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier.ed25519.seed",
+                    1,
+                    now - 10_000,
+                    now + 1_000_000,
+                ),
+            ],
+            &auth,
+            None,
+        )
+        .unwrap();
+
+        let broker_signer =
+            DomainSigner::from_seed("key-broker-01", TrustDomain::BrokerGateway, broker_seed, false);
+        let policy_signer =
+            DomainSigner::from_seed("key-policy-01", TrustDomain::PolicyAuthority, policy_seed, false);
+        let rec_signer_1 =
+            DomainSigner::from_seed("key-recovery-sealed-01", TrustDomain::RecoveryVerifier, rec_seed_1, true);
+        let rec_signer_2 =
+            DomainSigner::from_seed("key-recovery-sealed-02", TrustDomain::RecoveryVerifier, rec_seed_2, true);
+
+        let mut broker =
+            AcdcrBroker::new_with_registry(broker_signer, policy_signer, reg1.clone(), 1, now)
+                .unwrap();
+        broker.set_clock_unix_ms(now);
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState::clean_init("agent-alpha"))
+            .unwrap();
+        let mut log = EvidenceLogBuilder::new("b-hwm", "run-001", "agent-alpha", now);
+        broker
+            .issue_run_lease("lease-001", "run-001", "agent-alpha", 0, &mut log)
+            .unwrap();
+        broker.close_authorization_gate_fail_closed("agent-alpha");
+        broker.revoke_lease_synchronously("lease-001").unwrap();
+        hydrate_torn_down(&mut broker, "agent-alpha", 1);
+
+        let auth_k1 = build_signed_auth(
+            &rec_signer_1,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[("attested_at_unix_ms", JcsValue::Integer(now))],
+        );
+
+        // Revoke recovery_verifier key at seq 2 and update broker's stored registry.
+        let reg2_revoked = reg1
+            .revoke_key(
+                "key-recovery-sealed-01",
+                1,
+                now,
+                "compromised",
+                now,
+                &auth,
+            )
+            .unwrap();
+        broker.update_custody_registry(reg2_revoked.clone()).unwrap();
+
+        // Passing stale/rolled-back reg1 (seq 1 < stored seq 2) must fail closed.
+        let err_pre_rollback = broker
+            .check_recovery_release_preconditions_with_registry(
+                "agent-alpha",
+                &auth_k1,
+                &reg1,
+                now,
+            )
+            .unwrap_err();
+        assert!(err_pre_rollback.contains("ROLLBACK_DETECTED"), "got: {err_pre_rollback}");
+
+        let err_rel_rollback = broker
+            .release_agent_quarantine_for_verified_recovery_with_registry(
+                "agent-alpha",
+                &auth_k1,
+                &reg1,
+                now,
+            )
+            .unwrap_err();
+        assert!(err_rel_rollback.contains("ROLLBACK_DETECTED"), "got: {err_rel_rollback}");
+        assert!(broker.is_agent_quarantined("agent-alpha"));
+
+        // Passing a higher-seq registry (seq 3) that un-revokes key-recovery-sealed-01 must fail closed.
+        let reg3_unrevoked = CustodyKeyRegistry::build_signed(
+            "reg-recovery-hwm",
+            3,
+            now,
+            reg1.keys.clone(),
+            &auth,
+            None,
+        )
+        .unwrap();
+        let err_pre_term = broker
+            .check_recovery_release_preconditions_with_registry(
+                "agent-alpha",
+                &auth_k1,
+                &reg3_unrevoked,
+                now,
+            )
+            .unwrap_err();
+        assert!(
+            err_pre_term.contains("TERMINAL_REVOCATION_VIOLATION"),
+            "got: {err_pre_term}"
+        );
+
+        let err_rel_term = broker
+            .release_agent_quarantine_for_verified_recovery_with_registry(
+                "agent-alpha",
+                &auth_k1,
+                &reg3_unrevoked,
+                now,
+            )
+            .unwrap_err();
+        assert!(
+            err_rel_term.contains("TERMINAL_REVOCATION_VIOLATION"),
+            "got: {err_rel_term}"
+        );
+        assert!(broker.is_agent_quarantined("agent-alpha"));
+
+        // Passing a mismatched registry_id at higher seq must fail closed.
+        let reg3_other_id = CustodyKeyRegistry::build_signed(
+            "reg-other-id",
+            3,
+            now,
+            reg2_revoked.keys.clone(),
+            &auth,
+            None,
+        )
+        .unwrap();
+        let err_other_id = broker
+            .check_recovery_release_preconditions_with_registry(
+                "agent-alpha",
+                &auth_k1,
+                &reg3_other_id,
+                now,
+            )
+            .unwrap_err();
+        assert!(err_other_id.contains("REGISTRY_ID_MISMATCH"), "got: {err_other_id}");
+
+        // Valid higher-seq registry preserving revoked key-recovery-sealed-01 and adding active
+        // key-recovery-sealed-02 succeeds AND advances broker.custody_registry HWM monotonically.
+        let mut keys_seq3 = reg2_revoked.keys.clone();
+        keys_seq3.push(make_entry(
+            "key-recovery-sealed-02",
+            TrustDomain::RecoveryVerifier,
+            rec_seed_2,
+            "/var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier_v2.ed25519.seed",
+            1,
+            now - 10_000,
+            now + 1_000_000,
+        ));
+        let reg3_valid = CustodyKeyRegistry::build_signed(
+            "reg-recovery-hwm",
+            3,
+            now,
+            keys_seq3,
+            &auth,
+            None,
+        )
+        .unwrap();
+        let auth_k2 = build_signed_auth(
+            &rec_signer_2,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[
+                ("signer_key_id", JcsValue::String("key-recovery-sealed-02".into())),
+                ("attested_at_unix_ms", JcsValue::Integer(now)),
+            ],
+        );
+
+        broker
+            .release_agent_quarantine_for_verified_recovery_with_registry(
+                "agent-alpha",
+                &auth_k2,
+                &reg3_valid,
+                now,
+            )
+            .unwrap();
+        assert!(!broker.is_agent_quarantined("agent-alpha"));
+        assert_eq!(broker.custody_registry().unwrap().registry_seq, 3);
+
+        // Subsequent check with older seq 2 must now fail closed because HWM advanced to 3.
+        let err_post_hwm = broker
+            .check_recovery_release_preconditions_with_registry(
+                "agent-alpha",
+                &auth_k2,
+                &reg2_revoked,
+                now,
+            )
+            .unwrap_err();
+        assert!(err_post_hwm.contains("ROLLBACK_DETECTED"), "got: {err_post_hwm}");
     }
 }

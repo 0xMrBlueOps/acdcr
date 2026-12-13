@@ -7,13 +7,14 @@
 //!   (impossible to emit `CLEAR`, `ALLOW`, or `BLOCK` or relax deterministic restrictions).
 
 use acdcr_broker::{PolicyHookDecision, PreExecEvalContext, PreExecutionInspector};
+use acdcr_custody::{read_bounded_regular_file_strict, CustodyKeyRegistry, CustodyLayout};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::EventType;
-use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue};
+use acdcr_evidence::{EventType, TrustDomain};
+use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DETECTOR_ENGINE_VERSION: &str = "acdcr-detector/0.1.0-draft";
 
@@ -36,7 +37,7 @@ pub struct TaskProvenanceSinkContract {
 impl TaskProvenanceSinkContract {
     /// Loads a canonical Restricted-JCS contract ruleset from an out-of-band path outside agent authority.
     pub fn load_out_of_band_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read(path)
+        let raw = read_bounded_regular_file_strict(path, MAX_ENCODED_DOC_BYTES)
             .map_err(|e| format!("failed reading out-of-band ruleset {}: {e}", path.display()))?;
         Self::from_canonical_bytes(&raw)
     }
@@ -128,6 +129,9 @@ pub struct VerdictAuditReceipt {
 pub struct DeterministicDetector {
     detector_signer: DomainSigner,
     contract: TaskProvenanceSinkContract,
+    custody_registry: Option<CustodyKeyRegistry>,
+    containment_epoch: i64,
+    clock_override_unix_ms: Option<i64>,
     last_verdict_receipt: Option<VerdictAuditReceipt>,
 }
 
@@ -136,8 +140,112 @@ impl DeterministicDetector {
         Self {
             detector_signer,
             contract,
+            custody_registry: None,
+            containment_epoch: 1,
+            clock_override_unix_ms: None,
             last_verdict_receipt: None,
         }
+    }
+
+    pub fn new_with_registry(
+        detector_signer: DomainSigner,
+        contract: TaskProvenanceSinkContract,
+        registry: CustodyKeyRegistry,
+        epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, String> {
+        registry
+            .authorize_active_signer(
+                &detector_signer,
+                TrustDomain::DetectionEngine,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        Ok(Self {
+            detector_signer,
+            contract,
+            custody_registry: Some(registry),
+            containment_epoch: epoch,
+            clock_override_unix_ms: None,
+            last_verdict_receipt: None,
+        })
+    }
+
+    pub fn new_from_custody(
+        contract: TaskProvenanceSinkContract,
+        registry: CustodyKeyRegistry,
+        layout: &CustodyLayout,
+        epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, String> {
+        let detector_signer = registry
+            .load_active_domain_signer(TrustDomain::DetectionEngine, epoch, now_unix_ms, layout)
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        Self::new_with_registry(detector_signer, contract, registry, epoch, now_unix_ms)
+    }
+
+    pub fn set_epoch(&mut self, epoch: i64) {
+        self.containment_epoch = epoch;
+    }
+
+    pub fn set_clock_unix_ms(&mut self, ts: i64) {
+        self.clock_override_unix_ms = Some(ts);
+    }
+
+    pub fn clear_clock_override(&mut self) {
+        self.clock_override_unix_ms = None;
+    }
+
+    fn current_unix_ms(&self) -> i64 {
+        self.clock_override_unix_ms.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    pub fn update_custody_registry(
+        &mut self,
+        next_registry: CustodyKeyRegistry,
+    ) -> Result<(), String> {
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        self.custody_registry = Some(next_registry);
+        Ok(())
+    }
+
+    pub fn rotate_detector_signer(
+        &mut self,
+        new_signer: DomainSigner,
+        next_registry: CustodyKeyRegistry,
+        epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<(), String> {
+        if let Some(ref prev) = self.custody_registry {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+        next_registry
+            .authorize_active_signer(&new_signer, TrustDomain::DetectionEngine, epoch, now_unix_ms)
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        self.detector_signer = new_signer;
+        self.custody_registry = Some(next_registry);
+        self.containment_epoch = epoch;
+        Ok(())
+    }
+
+    pub fn custody_registry(&self) -> Option<&CustodyKeyRegistry> {
+        self.custody_registry.as_ref()
     }
 
     pub fn contract(&self) -> &TaskProvenanceSinkContract {
@@ -195,6 +303,15 @@ impl DeterministicDetector {
         advisory_note: &str,
         log: &mut EvidenceLogBuilder,
     ) -> Result<(), String> {
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.detector_signer,
+                TrustDomain::DetectionEngine,
+                self.containment_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
         let eval_seq = log.current_seq().unwrap_or(0);
         log.append_signed_event(
             &self.detector_signer,
@@ -237,6 +354,15 @@ impl PreExecutionInspector for DeterministicDetector {
         ctx: &PreExecEvalContext<'_>,
         log: &mut EvidenceLogBuilder,
     ) -> Result<PolicyHookDecision, String> {
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.detector_signer,
+                TrustDomain::DetectionEngine,
+                self.containment_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
         let decision = Self::evaluate_pure(
             &self.contract,
             &ctx.sink_spec.sink_uri,
@@ -303,5 +429,192 @@ impl PreExecutionInspector for DeterministicDetector {
                 Ok(decision)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acdcr_broker::{DeclaredSinkSpec, WriteClass};
+    use acdcr_custody::{
+        normative_custodian_principal, CustodyAssuranceTier, CustodyAuthoritySigner,
+        CustodyKeyEntry, KeyStatus,
+    };
+
+    fn det_entry(
+        key_id: &str,
+        seed: [u8; 32],
+        path: &str,
+        valid_from_epoch: i64,
+        not_before_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> CustodyKeyEntry {
+        let signer = DomainSigner::from_seed(key_id, TrustDomain::DetectionEngine, seed, false);
+        CustodyKeyEntry {
+            key_id: key_id.to_string(),
+            trust_domain: TrustDomain::DetectionEngine,
+            custodian_principal: normative_custodian_principal(TrustDomain::DetectionEngine)
+                .to_string(),
+            cryptographic_purpose: "test".to_string(),
+            custody_path: path.to_string(),
+            public_key_hex: signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Active,
+            valid_from_epoch,
+            valid_until_epoch: None,
+            not_before_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }
+    }
+
+    #[test]
+    fn detector_custody_registry_enforces_active_signer_and_rotation() {
+        let now = 1_796_530_000_000_i64;
+        let auth = CustodyAuthoritySigner::from_seed("auth-det", [91u8; 32]).unwrap();
+        let det_seed_1 = [41u8; 32];
+        let det_seed_2 = [42u8; 32];
+
+        let reg1 = CustodyKeyRegistry::build_signed(
+            "reg-det-test",
+            1,
+            now,
+            vec![det_entry(
+                "key-detector-01",
+                det_seed_1,
+                "/var/lib/acdcr/custody/detector/detection_engine.ed25519.seed",
+                1,
+                now - 10_000,
+                now + 100_000,
+            )],
+            &auth,
+            None,
+        )
+        .unwrap();
+
+        let contract_bytes = TaskProvenanceSinkContract::to_canonical_file_bytes(
+            "c-1",
+            vec!["sink://safe".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let contract = TaskProvenanceSinkContract::from_canonical_bytes(&contract_bytes).unwrap();
+        let signer1 = DomainSigner::from_seed(
+            "key-detector-01",
+            TrustDomain::DetectionEngine,
+            det_seed_1,
+            false,
+        );
+
+        let mut detector =
+            DeterministicDetector::new_with_registry(signer1, contract, reg1.clone(), 1, now)
+                .unwrap();
+        detector.set_clock_unix_ms(now);
+
+        let mut log = EvidenceLogBuilder::new("b-det", "run-det", "agent-det", now);
+        detector
+            .record_ml_escalation(MlTighteningSignal::Escalate, "advisory", &mut log)
+            .unwrap();
+
+        let priv_sink = DeclaredSinkSpec {
+            sink_uri: "sink://priv".to_string(),
+            sink_type: "priv".to_string(),
+            privileged: true,
+            write_class: WriteClass::MustCompensate,
+            scoped_secret_ref: None,
+        };
+        let ctx = PreExecEvalContext {
+            sink_spec: &priv_sink,
+            args_summary: "x",
+            session_tainted: true,
+            taint_origin_seqs: &[],
+            taint_input_hashes: &[],
+        };
+        assert!(matches!(
+            detector.inspect_sink_call(&ctx, &mut log).unwrap(),
+            PolicyHookDecision::Block { .. }
+        ));
+
+        // Expired clock refuses both ML escalation and inspect_sink_call
+        detector.set_clock_unix_ms(now + 200_000);
+        assert!(detector
+            .record_ml_escalation(MlTighteningSignal::Escalate, "late", &mut log)
+            .is_err());
+        assert!(detector.inspect_sink_call(&ctx, &mut log).is_err());
+
+        // Reset clock and rotate to epoch 2
+        detector.set_clock_unix_ms(now);
+        let reg2 = reg1
+            .rotate_domain_key(
+                TrustDomain::DetectionEngine,
+                det_entry(
+                    "key-detector-02",
+                    det_seed_2,
+                    "/var/lib/acdcr/custody/detector/detection_engine_v2.ed25519.seed",
+                    2,
+                    now - 10_000,
+                    now + 100_000,
+                ),
+                1,
+                now,
+                &auth,
+                None,
+            )
+            .unwrap();
+        let signer2 = DomainSigner::from_seed(
+            "key-detector-02",
+            TrustDomain::DetectionEngine,
+            det_seed_2,
+            false,
+        );
+        detector
+            .rotate_detector_signer(signer2, reg2.clone(), 2, now)
+            .unwrap();
+        assert!(matches!(
+            detector.inspect_sink_call(&ctx, &mut log).unwrap(),
+            PolicyHookDecision::Block { .. }
+        ));
+
+        // Rollback refused
+        assert!(detector.update_custody_registry(reg1).is_err());
+
+        // Revoked key refused
+        let reg3 = reg2
+            .revoke_key("key-detector-02", 2, now, "revoked", now, &auth)
+            .unwrap();
+        detector.update_custody_registry(reg3).unwrap();
+        assert!(detector
+            .record_ml_escalation(MlTighteningSignal::Escalate, "revoked", &mut log)
+            .is_err());
+        assert!(detector.inspect_sink_call(&ctx, &mut log).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contract_load_out_of_band_file_rejects_symlink() {
+        let dir = std::path::PathBuf::from("/var/tmp/acdcr-detector-symlink-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.jcs.json");
+        let link = dir.join("link.jcs.json");
+        let bytes = TaskProvenanceSinkContract::to_canonical_file_bytes(
+            "c-sym",
+            vec!["sink://ok".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        std::fs::write(&real, &bytes).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(TaskProvenanceSinkContract::load_out_of_band_file(&real).is_ok());
+        assert!(TaskProvenanceSinkContract::load_out_of_band_file(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

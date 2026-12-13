@@ -4,6 +4,7 @@ resolver = "2"
 members = [
     "crates/acdcr-jcs",
     "crates/acdcr-evidence",
+    "crates/acdcr-custody",
     "crates/acdcr-verify",
     "crates/acdcr-broker",
     "crates/acdcr-ref-agent",

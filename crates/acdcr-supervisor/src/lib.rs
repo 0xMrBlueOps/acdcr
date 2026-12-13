@@ -8,8 +8,9 @@
 //! - Bounded-timeout `cgroup.freeze` (escalating to `SIGKILL` on timeout without opening gates)
 //! - Exited-PID-safe independent `frozen 1` & `netns` verification, forensic snapshot, and teardown.
 
+use acdcr_custody::{CustodyKeyRegistry, CustodyLayout};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::{EventType, SPEC_VERSION};
+use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION};
 use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -18,7 +19,7 @@ use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -517,7 +518,10 @@ impl SupervisorSpawnGrant {
 /// instance can operate if startup capability verification failed.
 pub struct OsSupervisor {
     parent_cgroup: PathBuf,
-    supervisor_signer: DomainSigner,
+    custody_registry: Mutex<Option<CustodyKeyRegistry>>,
+    supervisor_signer: Mutex<DomainSigner>,
+    current_epoch: AtomicI64,
+    clock_override_unix_ms: Mutex<Option<i64>>,
     trusted_containment_key_id: String,
     trusted_containment_vk: VerifyingKey,
     containment_gates: Mutex<HashMap<String, SupervisorAgentGate>>,
@@ -1026,7 +1030,10 @@ impl OsSupervisor {
 
         Ok(Self {
             parent_cgroup: parent_cgroup.clone(),
-            supervisor_signer,
+            custody_registry: Mutex::new(None),
+            supervisor_signer: Mutex::new(supervisor_signer),
+            current_epoch: AtomicI64::new(1),
+            clock_override_unix_ms: Mutex::new(None),
             trusted_containment_key_id: trusted_key_id,
             trusted_containment_vk,
             containment_gates: Mutex::new(HashMap::new()),
@@ -1042,6 +1049,247 @@ impl OsSupervisor {
                 orphan_sweep_records,
             },
         })
+    }
+
+    pub fn initialize_with_custody_registry(
+        parent_cgroup: PathBuf,
+        supervisor_signer: DomainSigner,
+        registry: CustodyKeyRegistry,
+        initial_epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, SupervisorError> {
+        if !(1..=MAX_SAFE_INT).contains(&initial_epoch) {
+            return Err(SupervisorError::SelfTestFailedFailClosed(format!(
+                "invalid initial_epoch {initial_epoch} (must be in 1..={MAX_SAFE_INT})"
+            )));
+        }
+        registry
+            .authorize_active_signer(
+                &supervisor_signer,
+                TrustDomain::OsSupervisor,
+                initial_epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| SupervisorError::SelfTestFailedFailClosed(e.to_string()))?;
+
+        let (trusted_cc_key_id, trusted_cc_vk) = match registry.active_entry_for_domain(
+            TrustDomain::ContainmentController,
+            initial_epoch,
+            now_unix_ms,
+        ) {
+            Ok(entry) => {
+                let vk = verifying_key_from_hex(&entry.public_key_hex).map_err(|e| {
+                    SupervisorError::SelfTestFailedFailClosed(format!(
+                        "invalid ContainmentController verifying key in custody registry: {e}"
+                    ))
+                })?;
+                (entry.key_id.clone(), vk)
+            }
+            Err(_) => {
+                let sup_vk =
+                    verifying_key_from_hex(&supervisor_signer.public_key_hex()).map_err(|e| {
+                        SupervisorError::SelfTestFailedFailClosed(format!(
+                            "invalid supervisor verifying key: {e}"
+                        ))
+                    })?;
+                (supervisor_signer.key_id.clone(), sup_vk)
+            }
+        };
+
+        let sup = Self::initialize_with_self_test_and_fault(
+            parent_cgroup,
+            supervisor_signer,
+            trusted_cc_key_id,
+            trusted_cc_vk,
+            SelfTestFaultInjection::None,
+        )?;
+        {
+            let mut reg_guard = sup.custody_registry.lock().map_err(|_| {
+                SupervisorError::SelfTestFailedFailClosed(
+                    "custody_registry mutex poisoned".to_string(),
+                )
+            })?;
+            *reg_guard = Some(registry);
+        }
+        sup.current_epoch.store(initial_epoch, Ordering::SeqCst);
+        Ok(sup)
+    }
+
+    pub fn initialize_from_custody(
+        parent_cgroup: PathBuf,
+        registry: CustodyKeyRegistry,
+        layout: &CustodyLayout,
+        initial_epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<Self, SupervisorError> {
+        if !(1..=MAX_SAFE_INT).contains(&initial_epoch) {
+            return Err(SupervisorError::SelfTestFailedFailClosed(format!(
+                "invalid initial_epoch {initial_epoch} (must be in 1..={MAX_SAFE_INT})"
+            )));
+        }
+        let supervisor_signer = registry
+            .load_active_domain_signer(
+                TrustDomain::OsSupervisor,
+                initial_epoch,
+                now_unix_ms,
+                layout,
+            )
+            .map_err(|e| SupervisorError::SelfTestFailedFailClosed(e.to_string()))?;
+        Self::initialize_with_custody_registry(
+            parent_cgroup,
+            supervisor_signer,
+            registry,
+            initial_epoch,
+            now_unix_ms,
+        )
+    }
+
+    pub fn set_epoch(&self, epoch: i64) -> Result<(), SupervisorError> {
+        if !(1..=MAX_SAFE_INT).contains(&epoch) {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "invalid epoch {epoch} (must be in 1..={MAX_SAFE_INT})"
+            )));
+        }
+        self.current_epoch.store(epoch, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn set_clock_unix_ms(&self, ts_ms: Option<i64>) {
+        if let Ok(mut guard) = self.clock_override_unix_ms.lock() {
+            *guard = ts_ms;
+        }
+    }
+
+    pub fn update_custody_registry(
+        &self,
+        next_registry: CustodyKeyRegistry,
+    ) -> Result<(), SupervisorError> {
+        let mut reg_guard = self.custody_registry.lock().map_err(|_| {
+            SupervisorError::ScopeOperationFailed("custody_registry mutex poisoned".to_string())
+        })?;
+        if let Some(ref prev) = *reg_guard {
+            CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        } else {
+            CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        }
+        *reg_guard = Some(next_registry);
+        Ok(())
+    }
+
+    pub fn rotate_supervisor_and_registry(
+        &self,
+        next_registry: CustodyKeyRegistry,
+        new_supervisor_signer: DomainSigner,
+        epoch: i64,
+        now_unix_ms: i64,
+    ) -> Result<(), SupervisorError> {
+        if !(1..=MAX_SAFE_INT).contains(&epoch) {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "rotate_supervisor_and_registry: invalid epoch {epoch}"
+            )));
+        }
+        next_registry
+            .authorize_active_signer(
+                &new_supervisor_signer,
+                TrustDomain::OsSupervisor,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+
+        {
+            let mut reg_guard = self.custody_registry.lock().map_err(|_| {
+                SupervisorError::ScopeOperationFailed("custody_registry mutex poisoned".to_string())
+            })?;
+            if let Some(ref prev) = *reg_guard {
+                CustodyKeyRegistry::verify_monotonic_update(prev, &next_registry)
+                    .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+            } else {
+                CustodyKeyRegistry::verify_monotonic_update(&next_registry, &next_registry)
+                    .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+            }
+            *reg_guard = Some(next_registry);
+        }
+
+        {
+            let mut signer_guard = self.supervisor_signer.lock().map_err(|_| {
+                SupervisorError::ScopeOperationFailed(
+                    "supervisor_signer mutex poisoned".to_string(),
+                )
+            })?;
+            *signer_guard = new_supervisor_signer;
+        }
+
+        self.current_epoch.store(epoch, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn effective_now_unix_ms(&self) -> Result<i64, SupervisorError> {
+        let override_opt = *self.clock_override_unix_ms.lock().map_err(|_| {
+            SupervisorError::ScopeOperationFailed(
+                "clock_override_unix_ms mutex poisoned".to_string(),
+            )
+        })?;
+        match override_opt {
+            Some(ts) => Ok(ts),
+            None => current_unix_ms_wall(),
+        }
+    }
+
+    fn clone_custody_registry(&self) -> Result<Option<CustodyKeyRegistry>, SupervisorError> {
+        let guard = self.custody_registry.lock().map_err(|_| {
+            SupervisorError::ScopeOperationFailed("custody_registry mutex poisoned".to_string())
+        })?;
+        Ok(guard.clone())
+    }
+
+    fn ensure_supervisor_signer_authorized(&self) -> Result<(), SupervisorError> {
+        let reg_opt = self.clone_custody_registry()?;
+        if let Some(ref reg) = reg_opt {
+            let epoch = self.current_epoch.load(Ordering::SeqCst);
+            let now_unix_ms = self.effective_now_unix_ms()?;
+            let signer_guard = self.supervisor_signer.lock().map_err(|_| {
+                SupervisorError::ScopeOperationFailed(
+                    "supervisor_signer mutex poisoned".to_string(),
+                )
+            })?;
+            reg.authorize_active_signer(
+                &signer_guard,
+                TrustDomain::OsSupervisor,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn sign_supervisor_event(
+        &self,
+        log: &mut EvidenceLogBuilder,
+        event_type: EventType,
+        payload: Vec<(String, JcsValue)>,
+    ) -> Result<(), SupervisorError> {
+        let reg_opt = self.clone_custody_registry()?;
+        let epoch = self.current_epoch.load(Ordering::SeqCst);
+        let now_unix_ms = self.effective_now_unix_ms()?;
+        let signer_guard = self.supervisor_signer.lock().map_err(|_| {
+            SupervisorError::ScopeOperationFailed("supervisor_signer mutex poisoned".to_string())
+        })?;
+        if let Some(ref reg) = reg_opt {
+            reg.authorize_active_signer(
+                &signer_guard,
+                TrustDomain::OsSupervisor,
+                epoch,
+                now_unix_ms,
+            )
+            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        }
+        log.append_signed_event(&signer_guard, event_type, payload)
+            .map(|_| ())
+            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))
     }
 
     pub fn self_test_attestation(&self) -> &SelfTestAttestation {
@@ -1104,13 +1352,26 @@ impl OsSupervisor {
         grant: &SupervisorSpawnGrant,
         attempt_parent_cgroup_tamper: bool,
     ) -> Result<(PathBuf, i32, Option<bool>), SupervisorError> {
-        let now_unix_ms = current_unix_ms_wall()?;
-        grant.verify(
-            scope_id,
-            &self.trusted_containment_key_id,
-            &self.trusted_containment_vk,
-            now_unix_ms,
-        )?;
+        let now_unix_ms = self.effective_now_unix_ms()?;
+        if let Some(ref reg) = self.clone_custody_registry()? {
+            let vk = reg
+                .authorize_verification_key(
+                    &grant.signer_key_id,
+                    TrustDomain::ContainmentController,
+                    grant.containment_epoch,
+                    now_unix_ms,
+                    true,
+                )
+                .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+            grant.verify(scope_id, &grant.signer_key_id, &vk, now_unix_ms)?;
+        } else {
+            grant.verify(
+                scope_id,
+                &self.trusted_containment_key_id,
+                &self.trusted_containment_vk,
+                now_unix_ms,
+            )?;
+        }
 
         {
             let gates = self.containment_gates.lock().map_err(|_| {
@@ -1316,6 +1577,7 @@ impl OsSupervisor {
         log: &mut EvidenceLogBuilder,
     ) -> Result<IsolationVerification, SupervisorError> {
         validate_scope_id(scope_id)?;
+        self.ensure_supervisor_signer_authorized()?;
         let scope_dir = self.parent_cgroup.join(scope_id);
 
         let host_netns = fs::read_link("/proc/self/ns/net")
@@ -1346,8 +1608,8 @@ impl OsSupervisor {
                 })?;
             let _ = swept;
             let agent_netns = "exited_pid".to_string();
-            log.append_signed_event(
-                &self.supervisor_signer,
+            self.sign_supervisor_event(
+                log,
                 EventType::OsSupervisorObservation,
                 vec![
                     (
@@ -1359,8 +1621,7 @@ impl OsSupervisor {
                     ("netns_isolated".to_string(), JcsValue::Bool(true)),
                     ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
                 ],
-            )
-            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+            )?;
 
             return Ok(IsolationVerification {
                 cgroup_frozen: true,
@@ -1434,8 +1695,8 @@ impl OsSupervisor {
             )));
         }
 
-        log.append_signed_event(
-            &self.supervisor_signer,
+        self.sign_supervisor_event(
+            log,
             EventType::OsSupervisorObservation,
             vec![
                 (
@@ -1450,8 +1711,7 @@ impl OsSupervisor {
                 ("netns_isolated".to_string(), JcsValue::Bool(netns_isolated)),
                 ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
             ],
-        )
-        .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        )?;
 
         Ok(IsolationVerification {
             cgroup_frozen,
@@ -1472,6 +1732,7 @@ impl OsSupervisor {
         log: &mut EvidenceLogBuilder,
     ) -> Result<String, SupervisorError> {
         validate_scope_id(scope_id)?;
+        self.ensure_supervisor_signer_authorized()?;
         let scope_dir = self.parent_cgroup.join(scope_id);
 
         let scope_exists = match fs::symlink_metadata(&scope_dir) {
@@ -1559,8 +1820,8 @@ impl OsSupervisor {
             .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
 
         let snap_hash = hex::encode(Sha256::digest(&snap_bytes));
-        log.append_signed_event(
-            &self.supervisor_signer,
+        self.sign_supervisor_event(
+            log,
             EventType::ForensicSnapshotCaptured,
             vec![
                 ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
@@ -1569,8 +1830,7 @@ impl OsSupervisor {
                     JcsValue::String(snap_hash.clone()),
                 ),
             ],
-        )
-        .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        )?;
 
         Ok(snap_hash)
     }
@@ -1645,5 +1905,367 @@ impl OsSupervisor {
                 scope_dir.display()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acdcr_custody::{
+        normative_custodian_principal, normative_seed_filename, CustodyAssuranceTier,
+        CustodyAuthoritySigner, CustodyKeyEntry, KeyStatus,
+    };
+    use acdcr_evidence::writer::EvidenceLogBuilder;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_seed(tag: u8) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[0] = tag;
+        s[15] = 0x5A;
+        s[31] = tag.wrapping_add(19);
+        s
+    }
+
+    fn make_entry(
+        key_id: &str,
+        domain: TrustDomain,
+        custody_path: &Path,
+        signer: &DomainSigner,
+        valid_from_epoch: i64,
+        not_before_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> CustodyKeyEntry {
+        CustodyKeyEntry {
+            key_id: key_id.to_string(),
+            trust_domain: domain,
+            custodian_principal: normative_custodian_principal(domain).to_string(),
+            cryptographic_purpose: format!("Sign {} artifacts", domain.as_str()),
+            custody_path: custody_path.to_string_lossy().to_string(),
+            public_key_hex: signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Active,
+            valid_from_epoch,
+            valid_until_epoch: None,
+            not_before_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }
+    }
+
+    fn cleanup_cg(path: &Path) {
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    let p = entry.path();
+                    let _ = fs::write(p.join("cgroup.freeze"), b"0\n");
+                    if let Ok(procs) = fs::read_to_string(p.join("cgroup.procs")) {
+                        for line in procs.lines() {
+                            if let Ok(pid) = line.trim().parse::<i32>() {
+                                if pid > 0 {
+                                    let _ = kill_sigkill_guarded(pid);
+                                    waitpid_nohang_guarded(pid);
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::remove_dir(&p);
+                }
+            }
+        }
+        let _ = fs::remove_dir(path);
+    }
+
+    fn make_grant(
+        cp_signer: &DomainSigner,
+        scope_id: &str,
+        epoch: i64,
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> SupervisorSpawnGrant {
+        let mut grant = SupervisorSpawnGrant {
+            spec_version: SPEC_VERSION.to_string(),
+            agent_id: "agent-custody-ut".to_string(),
+            run_id: "run-custody-ut".to_string(),
+            lease_id: "lease-custody-ut".to_string(),
+            scope_id: scope_id.to_string(),
+            containment_epoch: epoch,
+            durable_state: "RUNNING".to_string(),
+            issued_at_unix_ms,
+            expires_at_unix_ms,
+            signer_key_id: cp_signer.key_id.clone(),
+            signature: String::new(),
+        };
+        let msg = grant.signing_message().unwrap();
+        grant.signature = cp_signer.sign_bytes_hex(&msg);
+        grant
+    }
+
+    #[test]
+    fn supervisor_custody_registry_lifecycle_rotation_and_revocation_enforcement() {
+        let base_tmp = PathBuf::from(format!(
+            "/var/tmp/acdcr-sup-custody-ut-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_tmp);
+        let host_root = base_tmp.join("acdcr");
+        let custody_dir = host_root.join("custody");
+        let cp_dir = custody_dir.join("control-plane");
+        let sup_dir = custody_dir.join("supervisor");
+        fs::create_dir_all(&cp_dir).unwrap();
+        fs::create_dir_all(&sup_dir).unwrap();
+        fs::set_permissions(&custody_dir, fs::Permissions::from_mode(0o711)).unwrap();
+        fs::set_permissions(&cp_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sup_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let layout = CustodyLayout::new(&host_root, &custody_dir);
+        let sup_seed1_path = sup_dir.join(normative_seed_filename(TrustDomain::OsSupervisor));
+        let sup_seed2_path = sup_dir.join("os_supervisor_v2.ed25519.seed");
+        let cc_seed1_path = cp_dir.join(normative_seed_filename(TrustDomain::ContainmentController));
+        let cc_seed2_path = cp_dir.join("containment_controller_v2.ed25519.seed");
+
+        fs::write(&sup_seed1_path, test_seed(11)).unwrap();
+        fs::write(&sup_seed2_path, test_seed(12)).unwrap();
+        fs::write(&cc_seed1_path, test_seed(21)).unwrap();
+        fs::write(&cc_seed2_path, test_seed(22)).unwrap();
+        for p in [
+            &sup_seed1_path,
+            &sup_seed2_path,
+            &cc_seed1_path,
+            &cc_seed2_path,
+        ] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+
+        let sup1 = DomainSigner::from_seed(
+            "key-supervisor-01",
+            TrustDomain::OsSupervisor,
+            test_seed(11),
+            false,
+        );
+        let sup2 = DomainSigner::from_seed(
+            "key-supervisor-02",
+            TrustDomain::OsSupervisor,
+            test_seed(12),
+            false,
+        );
+        let cc1 = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(21),
+            false,
+        );
+        let cc2 = DomainSigner::from_seed(
+            "key-containment-02",
+            TrustDomain::ContainmentController,
+            test_seed(22),
+            false,
+        );
+        let authority = CustodyAuthoritySigner::from_seed("key-custody-auth-01", test_seed(99)).unwrap();
+
+        let t0 = 1_790_000_000_000i64;
+        let t_exp = t0 + 1_000_000;
+        let reg1 = CustodyKeyRegistry::build_signed(
+            "reg-sup-ut-1",
+            1,
+            t0,
+            vec![
+                make_entry(
+                    "key-supervisor-01",
+                    TrustDomain::OsSupervisor,
+                    &sup_seed1_path,
+                    &sup1,
+                    1,
+                    t0,
+                    t_exp,
+                ),
+                make_entry(
+                    "key-containment-01",
+                    TrustDomain::ContainmentController,
+                    &cc_seed1_path,
+                    &cc1,
+                    1,
+                    t0,
+                    t_exp,
+                ),
+            ],
+            &authority,
+            Some(&layout),
+        )
+        .unwrap();
+
+        let parent_cg = PathBuf::from(format!(
+            "/sys/fs/cgroup/acdcr_sup_custody_ut_{}",
+            std::process::id()
+        ));
+        cleanup_cg(&parent_cg);
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                cleanup_cg(&self.0);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(parent_cg.clone(), base_tmp.clone());
+
+        // Wrong-domain signer rejected during initialize_with_custody_registry
+        assert!(OsSupervisor::initialize_with_custody_registry(
+            parent_cg.clone(),
+            DomainSigner::from_seed(
+                "key-containment-01",
+                TrustDomain::ContainmentController,
+                test_seed(21),
+                false,
+            ),
+            reg1.clone(),
+            1,
+            t0 + 10,
+        )
+        .is_err());
+
+        // Initialize from custody tree
+        let sup = OsSupervisor::initialize_from_custody(
+            parent_cg.clone(),
+            reg1.clone(),
+            &layout,
+            1,
+            t0 + 10,
+        )
+        .expect("initialize_from_custody must succeed");
+        sup.set_clock_unix_ms(Some(t0 + 100));
+
+        // set_epoch rejects 0 / negative
+        assert!(sup.set_epoch(0).is_err());
+        sup.hydrate_containment_gate("agent-custody-ut", false, 1)
+            .unwrap();
+
+        // Rotate ContainmentController & OsSupervisor for epoch 2
+        let reg2 = reg1
+            .rotate_domain_key(
+                TrustDomain::ContainmentController,
+                make_entry(
+                    "key-containment-02",
+                    TrustDomain::ContainmentController,
+                    &cc_seed2_path,
+                    &cc2,
+                    2,
+                    t0,
+                    t_exp,
+                ),
+                1,
+                t0 + 200,
+                &authority,
+                Some(&layout),
+            )
+            .unwrap();
+        let reg3 = reg2
+            .rotate_domain_key(
+                TrustDomain::OsSupervisor,
+                make_entry(
+                    "key-supervisor-02",
+                    TrustDomain::OsSupervisor,
+                    &sup_seed2_path,
+                    &sup2,
+                    2,
+                    t0,
+                    t_exp,
+                ),
+                1,
+                t0 + 300,
+                &authority,
+                Some(&layout),
+            )
+            .unwrap();
+
+        // Idempotent equal-seq update succeeds; rotate supervisor to sup2 + epoch 2
+        sup.update_custody_registry(reg1.clone()).unwrap();
+        sup.rotate_supervisor_and_registry(reg3.clone(), sup2, 2, t0 + 400)
+            .unwrap();
+        // Rollback from seq 3 -> seq 1 is rejected
+        assert!(sup.update_custody_registry(reg1.clone()).is_err());
+        sup.hydrate_containment_gate("agent-custody-ut", false, 2)
+            .unwrap();
+
+        // Retired cc1 grant at epoch 1 or 2 is refused (must be ACTIVE in registry!)
+        let retired_grant = make_grant(&cc1, "scope-ut-ret", 2, t0, t0 + 50_000);
+        assert!(sup
+            .spawn_confined_agent_worker("scope-ut-ret", &retired_grant, false)
+            .is_err());
+        assert!(!parent_cg.join("scope-ut-ret").exists());
+
+        // Active rotated cc2 grant at epoch 2 succeeds (proving registry lookup replaced stale pinned key!)
+        let valid_grant_e2 = make_grant(&cc2, "scope-ut-ok", 2, t0, t0 + 50_000);
+        let (_sdir, pid, _) = sup
+            .spawn_confined_agent_worker("scope-ut-ok", &valid_grant_e2, false)
+            .expect("rotated cc2 grant must be accepted via custody_registry");
+
+        sup.freeze_scope_bounded("scope-ut-ok", pid, 1000).unwrap();
+        let mut log = EvidenceLogBuilder::new(
+            "bundle-sup-custody-ut",
+            "run-custody-ut",
+            "agent-custody-ut",
+            t0 + 500,
+        );
+        let iso = sup
+            .verify_isolation_independently("scope-ut-ok", pid, &mut log)
+            .expect("verify isolation with active sup2");
+        assert!(iso.cgroup_frozen && iso.netns_isolated);
+
+        let snap_path = base_tmp.join("snap.jcs.json");
+        let snap_hash = sup
+            .capture_forensic_snapshot("scope-ut-ok", pid, &snap_path, &mut log)
+            .expect("capture snapshot with active sup2");
+        assert_eq!(snap_hash.len(), 64);
+
+        // Revoke active sup2 and verify observation & snapshot fail closed
+        let reg4 = reg3
+            .revoke_key(
+                "key-supervisor-02",
+                2,
+                t0 + 600,
+                "compromised",
+                t0 + 600,
+                &authority,
+            )
+            .unwrap();
+        sup.update_custody_registry(reg4).unwrap();
+        assert!(sup
+            .verify_isolation_independently("scope-ut-ok", pid, &mut log)
+            .is_err());
+        let snap_path2 = base_tmp.join("snap2.jcs.json");
+        assert!(sup
+            .capture_forensic_snapshot("scope-ut-ok", pid, &snap_path2, &mut log)
+            .is_err());
+        assert!(!snap_path2.exists());
+
+        // Revoked cc2 grant also refused
+        let reg5 = reg3
+            .revoke_key("key-containment-02", 2, t0 + 700, "compromised", t0 + 700, &authority)
+            .unwrap();
+        // reg5 seq == reg4 seq (4 == 4) with different sha -> equivocation rejected; advance from reg4 instead
+        let _ = reg5;
+        let reg4_loaded = sup.clone_custody_registry().unwrap().unwrap();
+        let reg5_seq5 = reg4_loaded
+            .revoke_key(
+                "key-containment-02",
+                2,
+                t0 + 700,
+                "compromised",
+                t0 + 700,
+                &authority,
+            )
+            .unwrap();
+        sup.update_custody_registry(reg5_seq5).unwrap();
+        assert!(sup
+            .spawn_confined_agent_worker("scope-ut-rev", &valid_grant_e2, false)
+            .is_err());
+        assert!(!parent_cg.join("scope-ut-rev").exists());
+
+        sup.teardown_scope("scope-ut-ok", pid).unwrap();
+        cleanup_cg(&parent_cg);
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }

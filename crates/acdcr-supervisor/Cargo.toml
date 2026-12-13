@@ -7,6 +7,7 @@ license.workspace = true
 description = "Linux OS Execution Supervisor: parent cgroup v2 freezer, netns isolation, seccomp deny-by-default, and fail-closed startup self-test"
 
 [dependencies]
+acdcr-custody = { path = "../acdcr-custody" }
 acdcr-evidence = { path = "../acdcr-evidence" }
 acdcr-jcs = { path = "../acdcr-jcs" }
 ed25519-dalek.workspace = true

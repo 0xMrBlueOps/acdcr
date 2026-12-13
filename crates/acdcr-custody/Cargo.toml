@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "acdcr-custody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardened Ed25519 key custody, honest assurance classification, rollback-resistant custody registry, rotation, and terminal revocation"
+
+[dependencies]
+acdcr-evidence = { path = "../acdcr-evidence" }
+acdcr-jcs = { path = "../acdcr-jcs" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+acdcr-broker = { path = "../acdcr-broker" }
+acdcr-detector = { path = "../acdcr-detector" }
+acdcr-recovery-verifier = { path = "../acdcr-recovery-verifier" }
+acdcr-supervisor = { path = "../acdcr-supervisor" }
