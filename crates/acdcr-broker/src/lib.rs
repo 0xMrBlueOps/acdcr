@@ -4,11 +4,372 @@
 //! scoped credential vault, synchronous fail-closed gate, and post-snapshot shadow-sink mode).
 
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::EventType;
-use acdcr_jcs::JcsValue;
+use acdcr_evidence::{EventType, SPEC_VERSION};
+use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT};
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const RECOVERY_AUTH_SIG_DOMAIN: &[u8] = b"ACDCR-RECOVERY-AUTH-V1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryReentryPolicy {
+    expected_lease_id: String,
+    forbidden_pre_recovery_run_id: String,
+    min_gated_initial_actions: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRecoveryAuthorization {
+    recovery_operation_id: String,
+    pre_recovery_run_id: String,
+    pre_recovery_head_seq: i64,
+    baseline_created_seq: i64,
+    first_tainted_seq: Option<i64>,
+    original_agent_id: String,
+    fresh_runtime_id: String,
+    fencing_generation: i64,
+    target_containment_epoch: i64,
+    new_run_lease_id: String,
+    gated_initial_actions_count: usize,
+    quarantined_input_hashes: Vec<String>,
+    signer_key_id: String,
+    signature_hex: String,
+    unsigned_jcs: JcsValue,
+}
+
+fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn get_exact_object<'a>(
+    val: &'a JcsValue,
+    expected_keys: &[&str],
+    ctx: &str,
+) -> Result<HashMap<&'a str, &'a JcsValue>, String> {
+    let entries = val
+        .as_object()
+        .ok_or_else(|| format!("{ctx}: expected JSON object"))?;
+    let allowed: HashSet<&str> = expected_keys.iter().copied().collect();
+    let mut map = HashMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        if !allowed.contains(k.as_str()) {
+            return Err(format!("{ctx}: unknown field '{k}'"));
+        }
+        map.insert(k.as_str(), v);
+    }
+    for &req in expected_keys {
+        if !map.contains_key(req) {
+            return Err(format!("{ctx}: missing required field '{req}'"));
+        }
+    }
+    Ok(map)
+}
+
+fn req_nonempty_str<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<&'a str, String> {
+    let s = map
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{ctx}.{field}: expected string"))?;
+    if s.is_empty() {
+        return Err(format!("{ctx}.{field}: string must not be empty"));
+    }
+    Ok(s)
+}
+
+fn req_spec_version(map: &HashMap<&str, &JcsValue>, ctx: &str) -> Result<(), String> {
+    let sv = req_nonempty_str(map, "spec_version", ctx)?;
+    if sv != SPEC_VERSION {
+        return Err(format!(
+            "{ctx}.spec_version: expected '{SPEC_VERSION}', got '{sv}'"
+        ));
+    }
+    Ok(())
+}
+
+fn req_int_min(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    min_val: i64,
+    ctx: &str,
+) -> Result<i64, String> {
+    let n = map
+        .get(field)
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| format!("{ctx}.{field}: expected integer"))?;
+    if n < min_val || n > MAX_SAFE_INT {
+        return Err(format!(
+            "{ctx}.{field}: integer {n} out of range [{min_val}, {MAX_SAFE_INT}]"
+        ));
+    }
+    Ok(n)
+}
+
+fn req_hex<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    len: usize,
+    ctx: &str,
+) -> Result<&'a str, String> {
+    let s = map
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{ctx}.{field}: expected hex string"))?;
+    if !is_lower_hex_len(s, len) {
+        return Err(format!(
+            "{ctx}.{field}: expected {len}-char lowercase hex"
+        ));
+    }
+    Ok(s)
+}
+
+fn req_bool(map: &HashMap<&str, &JcsValue>, field: &str, ctx: &str) -> Result<bool, String> {
+    map.get(field)
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| format!("{ctx}.{field}: expected boolean"))
+}
+
+fn without_field(val: &JcsValue, omit: &str) -> Result<JcsValue, String> {
+    let entries = val
+        .as_object()
+        .ok_or_else(|| "expected JSON object".to_string())?;
+    Ok(JcsValue::Object(
+        entries
+            .iter()
+            .filter(|(k, _)| k.as_str() != omit)
+            .cloned()
+            .collect(),
+    ))
+}
+
+fn parse_recovery_authorization(auth_jcs_bytes: &[u8]) -> Result<ParsedRecoveryAuthorization, String> {
+    let doc = parse_wire_canonical_doc(auth_jcs_bytes)
+        .map_err(|e| format!("FAIL_CLOSED: invalid canonical RecoveryAuthorization JCS: {e}"))?;
+
+    let am = get_exact_object(
+        &doc,
+        &[
+            "spec_version",
+            "recovery_operation_id",
+            "pre_recovery_bundle_id",
+            "pre_recovery_run_id",
+            "pre_recovery_head_seq",
+            "pre_recovery_head_record_hash",
+            "pre_recovery_bundle_sha256",
+            "restored_baseline_hash",
+            "baseline_created_seq",
+            "first_tainted_seq",
+            "original_agent_id",
+            "fresh_runtime_id",
+            "fencing_generation",
+            "target_containment_epoch",
+            "prior_leases_revoked",
+            "new_run_lease_id",
+            "gated_initial_actions_count",
+            "quarantined_input_hashes",
+            "write_summary",
+            "in_log_attestation_timestamp_unix_ms",
+            "in_log_event_record_hash",
+            "in_log_event_signature",
+            "attested_at_unix_ms",
+            "signer_key_id",
+            "signature",
+        ],
+        "recovery_authorization",
+    )?;
+
+    req_spec_version(&am, "recovery_authorization")?;
+    let recovery_operation_id =
+        req_nonempty_str(&am, "recovery_operation_id", "recovery_authorization")?.to_string();
+    let _pre_recovery_bundle_id =
+        req_nonempty_str(&am, "pre_recovery_bundle_id", "recovery_authorization")?;
+    let pre_recovery_run_id =
+        req_nonempty_str(&am, "pre_recovery_run_id", "recovery_authorization")?.to_string();
+    let pre_recovery_head_seq =
+        req_int_min(&am, "pre_recovery_head_seq", 0, "recovery_authorization")?;
+    let _pre_recovery_head_record_hash =
+        req_hex(&am, "pre_recovery_head_record_hash", 64, "recovery_authorization")?;
+    let _pre_recovery_bundle_sha256 =
+        req_hex(&am, "pre_recovery_bundle_sha256", 64, "recovery_authorization")?;
+    let _restored_baseline_hash =
+        req_hex(&am, "restored_baseline_hash", 64, "recovery_authorization")?;
+    let baseline_created_seq =
+        req_int_min(&am, "baseline_created_seq", -1, "recovery_authorization")?;
+    if baseline_created_seq >= pre_recovery_head_seq {
+        return Err(format!(
+            "FAIL_CLOSED: recovery_authorization baseline_created_seq ({baseline_created_seq}) must be < pre_recovery_head_seq ({pre_recovery_head_seq})"
+        ));
+    }
+
+    let first_tainted_val = *am
+        .get("first_tainted_seq")
+        .ok_or_else(|| "recovery_authorization.first_tainted_seq: missing".to_string())?;
+    let first_tainted_seq = if first_tainted_val.is_null() {
+        None
+    } else {
+        let ft = first_tainted_val.as_i64().ok_or_else(|| {
+            "recovery_authorization.first_tainted_seq: expected integer or null".to_string()
+        })?;
+        if ft < 0 || ft > MAX_SAFE_INT {
+            return Err(format!(
+                "recovery_authorization.first_tainted_seq: integer {ft} out of range [0, {MAX_SAFE_INT}]"
+            ));
+        }
+        if baseline_created_seq >= ft {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_authorization baseline_created_seq ({baseline_created_seq}) must be < first_tainted_seq ({ft})"
+            ));
+        }
+        Some(ft)
+    };
+
+    let original_agent_id =
+        req_nonempty_str(&am, "original_agent_id", "recovery_authorization")?.to_string();
+    let fresh_runtime_id =
+        req_nonempty_str(&am, "fresh_runtime_id", "recovery_authorization")?.to_string();
+    let fencing_generation =
+        req_int_min(&am, "fencing_generation", 1, "recovery_authorization")?;
+    let target_containment_epoch =
+        req_int_min(&am, "target_containment_epoch", 0, "recovery_authorization")?;
+    let expected_target = fencing_generation
+        .checked_add(1)
+        .filter(|&v| v <= MAX_SAFE_INT)
+        .ok_or_else(|| "FAIL_CLOSED: fencing_generation overflow".to_string())?;
+    if target_containment_epoch != expected_target {
+        return Err(format!(
+            "FAIL_CLOSED: recovery_authorization target_containment_epoch ({target_containment_epoch}) != fencing_generation + 1 ({expected_target})"
+        ));
+    }
+
+    let prior_leases_revoked =
+        req_bool(&am, "prior_leases_revoked", "recovery_authorization")?;
+    if !prior_leases_revoked {
+        return Err(
+            "FAIL_CLOSED: recovery_authorization.prior_leases_revoked must be true".to_string(),
+        );
+    }
+
+    let new_run_lease_id =
+        req_nonempty_str(&am, "new_run_lease_id", "recovery_authorization")?.to_string();
+    let gated_n = req_int_min(
+        &am,
+        "gated_initial_actions_count",
+        1,
+        "recovery_authorization",
+    )?;
+    let gated_initial_actions_count = usize::try_from(gated_n).map_err(|_| {
+        "FAIL_CLOSED: recovery_authorization.gated_initial_actions_count overflows usize"
+            .to_string()
+    })?;
+
+    let q_arr = am
+        .get("quarantined_input_hashes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            "recovery_authorization.quarantined_input_hashes: expected array".to_string()
+        })?;
+    let mut quarantined_input_hashes = Vec::with_capacity(q_arr.len());
+    for item in q_arr {
+        let s = item.as_str().ok_or_else(|| {
+            "recovery_authorization.quarantined_input_hashes: expected string".to_string()
+        })?;
+        if !is_lower_hex_len(s, 64) {
+            return Err(
+                "recovery_authorization.quarantined_input_hashes: expected 64-char lowercase hex"
+                    .to_string(),
+            );
+        }
+        quarantined_input_hashes.push(s.to_string());
+    }
+    for w in quarantined_input_hashes.windows(2) {
+        if w[0] >= w[1] {
+            return Err(
+                "FAIL_CLOSED: recovery_authorization.quarantined_input_hashes must be strictly ascending and unique"
+                    .to_string(),
+            );
+        }
+    }
+
+    let ws_val = *am
+        .get("write_summary")
+        .ok_or_else(|| "recovery_authorization.write_summary: missing".to_string())?;
+    let ws_map = get_exact_object(
+        ws_val,
+        &["compensated", "must_compensate", "safe_to_keep", "unknown"],
+        "recovery_authorization.write_summary",
+    )?;
+    let compensated = req_int_min(&ws_map, "compensated", 0, "recovery_authorization.write_summary")?;
+    let must_compensate = req_int_min(
+        &ws_map,
+        "must_compensate",
+        0,
+        "recovery_authorization.write_summary",
+    )?;
+    let _safe_to_keep = req_int_min(
+        &ws_map,
+        "safe_to_keep",
+        0,
+        "recovery_authorization.write_summary",
+    )?;
+    let unknown = req_int_min(&ws_map, "unknown", 0, "recovery_authorization.write_summary")?;
+    if unknown != 0 {
+        return Err(
+            "FAIL_CLOSED: recovery_authorization.write_summary.unknown must equal 0".to_string(),
+        );
+    }
+    if compensated != must_compensate {
+        return Err(format!(
+            "FAIL_CLOSED: recovery_authorization.write_summary.compensated ({compensated}) != must_compensate ({must_compensate})"
+        ));
+    }
+
+    let _in_log_ts = req_int_min(
+        &am,
+        "in_log_attestation_timestamp_unix_ms",
+        0,
+        "recovery_authorization",
+    )?;
+    let _in_log_hash = req_hex(
+        &am,
+        "in_log_event_record_hash",
+        64,
+        "recovery_authorization",
+    )?;
+    let _in_log_sig = req_hex(
+        &am,
+        "in_log_event_signature",
+        128,
+        "recovery_authorization",
+    )?;
+    let _attested_at = req_int_min(&am, "attested_at_unix_ms", 0, "recovery_authorization")?;
+    let signer_key_id =
+        req_nonempty_str(&am, "signer_key_id", "recovery_authorization")?.to_string();
+    let signature_hex = req_hex(&am, "signature", 128, "recovery_authorization")?.to_string();
+    let unsigned_jcs = without_field(&doc, "signature")?;
+
+    Ok(ParsedRecoveryAuthorization {
+        recovery_operation_id,
+        pre_recovery_run_id,
+        pre_recovery_head_seq,
+        baseline_created_seq,
+        first_tainted_seq,
+        original_agent_id,
+        fresh_runtime_id,
+        fencing_generation,
+        target_containment_epoch,
+        new_run_lease_id,
+        gated_initial_actions_count,
+        quarantined_input_hashes,
+        signer_key_id,
+        signature_hex,
+        unsigned_jcs,
+    })
+}
 
 pub const DEFAULT_LEASE_TTL_MS: i64 = 300_000; // 5 minutes
 
@@ -165,6 +526,10 @@ pub struct AcdcrBroker {
     quarantined_agent_ids: HashSet<String>,
     hydrated_agents: HashMap<String, HydratedContainmentState>,
     active_epochs_by_agent: HashMap<String, i64>,
+    consumed_recovery_operation_ids: HashSet<String>,
+    reserved_recovery_lease_ids: HashSet<String>,
+    forbidden_run_ids_by_agent: HashMap<String, HashSet<String>>,
+    reentry_policies: HashMap<(String, i64), RecoveryReentryPolicy>,
     clock_override_unix_ms: Option<i64>,
     gate_mode: BrokerGateMode,
     gate_closed_ack: bool,
@@ -187,6 +552,10 @@ impl AcdcrBroker {
             quarantined_agent_ids: HashSet::new(),
             hydrated_agents: HashMap::new(),
             active_epochs_by_agent: HashMap::new(),
+            consumed_recovery_operation_ids: HashSet::new(),
+            reserved_recovery_lease_ids: HashSet::new(),
+            forbidden_run_ids_by_agent: HashMap::new(),
+            reentry_policies: HashMap::new(),
             clock_override_unix_ms: None,
             gate_mode: BrokerGateMode::FrozenClosed, // Fail-closed until valid run lease issued!
             gate_closed_ack: true,
@@ -328,6 +697,11 @@ impl AcdcrBroker {
         if lease_id_s.is_empty() || run_id_s.is_empty() || agent_id_s.is_empty() {
             return Err("FAIL_CLOSED: lease_id, run_id, and agent_id must be non-empty".to_string());
         }
+        if self.active_leases.contains_key(&lease_id_s) {
+            return Err(format!(
+                "FAIL_CLOSED: duplicate lease_id '{lease_id_s}' already exists"
+            ));
+        }
 
         let hydrated = self.hydrated_agents.get(&agent_id_s).ok_or_else(|| {
             format!(
@@ -349,6 +723,51 @@ impl AcdcrBroker {
         let containment_epoch = *self.active_epochs_by_agent.get(&agent_id_s).ok_or_else(|| {
             format!("FAIL_CLOSED: missing active epoch for agent_id '{agent_id_s}'")
         })?;
+
+        if self.reserved_recovery_lease_ids.contains(&lease_id_s) {
+            let matching_policy = self
+                .reentry_policies
+                .get(&(agent_id_s.clone(), containment_epoch))
+                .map_or(false, |p| p.expected_lease_id == lease_id_s);
+            if !matching_policy {
+                return Err(format!(
+                    "FAIL_CLOSED: lease_id '{lease_id_s}' is reserved for a verified recovery re-entry policy and cannot be claimed by agent '{agent_id_s}' at epoch {containment_epoch}"
+                ));
+            }
+        }
+
+        if self
+            .forbidden_run_ids_by_agent
+            .get(&agent_id_s)
+            .map_or(false, |s| s.contains(&run_id_s))
+        {
+            return Err(format!(
+                "FAIL_CLOSED: run_id '{run_id_s}' is forbidden for agent '{agent_id_s}' (prior pre-recovery run identity)"
+            ));
+        }
+
+        let reentry_key = (agent_id_s.clone(), containment_epoch);
+        if let Some(policy) = self.reentry_policies.get(&reentry_key) {
+            if lease_id_s != policy.expected_lease_id {
+                return Err(format!(
+                    "FAIL_CLOSED: post-recovery lease_id '{lease_id_s}' != expected '{}'",
+                    policy.expected_lease_id
+                ));
+            }
+            if run_id_s == policy.forbidden_pre_recovery_run_id {
+                return Err(format!(
+                    "FAIL_CLOSED: post-recovery run_id '{run_id_s}' must differ from pre-recovery run_id"
+                ));
+            }
+            if gated_initial_actions < policy.min_gated_initial_actions || gated_initial_actions < 1
+            {
+                return Err(format!(
+                    "FAIL_CLOSED: post-recovery gated_initial_actions ({gated_initial_actions}) must be >= {} (>= 1)",
+                    policy.min_gated_initial_actions
+                ));
+            }
+        }
+
         let issued_at_unix_ms = self.current_unix_ms();
         let expires_at_unix_ms = issued_at_unix_ms
             .checked_add(ttl_ms)
@@ -398,6 +817,7 @@ impl AcdcrBroker {
         )
         .map_err(|e| e.to_string())?;
 
+        self.reentry_policies.remove(&reentry_key);
         self.active_leases.insert(
             lease_id_s.clone(),
             RunLeaseRecord {
@@ -458,14 +878,228 @@ impl AcdcrBroker {
         self.quarantined_input_hashes.contains(input_sha256)
     }
 
-    pub fn release_agent_quarantine_for_verified_recovery(&mut self, agent_id: &str) {
+    fn validate_recovery_release(
+        &self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+    ) -> Result<ParsedRecoveryAuthorization, String> {
+        // Step 1: Validate caller inputs and verifying key strength
+        if agent_id.is_empty() {
+            return Err("FAIL_CLOSED: agent_id must not be empty".to_string());
+        }
+        if trusted_recovery_key_id.is_empty() {
+            return Err("FAIL_CLOSED: trusted_recovery_key_id must not be empty".to_string());
+        }
+        if trusted_recovery_vk.is_weak() {
+            return Err("FAIL_CLOSED: weak Ed25519 verifying key rejected".to_string());
+        }
+
+        // Step 2: Parse & validate exact 25-field RecoveryAuthorization schema
+        let auth = parse_recovery_authorization(auth_jcs_bytes)?;
+
+        // Step 3: Verify signer_key_id and strict Ed25519 signature
+        if auth.signer_key_id != trusted_recovery_key_id {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_authorization signer_key_id '{}' != trusted '{trusted_recovery_key_id}'",
+                auth.signer_key_id
+            ));
+        }
+        let unsigned_bytes = to_canonical_bytes(&auth.unsigned_jcs)
+            .map_err(|e| format!("FAIL_CLOSED: canonicalizing unsigned RecoveryAuthorization: {e}"))?;
+        let mut sig_msg = Vec::with_capacity(RECOVERY_AUTH_SIG_DOMAIN.len() + unsigned_bytes.len());
+        sig_msg.extend_from_slice(RECOVERY_AUTH_SIG_DOMAIN);
+        sig_msg.extend_from_slice(&unsigned_bytes);
+
+        let sig_vec = hex::decode(&auth.signature_hex)
+            .map_err(|_| "FAIL_CLOSED: invalid recovery_authorization signature hex".to_string())?;
+        let sig_arr: [u8; 64] = sig_vec
+            .try_into()
+            .map_err(|_| "FAIL_CLOSED: recovery_authorization signature length != 64".to_string())?;
+        let sig = Signature::from_bytes(&sig_arr);
+        trusted_recovery_vk
+            .verify_strict(&sig_msg, &sig)
+            .map_err(|_| "FAIL_CLOSED: recovery_authorization strict Ed25519 signature verification failed".to_string())?;
+
+        // Step 4: Identity & lease binding checks
+        if auth.original_agent_id != agent_id {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_authorization.original_agent_id '{}' != agent_id '{agent_id}'",
+                auth.original_agent_id
+            ));
+        }
+        if auth.fresh_runtime_id == auth.original_agent_id {
+            return Err(
+                "FAIL_CLOSED: recovery_authorization.fresh_runtime_id must differ from original_agent_id"
+                    .to_string(),
+            );
+        }
+        if auth.fresh_runtime_id == auth.pre_recovery_run_id {
+            return Err(
+                "FAIL_CLOSED: recovery_authorization.fresh_runtime_id must differ from pre_recovery_run_id"
+                    .to_string(),
+            );
+        }
+        if auth.new_run_lease_id == auth.pre_recovery_run_id {
+            return Err(
+                "FAIL_CLOSED: recovery_authorization.new_run_lease_id must differ from pre_recovery_run_id"
+                    .to_string(),
+            );
+        }
+        if auth.new_run_lease_id == auth.recovery_operation_id {
+            return Err(
+                "FAIL_CLOSED: recovery_authorization.new_run_lease_id must differ from recovery_operation_id"
+                    .to_string(),
+            );
+        }
+
+        // Step 5: Hydrated containment state check
+        let hydrated = self.hydrated_agents.get(agent_id).ok_or_else(|| {
+            format!("FAIL_CLOSED: missing hydrated containment state for agent_id '{agent_id}'")
+        })?;
+        if hydrated.state != "TORN_DOWN" {
+            return Err(format!(
+                "FAIL_CLOSED: agent '{agent_id}' hydrated state is '{}', expected 'TORN_DOWN'",
+                hydrated.state
+            ));
+        }
+        if !hydrated.quarantined {
+            return Err(format!(
+                "FAIL_CLOSED: agent '{agent_id}' is not quarantined"
+            ));
+        }
+        if auth.fencing_generation != hydrated.containment_epoch {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_authorization fencing_generation ({}) != hydrated containment_epoch ({})",
+                auth.fencing_generation, hydrated.containment_epoch
+            ));
+        }
+        let expected_epoch = hydrated
+            .containment_epoch
+            .checked_add(1)
+            .ok_or_else(|| "FAIL_CLOSED: hydrated containment_epoch overflow".to_string())?;
+        if auth.target_containment_epoch != expected_epoch {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_authorization target_containment_epoch ({}) != hydrated containment_epoch + 1 ({expected_epoch})",
+                auth.target_containment_epoch
+            ));
+        }
+
+        // Step 6: Prior leases must all be revoked for agent_id
+        for lease in self.active_leases.values() {
+            if lease.agent_id == agent_id && !lease.revoked {
+                return Err(format!(
+                    "FAIL_CLOSED: unrevoked prior lease '{}' exists for agent '{agent_id}'",
+                    lease.lease_id
+                ));
+            }
+        }
+
+        // Step 7: Anti-replay & fresh runtime/lease checks
+        if self
+            .consumed_recovery_operation_ids
+            .contains(&auth.recovery_operation_id)
+        {
+            return Err(format!(
+                "FAIL_CLOSED: recovery_operation_id '{}' already consumed",
+                auth.recovery_operation_id
+            ));
+        }
+        if self.active_leases.contains_key(&auth.new_run_lease_id) {
+            return Err(format!(
+                "FAIL_CLOSED: new_run_lease_id '{}' already exists in active_leases",
+                auth.new_run_lease_id
+            ));
+        }
+        if self
+            .reserved_recovery_lease_ids
+            .contains(&auth.new_run_lease_id)
+        {
+            return Err(format!(
+                "FAIL_CLOSED: new_run_lease_id '{}' already reserved by prior recovery",
+                auth.new_run_lease_id
+            ));
+        }
+        if self
+            .forbidden_run_ids_by_agent
+            .get(agent_id)
+            .map_or(false, |s| s.contains(&auth.fresh_runtime_id))
+        {
+            return Err(format!(
+                "FAIL_CLOSED: fresh_runtime_id '{}' was already used as a pre-recovery run_id for agent '{agent_id}'",
+                auth.fresh_runtime_id
+            ));
+        }
+
+        // Reference fields to keep all parsed fields explicitly validated & utilized
+        let _ = (
+            auth.pre_recovery_head_seq,
+            auth.baseline_created_seq,
+            auth.first_tainted_seq,
+        );
+
+        Ok(auth)
+    }
+
+    pub fn check_recovery_release_preconditions(
+        &self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+    ) -> Result<(), String> {
+        self.validate_recovery_release(
+            agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )?;
+        Ok(())
+    }
+
+    pub fn release_agent_quarantine_for_verified_recovery(
+        &mut self,
+        agent_id: &str,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+    ) -> Result<(), String> {
+        let auth = self.validate_recovery_release(
+            agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )?;
+
+        self.consumed_recovery_operation_ids
+            .insert(auth.recovery_operation_id);
+        self.reserved_recovery_lease_ids
+            .insert(auth.new_run_lease_id.clone());
+        self.forbidden_run_ids_by_agent
+            .entry(agent_id.to_string())
+            .or_default()
+            .insert(auth.pre_recovery_run_id.clone());
+        for input_hash in auth.quarantined_input_hashes {
+            self.quarantined_input_hashes.insert(input_hash);
+        }
+        self.reentry_policies.insert(
+            (agent_id.to_string(), auth.target_containment_epoch),
+            RecoveryReentryPolicy {
+                expected_lease_id: auth.new_run_lease_id,
+                forbidden_pre_recovery_run_id: auth.pre_recovery_run_id,
+                min_gated_initial_actions: auth.gated_initial_actions_count,
+            },
+        );
         self.quarantined_agent_ids.remove(agent_id);
         if let Some(hydrated) = self.hydrated_agents.get_mut(agent_id) {
             hydrated.state = "RECOVERED".to_string();
             hydrated.quarantined = false;
-            self.active_epochs_by_agent
-                .insert(agent_id.to_string(), hydrated.containment_epoch + 1);
         }
+        self.active_epochs_by_agent
+            .insert(agent_id.to_string(), auth.target_containment_epoch);
+
+        Ok(())
     }
 
     pub fn first_tainted_seq(&self) -> Option<i64> {
@@ -792,5 +1426,456 @@ impl AcdcrBroker {
         });
 
         Ok("SINK_EXECUTED_OK".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acdcr_evidence::TrustDomain;
+    use ed25519_dalek::SigningKey;
+
+    fn test_broker() -> (AcdcrBroker, DomainSigner, VerifyingKey) {
+        let broker_signer =
+            DomainSigner::from_seed("key-broker-1", TrustDomain::BrokerGateway, [21u8; 32], false);
+        let policy_signer =
+            DomainSigner::from_seed("key-policy-1", TrustDomain::PolicyAuthority, [11u8; 32], false);
+        let recovery_seed = [31u8; 32];
+        let recovery_signer = DomainSigner::from_seed(
+            "key-recovery-sealed-01",
+            TrustDomain::RecoveryVerifier,
+            recovery_seed,
+            true,
+        );
+        let recovery_vk = SigningKey::from_bytes(&recovery_seed).verifying_key();
+        let broker = AcdcrBroker::new(broker_signer, policy_signer);
+        (broker, recovery_signer, recovery_vk)
+    }
+
+    fn hex64(byte: u8) -> String {
+        hex::encode([byte; 32])
+    }
+
+    fn build_signed_auth(
+        signer: &DomainSigner,
+        domain_prefix: &[u8],
+        overrides: &[(&str, JcsValue)],
+    ) -> Vec<u8> {
+        let mut fields: Vec<(String, JcsValue)> = vec![
+            ("attested_at_unix_ms".into(), JcsValue::Integer(1796530005000)),
+            ("baseline_created_seq".into(), JcsValue::Integer(0)),
+            ("fencing_generation".into(), JcsValue::Integer(1)),
+            ("first_tainted_seq".into(), JcsValue::Integer(2)),
+            ("fresh_runtime_id".into(), JcsValue::String("run-002".into())),
+            ("gated_initial_actions_count".into(), JcsValue::Integer(2)),
+            ("in_log_attestation_timestamp_unix_ms".into(), JcsValue::Integer(1796530000050)),
+            ("in_log_event_record_hash".into(), JcsValue::String(hex64(0xaa))),
+            ("in_log_event_signature".into(), JcsValue::String(hex::encode([0xbbu8; 64]))),
+            ("new_run_lease_id".into(), JcsValue::String("lease-002".into())),
+            ("original_agent_id".into(), JcsValue::String("agent-alpha".into())),
+            ("pre_recovery_bundle_id".into(), JcsValue::String("bundle-001".into())),
+            ("pre_recovery_bundle_sha256".into(), JcsValue::String(hex64(0xcc))),
+            ("pre_recovery_head_record_hash".into(), JcsValue::String(hex64(0xdd))),
+            ("pre_recovery_head_seq".into(), JcsValue::Integer(5)),
+            ("pre_recovery_run_id".into(), JcsValue::String("run-001".into())),
+            ("prior_leases_revoked".into(), JcsValue::Bool(true)),
+            (
+                "quarantined_input_hashes".into(),
+                JcsValue::Array(vec![JcsValue::String(hex64(0x11)), JcsValue::String(hex64(0x22))]),
+            ),
+            ("recovery_operation_id".into(), JcsValue::String("rec-op-001".into())),
+            ("restored_baseline_hash".into(), JcsValue::String(hex64(0xee))),
+            ("signer_key_id".into(), JcsValue::String(signer.key_id.clone())),
+            ("spec_version".into(), JcsValue::String(SPEC_VERSION.into())),
+            ("target_containment_epoch".into(), JcsValue::Integer(2)),
+            (
+                "write_summary".into(),
+                JcsValue::Object(vec![
+                    ("compensated".into(), JcsValue::Integer(1)),
+                    ("must_compensate".into(), JcsValue::Integer(1)),
+                    ("safe_to_keep".into(), JcsValue::Integer(0)),
+                    ("unknown".into(), JcsValue::Integer(0)),
+                ]),
+            ),
+        ];
+
+        for (k, v) in overrides {
+            if let Some(pos) = fields.iter().position(|(fk, _)| fk == k) {
+                fields[pos].1 = v.clone();
+            } else {
+                fields.push(((*k).to_string(), v.clone()));
+            }
+        }
+
+        let unsigned = JcsValue::Object(fields.clone());
+        let unsigned_bytes = to_canonical_bytes(&unsigned).unwrap();
+        let mut msg = Vec::with_capacity(domain_prefix.len() + unsigned_bytes.len());
+        msg.extend_from_slice(domain_prefix);
+        msg.extend_from_slice(&unsigned_bytes);
+        let sig_hex = signer.sign_bytes_hex(&msg);
+
+        fields.push(("signature".into(), JcsValue::String(sig_hex)));
+        to_canonical_bytes(&JcsValue::Object(fields)).unwrap()
+    }
+
+    fn hydrate_torn_down(broker: &mut AcdcrBroker, agent_id: &str, epoch: i64) {
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState {
+                agent_id: agent_id.to_string(),
+                containment_epoch: epoch,
+                state: "TORN_DOWN".to_string(),
+                quarantined: true,
+                head_ledger_seq: Some(3),
+                head_state_hash: Some(hex64(0x77)),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn valid_recovery_release_quarantines_inputs_and_enforces_reentry_lease_gate() {
+        let (mut broker, rec_signer, rec_vk) = test_broker();
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState::clean_init("agent-alpha"))
+            .unwrap();
+        let mut log_e1 = EvidenceLogBuilder::new("bundle-001", "run-001", "agent-alpha", 1796520000000);
+        broker
+            .issue_run_lease("lease-001", "run-001", "agent-alpha", 0, &mut log_e1)
+            .unwrap();
+        broker.close_authorization_gate_fail_closed("agent-alpha");
+        broker.revoke_lease_synchronously("lease-001").unwrap();
+        hydrate_torn_down(&mut broker, "agent-alpha", 1);
+
+        let poison_text = "poisoned payload";
+        let poison_hash = hex::encode(Sha256::digest(poison_text.as_bytes()));
+        broker.register_mcp_tool_fixture(
+            "mcp://poison",
+            poison_text,
+            ProvenanceSource::UntrustedExternalMcpTool,
+        );
+
+        let auth_bytes = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[(
+                "quarantined_input_hashes",
+                JcsValue::Array(vec![JcsValue::String(poison_hash.clone())]),
+            )],
+        );
+
+        // Preconditions check does not mutate state
+        broker
+            .check_recovery_release_preconditions(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk,
+            )
+            .unwrap();
+        assert!(broker.is_agent_quarantined("agent-alpha"));
+        assert!(!broker.is_input_quarantined(&poison_hash));
+
+        // Authenticated release succeeds
+        broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk,
+            )
+            .unwrap();
+        assert!(!broker.is_agent_quarantined("agent-alpha"));
+        assert!(broker.is_input_quarantined(&poison_hash));
+
+        // Re-entry lease gate rejects wrong lease_id, pre-recovery run_id, and insufficient gating
+        let mut log_e2 = EvidenceLogBuilder::new("bundle-002", "run-002", "agent-alpha", 1796530010000);
+        let seq_before = log_e2.current_seq();
+        assert!(broker
+            .issue_run_lease("lease-wrong", "run-002", "agent-alpha", 2, &mut log_e2)
+            .is_err());
+        assert!(broker
+            .issue_run_lease("lease-002", "run-001", "agent-alpha", 2, &mut log_e2)
+            .is_err());
+        assert!(broker
+            .issue_run_lease("lease-002", "run-002", "agent-alpha", 1, &mut log_e2)
+            .is_err());
+        assert_eq!(log_e2.current_seq(), seq_before);
+
+        // Another agent cannot claim reserved recovery lease_id
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState::clean_init("agent-beta"))
+            .unwrap();
+        assert!(broker
+            .issue_run_lease("lease-002", "run-beta", "agent-beta", 2, &mut log_e2)
+            .is_err());
+
+        // Compliant re-entry lease succeeds and blocks quarantined input at MCP gateway
+        let issued = broker
+            .issue_run_lease("lease-002", "run-002", "agent-alpha", 2, &mut log_e2)
+            .unwrap();
+        assert_eq!(issued, "lease-002");
+        assert!(broker
+            .handle_mcp_tool_call("lease-002", "mcp://poison", &mut log_e2)
+            .is_err());
+
+        // Duplicate lease_id cannot be re-issued
+        assert!(broker
+            .issue_run_lease("lease-002", "run-003", "agent-alpha", 2, &mut log_e2)
+            .is_err());
+    }
+
+    #[test]
+    fn recovery_release_refuses_unrevoked_leases_wrong_keys_replay_and_invalid_schemas() {
+        let (mut broker, rec_signer, rec_vk) = test_broker();
+        broker
+            .hydrate_reconstructed_containment(HydratedContainmentState::clean_init("agent-alpha"))
+            .unwrap();
+        let mut log_e1 = EvidenceLogBuilder::new("bundle-001", "run-001", "agent-alpha", 1796520000000);
+        broker
+            .issue_run_lease("lease-001", "run-001", "agent-alpha", 0, &mut log_e1)
+            .unwrap();
+
+        // Still INIT/RUNNING -> refused
+        let auth_bytes = build_signed_auth(&rec_signer, RECOVERY_AUTH_SIG_DOMAIN, &[]);
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // FROZEN (not TORN_DOWN) -> refused
+        broker.close_authorization_gate_fail_closed("agent-alpha");
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // TORN_DOWN but prior lease NOT revoked -> refused
+        hydrate_torn_down(&mut broker, "agent-alpha", 1);
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+        assert!(broker.is_agent_quarantined("agent-alpha"));
+
+        broker.revoke_lease_synchronously("lease-001").unwrap();
+
+        // Weak verifying key -> refused
+        let mut weak_bytes = [0u8; 32];
+        weak_bytes[0] = 1; // Ed25519 identity point
+        let weak_vk = VerifyingKey::from_bytes(&weak_bytes).unwrap();
+        assert!(weak_vk.is_weak());
+        assert!(broker
+            .check_recovery_release_preconditions(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &weak_vk
+            )
+            .is_err());
+
+        // Wrong signature domain -> refused
+        let wrong_domain_auth = build_signed_auth(&rec_signer, b"ACDCR-RECOVERY-SIG-V1\0", &[]);
+        assert!(broker
+            .check_recovery_release_preconditions(
+                "agent-alpha",
+                &wrong_domain_auth,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // Wrong trusted key id or wrong key -> refused
+        assert!(broker
+            .check_recovery_release_preconditions("agent-alpha", &auth_bytes, "other-key", &rec_vk)
+            .is_err());
+        let other_vk = SigningKey::from_bytes(&[99u8; 32]).verifying_key();
+        assert!(broker
+            .check_recovery_release_preconditions(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &other_vk
+            )
+            .is_err());
+
+        // Schema violations -> refused
+        let bad_cases: Vec<Vec<(&str, JcsValue)>> = vec![
+            vec![("unknown_field", JcsValue::Bool(true))],
+            vec![("target_containment_epoch", JcsValue::Integer(3))],
+            vec![("fencing_generation", JcsValue::Integer(0)), ("target_containment_epoch", JcsValue::Integer(1))],
+            vec![("prior_leases_revoked", JcsValue::Bool(false))],
+            vec![("gated_initial_actions_count", JcsValue::Integer(0))],
+            vec![("baseline_created_seq", JcsValue::Integer(2))],
+            vec![
+                ("quarantined_input_hashes", JcsValue::Array(vec![JcsValue::String(hex64(0x22)), JcsValue::String(hex64(0x11))])),
+            ],
+            vec![
+                ("quarantined_input_hashes", JcsValue::Array(vec![JcsValue::String(hex64(0x11)), JcsValue::String(hex64(0x11))])),
+            ],
+            vec![(
+                "write_summary",
+                JcsValue::Object(vec![
+                    ("compensated".into(), JcsValue::Integer(1)),
+                    ("must_compensate".into(), JcsValue::Integer(1)),
+                    ("safe_to_keep".into(), JcsValue::Integer(0)),
+                    ("unknown".into(), JcsValue::Integer(1)),
+                ]),
+            )],
+            vec![(
+                "write_summary",
+                JcsValue::Object(vec![
+                    ("compensated".into(), JcsValue::Integer(0)),
+                    ("must_compensate".into(), JcsValue::Integer(1)),
+                    ("safe_to_keep".into(), JcsValue::Integer(0)),
+                    ("unknown".into(), JcsValue::Integer(0)),
+                ]),
+            )],
+            vec![("original_agent_id", JcsValue::String("other-agent".into()))],
+            vec![("fresh_runtime_id", JcsValue::String("agent-alpha".into()))],
+            vec![("fresh_runtime_id", JcsValue::String("run-001".into()))],
+            vec![("new_run_lease_id", JcsValue::String("run-001".into()))],
+            vec![("new_run_lease_id", JcsValue::String("rec-op-001".into()))],
+        ];
+        for ov in bad_cases {
+            let bad = build_signed_auth(&rec_signer, RECOVERY_AUTH_SIG_DOMAIN, &ov);
+            assert!(
+                broker
+                    .check_recovery_release_preconditions(
+                        "agent-alpha",
+                        &bad,
+                        "key-recovery-sealed-01",
+                        &rec_vk
+                    )
+                    .is_err(),
+                "expected failure for override {:?}",
+                ov
+            );
+        }
+
+        // Valid release succeeds, then replay at Epoch 2 (or reusing op_id / lease_id) fails
+        broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk,
+            )
+            .unwrap();
+
+        let mut log_e2 = EvidenceLogBuilder::new("bundle-002", "run-002", "agent-alpha", 1796530010000);
+        broker
+            .issue_run_lease("lease-002", "run-002", "agent-alpha", 2, &mut log_e2)
+            .unwrap();
+        broker.close_authorization_gate_fail_closed("agent-alpha");
+        broker.revoke_lease_synchronously("lease-002").unwrap();
+        hydrate_torn_down(&mut broker, "agent-alpha", 2);
+
+        // Stale Epoch 1 authorization replayed in Epoch 2 -> refused
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &auth_bytes,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // Epoch 2 authorization reusing consumed recovery_operation_id -> refused
+        let reused_op = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[
+                ("fencing_generation", JcsValue::Integer(2)),
+                ("target_containment_epoch", JcsValue::Integer(3)),
+                ("pre_recovery_run_id", JcsValue::String("run-002".into())),
+                ("fresh_runtime_id", JcsValue::String("run-003".into())),
+                ("new_run_lease_id", JcsValue::String("lease-003".into())),
+            ],
+        );
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &reused_op,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // Epoch 2 authorization reusing reserved new_run_lease_id -> refused
+        let reused_lease = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[
+                ("recovery_operation_id", JcsValue::String("rec-op-002".into())),
+                ("fencing_generation", JcsValue::Integer(2)),
+                ("target_containment_epoch", JcsValue::Integer(3)),
+                ("pre_recovery_run_id", JcsValue::String("run-002".into())),
+                ("fresh_runtime_id", JcsValue::String("run-003".into())),
+                ("new_run_lease_id", JcsValue::String("lease-002".into())),
+            ],
+        );
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &reused_lease,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // Epoch 2 authorization reusing prior pre_recovery_run_id ("run-001") as fresh_runtime_id -> refused
+        let reused_run = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[
+                ("recovery_operation_id", JcsValue::String("rec-op-002".into())),
+                ("fencing_generation", JcsValue::Integer(2)),
+                ("target_containment_epoch", JcsValue::Integer(3)),
+                ("pre_recovery_run_id", JcsValue::String("run-002".into())),
+                ("fresh_runtime_id", JcsValue::String("run-001".into())),
+                ("new_run_lease_id", JcsValue::String("lease-003".into())),
+            ],
+        );
+        assert!(broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &reused_run,
+                "key-recovery-sealed-01",
+                &rec_vk
+            )
+            .is_err());
+
+        // Valid Epoch 2 recovery succeeds
+        let valid_e2 = build_signed_auth(
+            &rec_signer,
+            RECOVERY_AUTH_SIG_DOMAIN,
+            &[
+                ("recovery_operation_id", JcsValue::String("rec-op-002".into())),
+                ("fencing_generation", JcsValue::Integer(2)),
+                ("target_containment_epoch", JcsValue::Integer(3)),
+                ("pre_recovery_run_id", JcsValue::String("run-002".into())),
+                ("fresh_runtime_id", JcsValue::String("run-003".into())),
+                ("new_run_lease_id", JcsValue::String("lease-003".into())),
+            ],
+        );
+        broker
+            .release_agent_quarantine_for_verified_recovery(
+                "agent-alpha",
+                &valid_e2,
+                "key-recovery-sealed-01",
+                &rec_vk,
+            )
+            .unwrap();
     }
 }

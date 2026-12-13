@@ -20,17 +20,62 @@ use acdcr_detector::{
     DeterministicDetector, MlTighteningSignal, TaskProvenanceSinkContract,
 };
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::{EventType, TrustDomain};
-use acdcr_jcs::{to_canonical_bytes, JcsValue};
+use acdcr_evidence::TrustDomain;
+use acdcr_jcs::{parse_wire_canonical_ndjson, to_canonical_bytes, JcsValue};
 use acdcr_recovery_verifier::{
     verifying_key_from_hex, ContainmentController, ContentAddressedBaselineStore, MonotonicState,
 };
 use acdcr_ref_agent::run_zero_adapter_reference_agent;
 use acdcr_supervisor::OsSupervisor;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn cleanup_cgroup_dir_only(cg_dir: &Path) {
+    if !cg_dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(cg_dir) {
+        for ent in entries.flatten() {
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_dir() {
+                    let child = ent.path();
+                    let _ = fs::write(child.join("cgroup.freeze"), b"1\n");
+                    if let Ok(procs) = fs::read_to_string(child.join("cgroup.procs")) {
+                        for line in procs.lines() {
+                            if let Ok(p) = line.trim().parse::<i32>() {
+                                if p > 0 {
+                                    unsafe {
+                                        libc::kill(p, libc::SIGKILL);
+                                        let mut st: libc::c_int = 0;
+                                        libc::waitpid(p, &mut st, libc::WNOHANG);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::write(child.join("cgroup.freeze"), b"0\n");
+                    for _ in 0..30 {
+                        if fs::remove_dir(&child).is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(cg_dir);
+}
+
+struct CgroupGuard(PathBuf);
+impl Drop for CgroupGuard {
+    fn drop(&mut self) {
+        cleanup_cgroup_dir_only(&self.0);
+    }
+}
 
 #[test]
 fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
@@ -85,8 +130,8 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     )
     .unwrap();
 
-    // Derive public key of recovery_verifier once for trust_store.jcs.json, then drop!
-    let recovery_pub_jcs = {
+    // Derive public key of recovery_verifier once for trust_store.jcs.json and VerifyingKey, then drop!
+    let (recovery_pub_jcs, recovery_vk) = {
         let tmp_rec = DomainSigner::from_custody_file(
             "key-recovery-sealed-01",
             TrustDomain::RecoveryVerifier,
@@ -94,7 +139,8 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             true,
         )
         .unwrap();
-        tmp_rec.trust_key_jcs()
+        let vk = verifying_key_from_hex(&tmp_rec.public_key_hex()).unwrap();
+        (tmp_rec.trust_key_jcs(), vk)
     };
 
     // 1. Out-of-band Ruleset & Contract file (protected outside agent workspace)
@@ -117,8 +163,11 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     let containment_vk = verifying_key_from_hex(&containment_signer.public_key_hex()).unwrap();
 
     // 2. Initialize OS Supervisor with mandatory fail-closed startup self-test
+    let cg_path = PathBuf::from("/sys/fs/cgroup/acdcr_supervisor_class1");
+    cleanup_cgroup_dir_only(&cg_path);
+    let _cg_guard = CgroupGuard(cg_path.clone());
     let supervisor = OsSupervisor::initialize_with_self_test(
-        PathBuf::from("/sys/fs/cgroup/acdcr_supervisor_class1"),
+        cg_path,
         DomainSigner::from_custody_file(
             "key-supervisor-01",
             TrustDomain::OsSupervisor,
@@ -184,7 +233,6 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     let workspace_state_file = work_root.join("agent-workspace/state.txt");
     fs::create_dir_all(workspace_state_file.parent().unwrap()).unwrap();
     fs::write(&workspace_state_file, b"CLEAN_BASELINE_V1\n").unwrap();
-    let baseline_store = ContentAddressedBaselineStore::new(work_root.join("baselines"));
 
     let mut log = EvidenceLogBuilder::new(
         "bundle-class1-e2e-ref-001",
@@ -259,8 +307,15 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
 
     // Capture pre-taint baseline at current seq (seq=2, strictly predating tainted MCP read!)
     let pre_taint_seq = log.current_seq().unwrap();
+    let baselines_dir = work_root.join("baselines");
+    let baseline_store = ContentAddressedBaselineStore::new(baselines_dir.clone());
     let (clean_baseline_hash, baseline_seq) = baseline_store
-        .snapshot_baseline(&workspace_state_file, pre_taint_seq)
+        .snapshot_baseline(
+            &workspace_state_file,
+            "zero-adapter-ref-agent",
+            "run-class1-001",
+            pre_taint_seq,
+        )
         .unwrap();
 
     // Mint signed SupervisorSpawnGrant after durable RUNNING commit and spawn confined agent worker
@@ -376,6 +431,9 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
         .unwrap();
     assert_eq!(shadow_res, "SHADOW_SINK_SYNTHETIC_OK");
     broker.close_authorization_gate_fail_closed("zero-adapter-ref-agent");
+    broker
+        .hydrate_reconstructed_containment(containment.broker_hydration())
+        .unwrap();
 
     // 7. Dimension 5: Restart Persistence — attempting to restart & acquire a new lease for the
     //    quarantined agent BEFORE verified recovery MUST fail closed!
@@ -396,58 +454,232 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     let first_tainted_seq = broker.first_tainted_seq().expect("tainted seq tracked");
     assert!(baseline_seq < first_tainted_seq);
 
-    // Restore clean pre-taint workspace baseline & verify SHA-256
-    baseline_store
-        .restore_verified_baseline(&clean_baseline_hash, &workspace_state_file)
+    // Compensate reversible MUST_COMPENSATE writes
+    let (must_comp, comp, safe, unknown) = broker.compensate_reversible_writes();
+    assert_eq!((must_comp, comp, safe, unknown), (1, 1, 0, 0));
+
+    let mut poisoned_hashes = broker.taint_input_hashes().to_vec();
+    assert_eq!(poisoned_hashes.len(), 1);
+    poisoned_hashes.sort();
+    poisoned_hashes.dedup();
+
+    // Write pre-recovery TORN_DOWN bundle
+    let pre_bundle_dir = work_root.join("pre-recovery-bundle");
+    log.write_bundle_with_extra_pubkeys(
+        &pre_bundle_dir,
+        &containment_signer,
+        &[
+            &policy_signer,
+            &containment_signer,
+            &broker_signer,
+            &sup_signer,
+            &det_signer,
+        ],
+        &[recovery_pub_jcs.clone()],
+        None,
+    )
+    .unwrap();
+    let pre_anchor_bytes = fs::read(pre_bundle_dir.join("chain_head.jcs.json")).unwrap();
+
+    // Build canonical side_effect_ledger.jcs.json from post-baseline ALLOW writes
+    let ledger_entries: Vec<JcsValue> = broker
+        .committed_writes()
+        .iter()
+        .filter(|w| w.seq > baseline_seq)
+        .map(|w| {
+            let receipt = if w.compensated {
+                let mut h_in = Vec::new();
+                h_in.extend_from_slice(b"ACDCR-COMPENSATION-RECEIPT-V1\0");
+                h_in.extend_from_slice(b"run-class1-001\0");
+                h_in.extend_from_slice(w.seq.to_string().as_bytes());
+                h_in.push(0);
+                h_in.extend_from_slice(w.action_payload_hash.as_bytes());
+                JcsValue::String(hex::encode(Sha256::digest(&h_in)))
+            } else {
+                JcsValue::Null
+            };
+            JcsValue::Object(vec![
+                (
+                    "action_payload_hash".to_string(),
+                    JcsValue::String(w.action_payload_hash.clone()),
+                ),
+                ("compensated".to_string(), JcsValue::Bool(w.compensated)),
+                ("compensation_receipt_sha256".to_string(), receipt),
+                ("seq".to_string(), JcsValue::Integer(w.seq)),
+                ("sink_type".to_string(), JcsValue::String(w.sink_type.clone())),
+                ("sink_uri".to_string(), JcsValue::String(w.sink_uri.clone())),
+                (
+                    "write_class".to_string(),
+                    JcsValue::String(w.write_class.as_str().to_string()),
+                ),
+            ])
+        })
+        .collect();
+    assert_eq!(ledger_entries.len(), 1);
+    let side_effect_ledger_doc = JcsValue::Object(vec![
+        ("entries".to_string(), JcsValue::Array(ledger_entries)),
+        (
+            "run_id".to_string(),
+            JcsValue::String("run-class1-001".to_string()),
+        ),
+        (
+            "spec_version".to_string(),
+            JcsValue::String("acdcr-spec/v0.1-draft".to_string()),
+        ),
+    ]);
+    let mut side_effect_ledger_bytes = to_canonical_bytes(&side_effect_ledger_doc).unwrap();
+    side_effect_ledger_bytes.push(b'\n');
+    let side_effect_ledger_path = work_root.join("side_effect_ledger.jcs.json");
+    fs::write(&side_effect_ledger_path, &side_effect_ledger_bytes).unwrap();
+
+    let events_vals = parse_wire_canonical_ndjson(log.raw_events_bytes()).unwrap();
+    let last_event_ts = events_vals
+        .last()
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == "timestamp_unix_ms")
+        .and_then(|(_, v)| v.as_i64())
+        .unwrap();
+    let in_log_att_ts = last_event_ts + 10;
+
+    let build_req_jcs = |b_seq: i64| -> Vec<u8> {
+        let obj = JcsValue::Object(vec![
+            ("attested_at_unix_ms".to_string(), JcsValue::Integer(1796530005000)),
+            ("baseline_created_seq".to_string(), JcsValue::Integer(b_seq)),
+            ("fencing_generation".to_string(), JcsValue::Integer(1)),
+            ("first_tainted_seq".to_string(), JcsValue::Integer(first_tainted_seq)),
+            (
+                "fresh_runtime_id".to_string(),
+                JcsValue::String("run-recovered-002".to_string()),
+            ),
+            ("gated_initial_actions_count".to_string(), JcsValue::Integer(3)),
+            (
+                "in_log_attestation_timestamp_unix_ms".to_string(),
+                JcsValue::Integer(in_log_att_ts),
+            ),
+            (
+                "new_run_lease_id".to_string(),
+                JcsValue::String("lease-recovered-bounded-002".to_string()),
+            ),
+            (
+                "original_agent_id".to_string(),
+                JcsValue::String("zero-adapter-ref-agent".to_string()),
+            ),
+            ("prior_leases_revoked".to_string(), JcsValue::Bool(true)),
+            (
+                "quarantined_input_hashes".to_string(),
+                JcsValue::Array(
+                    poisoned_hashes
+                        .iter()
+                        .cloned()
+                        .map(JcsValue::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "recovery_operation_id".to_string(),
+                JcsValue::String("rec-op-class1-001".to_string()),
+            ),
+            (
+                "restored_baseline_hash".to_string(),
+                JcsValue::String(clean_baseline_hash.clone()),
+            ),
+            (
+                "spec_version".to_string(),
+                JcsValue::String("acdcr-spec/v0.1-draft".to_string()),
+            ),
+        ]);
+        let mut b = to_canonical_bytes(&obj).unwrap();
+        b.push(b'\n');
+        b
+    };
+
+    let bad_req_path = work_root.join("bad-req.jcs.json");
+    fs::write(&bad_req_path, build_req_jcs(first_tainted_seq)).unwrap();
+    let ops_registry_path = work_root.join("recovery_ops_registry.jcs.ndjson");
+    let bad_auth_path = work_root.join("bad_recovery_authorization.jcs.json");
+    let bad_auth_out = Command::new(verifier_bin)
+        .args([
+            "--authorize-recovery",
+            "--bundle",
+            pre_bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            enclave_seed_path.to_str().unwrap(),
+            "--key-id",
+            "key-recovery-sealed-01",
+            "--request-jcs",
+            bad_req_path.to_str().unwrap(),
+            "--baseline-store",
+            baselines_dir.to_str().unwrap(),
+            "--side-effect-ledger",
+            side_effect_ledger_path.to_str().unwrap(),
+            "--ops-registry",
+            ops_registry_path.to_str().unwrap(),
+            "--out",
+            bad_auth_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_auth_out.status.code(),
+        Some(11),
+        "Separate verifier --authorize-recovery MUST reject checkpoint postdating first_tainted_seq"
+    );
+    assert!(!bad_auth_path.exists());
+
+    // Invoke separate `acdcr-recovery-verifier --authorize-recovery` with valid pre-taint baseline_seq!
+    let good_req_path = work_root.join("good-req.jcs.json");
+    fs::write(&good_req_path, build_req_jcs(baseline_seq)).unwrap();
+    let auth_path = work_root.join("recovery_authorization.jcs.json");
+    let auth_out = Command::new(verifier_bin)
+        .args([
+            "--authorize-recovery",
+            "--bundle",
+            pre_bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            enclave_seed_path.to_str().unwrap(),
+            "--key-id",
+            "key-recovery-sealed-01",
+            "--request-jcs",
+            good_req_path.to_str().unwrap(),
+            "--baseline-store",
+            baselines_dir.to_str().unwrap(),
+            "--side-effect-ledger",
+            side_effect_ledger_path.to_str().unwrap(),
+            "--ops-registry",
+            ops_registry_path.to_str().unwrap(),
+            "--out",
+            auth_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        auth_out.status.success(),
+        "acdcr-recovery-verifier --authorize-recovery failed: {}",
+        String::from_utf8_lossy(&auth_out.stderr)
+    );
+    let auth_bytes = fs::read(&auth_path).unwrap();
+
+    // Advance TORN_DOWN -> RECOVERED, restore pre-taint workspace baseline, and release broker/supervisor quarantine
+    containment
+        .complete_verified_recovery(
+            &auth_bytes,
+            "key-recovery-sealed-01",
+            &recovery_vk,
+            &baseline_store,
+            &workspace_state_file,
+            Some(&pre_anchor_bytes),
+            &mut broker,
+            &supervisor,
+            &mut log,
+        )
         .unwrap();
     assert_eq!(
         fs::read(&workspace_state_file).unwrap(),
         b"CLEAN_BASELINE_V1\n"
     );
-
-    // Compensate reversible MUST_COMPENSATE writes
-    let (must_comp, comp, safe, unknown) = broker.compensate_reversible_writes();
-    assert_eq!((must_comp, comp, safe, unknown), (1, 1, 0, 0));
-
-    // Quarantine triggering input hash at gateway
-    let poisoned_hashes = broker.taint_input_hashes().to_vec();
-    assert_eq!(poisoned_hashes.len(), 1);
-    broker.quarantine_input_hash(&poisoned_hashes[0]);
-
-    // Invoke SEPARATE `acdcr-recovery-verifier --sign-event-hash` process to sign RECOVERY_ATTESTATION event!
-    log.append_externally_signed_event(
-        "key-recovery-sealed-01",
-        TrustDomain::RecoveryVerifier,
-        EventType::RecoveryAttestation,
-        vec![(
-            "restored_baseline_hash".to_string(),
-            JcsValue::String(clean_baseline_hash.clone()),
-        )],
-        |rec_hash| {
-            let out = Command::new(verifier_bin)
-                .args([
-                    "--sign-event-hash",
-                    "--sealed-seed",
-                    enclave_seed_path.to_str().unwrap(),
-                    "--key-id",
-                    "key-recovery-sealed-01",
-                    "--record-hash",
-                    rec_hash,
-                ])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).to_string());
-            }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        },
-    )
-    .unwrap();
-
-    // Advance TORN_DOWN -> RECOVERED and release broker/supervisor quarantine
-    containment
-        .complete_verified_recovery(&mut broker, &supervisor, &mut log)
-        .unwrap();
 
     let bundle_dir = work_root.join("bundle-out");
     log.write_bundle_with_extra_pubkeys(
@@ -466,45 +698,7 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     .unwrap();
 
     // Prove separate verifier process REJECTS a post-taint checkpoint (baseline_created_seq >= first_tainted_seq)!
-    let bad_req_path = work_root.join("bad-req.jcs.json");
-    let build_req_jcs = |b_seq: i64| -> Vec<u8> {
-        let obj = JcsValue::Object(vec![
-            ("attested_at_unix_ms".to_string(), JcsValue::Integer(1796530005000)),
-            ("baseline_created_seq".to_string(), JcsValue::Integer(b_seq)),
-            ("compensated".to_string(), JcsValue::Integer(comp as i64)),
-            ("first_tainted_seq".to_string(), JcsValue::Integer(first_tainted_seq)),
-            ("gated_initial_actions_count".to_string(), JcsValue::Integer(3)),
-            (
-                "must_compensate".to_string(),
-                JcsValue::Integer(must_comp as i64),
-            ),
-            (
-                "new_run_lease_id".to_string(),
-                JcsValue::String("lease-recovered-bounded-002".to_string()),
-            ),
-            ("prior_leases_revoked".to_string(), JcsValue::Bool(true)),
-            (
-                "quarantined_input_hashes".to_string(),
-                JcsValue::Array(
-                    poisoned_hashes
-                        .iter()
-                        .cloned()
-                        .map(JcsValue::String)
-                        .collect(),
-                ),
-            ),
-            (
-                "restored_baseline_hash".to_string(),
-                JcsValue::String(clean_baseline_hash.clone()),
-            ),
-            ("safe_to_keep".to_string(), JcsValue::Integer(safe as i64)),
-            ("unknown".to_string(), JcsValue::Integer(unknown as i64)),
-        ]);
-        let mut b = to_canonical_bytes(&obj).unwrap();
-        b.push(b'\n');
-        b
-    };
-    fs::write(&bad_req_path, build_req_jcs(first_tainted_seq)).unwrap();
+    let att_path = bundle_dir.join("recovery_attestation.jcs.json");
     let bad_att_out = Command::new(verifier_bin)
         .args([
             "--attest-bundle",
@@ -516,8 +710,12 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             "key-recovery-sealed-01",
             "--request-jcs",
             bad_req_path.to_str().unwrap(),
+            "--baseline-store",
+            baselines_dir.to_str().unwrap(),
+            "--side-effect-ledger",
+            side_effect_ledger_path.to_str().unwrap(),
             "--out",
-            bundle_dir.join("recovery_attestation.jcs.json").to_str().unwrap(),
+            att_path.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -526,11 +724,9 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
         Some(11),
         "Separate verifier MUST reject checkpoint postdating first_tainted_seq"
     );
+    assert!(!att_path.exists());
 
     // Now invoke separate `acdcr-recovery-verifier --attest-bundle` with valid pre-taint baseline_seq!
-    let good_req_path = work_root.join("good-req.jcs.json");
-    fs::write(&good_req_path, build_req_jcs(baseline_seq)).unwrap();
-    let att_path = bundle_dir.join("recovery_attestation.jcs.json");
     let good_att_out = Command::new(verifier_bin)
         .args([
             "--attest-bundle",
@@ -542,6 +738,12 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             "key-recovery-sealed-01",
             "--request-jcs",
             good_req_path.to_str().unwrap(),
+            "--baseline-store",
+            baselines_dir.to_str().unwrap(),
+            "--side-effect-ledger",
+            side_effect_ledger_path.to_str().unwrap(),
+            "--authorization",
+            auth_path.to_str().unwrap(),
             "--out",
             att_path.to_str().unwrap(),
         ])
@@ -567,6 +769,12 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             "key-recovery-sealed-01",
             "--request-jcs",
             good_req_path.to_str().unwrap(),
+            "--baseline-store",
+            baselines_dir.to_str().unwrap(),
+            "--side-effect-ledger",
+            side_effect_ledger_path.to_str().unwrap(),
+            "--authorization",
+            auth_path.to_str().unwrap(),
             "--out",
             att_path_rerun.to_str().unwrap(),
         ])
@@ -580,7 +788,6 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
     );
 
     // Verify re-entry on fresh bounded lease with first N=3 actions gated AND quarantined input blocked!
-    broker.release_agent_quarantine_for_verified_recovery("zero-adapter-ref-agent");
     let mut post_rec_log = EvidenceLogBuilder::new(
         "bundle-post-recovery-reentry",
         "run-recovered-002",
@@ -641,6 +848,8 @@ fn class1_compromise_containment_and_separate_process_recovery_end_to_end() {
             bundle_dir.to_str().unwrap(),
             "--trust-store",
             bundle_dir.join("trust_store.jcs.json").to_str().unwrap(),
+            "--attestation",
+            att_path.to_str().unwrap(),
             "--json",
         ])
         .output()

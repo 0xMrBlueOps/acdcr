@@ -4,7 +4,10 @@
 
 use acdcr_broker::{AcdcrBroker, HydratedContainmentState};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
-use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION};
+use acdcr_evidence::{
+    compute_record_hash, parse_anchor_head_for_verifier, verify_bundle_inputs, BundleRawInputs,
+    EventType, ExitCode, TrustDomain, SPEC_VERSION,
+};
 use acdcr_jcs::{
     parse_restricted_jcs, parse_wire_canonical_doc, parse_wire_canonical_ndjson,
     to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES, MAX_SAFE_INT,
@@ -12,7 +15,8 @@ use acdcr_jcs::{
 use acdcr_supervisor::{validate_scope_id, OsSupervisor, SupervisorSpawnGrant};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +27,7 @@ pub const GENESIS_STATE_HASH: &str =
 const AGENT_REGISTRATION_FILE: &str = "agent_registration.jcs.json";
 const CONTAINMENT_LEDGER_FILE: &str = "containment_ledger.jcs.ndjson";
 const CONTAINMENT_HEAD_FILE: &str = "containment_head.jcs.json";
+const CONSUMED_RECOVERIES_FILE: &str = "consumed_recoveries.jcs.ndjson";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -247,22 +252,138 @@ fn containment_head_signing_message(unsigned_head: &JcsValue) -> Result<Vec<u8>,
     Ok(msg)
 }
 
+/// Validates that `path` exists and is a regular non-symlink directory (`lstat`).
+pub fn validate_non_symlink_dir(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("lstat directory '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "path '{}' must be a regular directory (not symlink)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Loads the off-host sealed `recovery_verifier` Ed25519 seed strictly (`SPEC-REC-002(2)`):
+/// `lstat` + `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)`, `(mode & 0o077) == 0` on
+/// POSIX, canonical path strictly outside `/var/lib/acdcr`, exact 32 bytes, non-weak key,
+/// `off_host_sealed = true`.
+pub fn load_sealed_recovery_signer(key_id: &str, seed_path: &Path) -> Result<DomainSigner, String> {
+    if key_id.is_empty() {
+        return Err("sealed recovery signer key_id must not be empty".to_string());
+    }
+    let lmeta = fs::symlink_metadata(seed_path)
+        .map_err(|e| format!("lstat sealed seed '{}': {e}", seed_path.display()))?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular sealed seed '{}'",
+            seed_path.display()
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(seed_path)
+        .map_err(|e| format!("open sealed seed '{}': {e}", seed_path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat sealed seed '{}': {e}", seed_path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!(
+            "fstat sealed seed '{}' is not a regular file",
+            seed_path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = fmeta.mode();
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "sealed seed '{}' has permissive group/other mode 0o{:o} (must have mode & 0o077 == 0)",
+                seed_path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+
+    let canon_seed = fs::canonicalize(seed_path)
+        .map_err(|e| format!("canonicalize sealed seed '{}': {e}", seed_path.display()))?;
+    let forbidden_host_custody = Path::new("/var/lib/acdcr");
+    if canon_seed.starts_with(forbidden_host_custody) {
+        return Err(format!(
+            "sealed seed '{}' resolves inside forbidden host custody dir '/var/lib/acdcr' (SPEC-CUST-001(4))",
+            canon_seed.display()
+        ));
+    }
+    if let Ok(canon_forbidden) = fs::canonicalize(forbidden_host_custody) {
+        if canon_seed.starts_with(&canon_forbidden) {
+            return Err(format!(
+                "sealed seed '{}' resolves inside forbidden host custody dir '{}' (SPEC-CUST-001(4))",
+                canon_seed.display(),
+                canon_forbidden.display()
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    file.take(33)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read sealed seed '{}': {e}", seed_path.display()))?;
+    let seed_arr: [u8; 32] = buf.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "sealed seed '{}' must be exactly 32 bytes (got {} bytes)",
+            seed_path.display(),
+            if v.len() > 32 { ">32".to_string() } else { v.len().to_string() }
+        )
+    })?;
+
+    let signer = DomainSigner::from_seed(key_id, TrustDomain::RecoveryVerifier, seed_arr, true);
+    let _vk = verifying_key_from_hex(&signer.public_key_hex())?;
+    Ok(signer)
+}
+
+/// Computes `pre_recovery_bundle_sha256` per `SPEC-REC-002(4)`.
+pub fn compute_pre_recovery_bundle_sha256(
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+) -> String {
+    let man_hex = hex::encode(Sha256::digest(manifest_bytes));
+    let ev_hex = hex::encode(Sha256::digest(events_bytes));
+    let ch_hex = hex::encode(Sha256::digest(chain_head_bytes));
+    let mut hasher = Sha256::new();
+    hasher.update(b"ACDCR-PRERECOVERY-BUNDLE-V1\0");
+    hasher.update(man_hex.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ev_hex.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ch_hex.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Strict four-step atomic file replacement:
 /// `write-temp -> fsync(temp) -> rename -> fsync(parent_dir)`.
 pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target_path
+    let raw_parent = target_path
         .parent()
         .ok_or_else(|| format!("target_path '{}' missing parent directory", target_path.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     fs::create_dir_all(parent)
         .map_err(|e| format!("create_dir_all '{}': {e}", parent.display()))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|e| format!("lstat parent '{}': {e}", parent.display()))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(format!(
-            "parent path '{}' must be a regular directory (not symlink)",
-            parent.display()
-        ));
-    }
+    validate_non_symlink_dir(parent)?;
 
     let fname = target_path
         .file_name()
@@ -278,7 +399,7 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String>
         opts.custom_flags(libc::O_NOFOLLOW);
     }
 
-    {
+    let write_res: Result<(), String> = (|| {
         let mut temp_file = opts
             .open(&temp_path)
             .map_err(|e| format!("open temp '{}': {e}", temp_path.display()))?;
@@ -297,6 +418,11 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String>
         temp_file
             .sync_all()
             .map_err(|e| format!("fsync temp '{}': {e}", temp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
     }
 
     fs::rename(&temp_path, target_path).map_err(|e| {
@@ -433,7 +559,7 @@ struct VerifiedLedgerRecord {
     state_hash: String,
 }
 
-fn check_regular_file_existence(path: &Path) -> Result<bool, String> {
+pub fn check_regular_file_existence(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1136,6 +1262,20 @@ impl ContainmentController {
         next: MonotonicState,
         log: &mut EvidenceLogBuilder,
     ) -> Result<(), String> {
+        if next == MonotonicState::Recovered {
+            return Err(
+                "DIRECT_RECOVERY_FORBIDDEN: TORN_DOWN -> RECOVERED must execute exclusively through ContainmentController::complete_verified_recovery"
+                    .to_string(),
+            );
+        }
+        self.commit_state_transition(next, log)
+    }
+
+    fn commit_state_transition(
+        &mut self,
+        next: MonotonicState,
+        log: &mut EvidenceLogBuilder,
+    ) -> Result<(), String> {
         if self.integrity_compromised || !self.registered {
             return Err(
                 "INTEGRITY_COMPROMISED: cannot advance state on unregistered or integrity-compromised containment ledger"
@@ -1600,13 +1740,358 @@ impl ContainmentController {
 
     pub fn complete_verified_recovery(
         &mut self,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+        baseline_store: &ContentAddressedBaselineStore,
+        target_workspace_file: &Path,
+        pre_recovery_anchor_bytes: Option<&[u8]>,
         broker: &mut AcdcrBroker,
         supervisor: &OsSupervisor,
         log: &mut EvidenceLogBuilder,
     ) -> Result<(), String> {
-        self.advance_state(MonotonicState::Recovered, log)?;
+        // Step 1: Controller state and trusted recovery key checks
+        if self.integrity_compromised || !self.registered {
+            return Err(
+                "INTEGRITY_COMPROMISED: cannot complete recovery on unregistered or integrity-compromised containment controller"
+                    .to_string(),
+            );
+        }
+        if self.state != MonotonicState::TornDown
+            || self.persisted_ledger_state != Some(MonotonicState::TornDown)
+        {
+            return Err(format!(
+                "MONOTONICITY_VIOLATION: complete_verified_recovery requires durable TORN_DOWN state, got {:?} (persisted={:?})",
+                self.state, self.persisted_ledger_state
+            ));
+        }
+        if trusted_recovery_key_id.is_empty() || trusted_recovery_vk.is_weak() {
+            return Err(
+                "INVALID_RECOVERY_KEY: trusted_recovery_key_id must be non-empty and verifying key non-weak"
+                    .to_string(),
+            );
+        }
+
+        // Step 2: Parse & cryptographically verify RecoveryAuthorization
+        let parsed_auth = parse_and_verify_recovery_authorization(
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )
+        .map_err(|e| e.reason)?;
+
+        let expected_next_epoch = self
+            .containment_epoch
+            .checked_add(1)
+            .ok_or_else(|| "containment_epoch overflow".to_string())?;
+        if parsed_auth.fencing_generation != self.containment_epoch {
+            return Err(format!(
+                "FENCING_MISMATCH: auth.fencing_generation ({}) != controller containment_epoch ({})",
+                parsed_auth.fencing_generation, self.containment_epoch
+            ));
+        }
+        if parsed_auth.target_containment_epoch != expected_next_epoch {
+            return Err(format!(
+                "EPOCH_MISMATCH: auth.target_containment_epoch ({}) != expected ({expected_next_epoch})",
+                parsed_auth.target_containment_epoch
+            ));
+        }
+
+        // Step 3: Identity, bundle, run, and head bindings
+        if parsed_auth.original_agent_id != self.agent_id {
+            return Err(format!(
+                "AGENT_MISMATCH: auth.original_agent_id '{}' != controller agent_id '{}'",
+                parsed_auth.original_agent_id, self.agent_id
+            ));
+        }
+        if parsed_auth.pre_recovery_bundle_id != log.bundle_id {
+            return Err(format!(
+                "BUNDLE_MISMATCH: auth.pre_recovery_bundle_id '{}' != log.bundle_id '{}'",
+                parsed_auth.pre_recovery_bundle_id, log.bundle_id
+            ));
+        }
+        if parsed_auth.pre_recovery_run_id != self.active_run_id
+            || parsed_auth.pre_recovery_run_id != log.run_id
+        {
+            return Err(format!(
+                "RUN_ID_MISMATCH: auth.pre_recovery_run_id '{}' != controller/log run_id ('{}' / '{}')",
+                parsed_auth.pre_recovery_run_id, self.active_run_id, log.run_id
+            ));
+        }
+        if log.current_seq() != Some(parsed_auth.pre_recovery_head_seq) {
+            return Err(format!(
+                "HEAD_SEQ_MISMATCH: log.current_seq() ({:?}) != auth.pre_recovery_head_seq ({})",
+                log.current_seq(),
+                parsed_auth.pre_recovery_head_seq
+            ));
+        }
+        if log.head_record_hash() != parsed_auth.pre_recovery_head_record_hash {
+            return Err(format!(
+                "HEAD_HASH_MISMATCH: log.head_record_hash() '{}' != auth.pre_recovery_head_record_hash '{}'",
+                log.head_record_hash(),
+                parsed_auth.pre_recovery_head_record_hash
+            ));
+        }
+
+        // Step 4: Verify log containment state is TORN_DOWN and not yet attested
+        let (log_state, attested_in_torn_down) =
+            inspect_bundle_containment_log(log.raw_events_bytes())?;
+        if log_state != Some(MonotonicState::TornDown) || attested_in_torn_down {
+            return Err(format!(
+                "LOG_STATE_MISMATCH: expected TORN_DOWN without prior RECOVERY_ATTESTATION, got ({log_state:?}, attested={attested_in_torn_down})"
+            ));
+        }
+
+        // Step 5: Verify EvidenceLogBuilder frozen-timestamp invariant
+        let events_vals = parse_wire_canonical_ndjson(log.raw_events_bytes())
+            .map_err(|e| format!("log events canonical parse error: {e}"))?;
+        let last_ev = events_vals
+            .last()
+            .ok_or_else(|| "log events unexpectedly empty".to_string())?;
+        let last_ev_obj = last_ev
+            .as_object()
+            .ok_or_else(|| "last log event must be object".to_string())?;
+        let last_ev_ts = last_ev_obj
+            .iter()
+            .find(|(k, _)| k == "timestamp_unix_ms")
+            .and_then(|(_, v)| v.as_i64())
+            .ok_or_else(|| "last log event missing timestamp_unix_ms".to_string())?;
+        let expected_att_ts = last_ev_ts
+            .checked_add(10)
+            .ok_or_else(|| "timestamp overflow checking in_log_attestation_timestamp_unix_ms".to_string())?;
+        if expected_att_ts != parsed_auth.in_log_attestation_timestamp_unix_ms {
+            return Err(format!(
+                "ATTESTATION_TIMESTAMP_MISMATCH: expected {} (last_event_ts + 10), got {}",
+                expected_att_ts, parsed_auth.in_log_attestation_timestamp_unix_ms
+            ));
+        }
+
+        // Step 6: Resolve and validate pre-recovery anchor bytes and pre_recovery_bundle_sha256
+        let anchor_bytes: Vec<u8> = match pre_recovery_anchor_bytes {
+            Some(b) => {
+                validate_pre_recovery_anchor_bytes(
+                    b,
+                    log,
+                    &self.containment_signer.key_id,
+                    &self.trusted_vk,
+                    trusted_recovery_key_id,
+                    trusted_recovery_vk,
+                )?;
+                b.to_vec()
+            }
+            None => log
+                .build_signed_anchor_bytes(&self.containment_signer)
+                .map_err(|e| e.to_string())?,
+        };
+        let manifest_bytes = log.build_manifest_bytes().map_err(|e| e.to_string())?;
+        let recomputed_bundle_sha256 = compute_pre_recovery_bundle_sha256(
+            &manifest_bytes,
+            log.raw_events_bytes(),
+            &anchor_bytes,
+        );
+        if recomputed_bundle_sha256 != parsed_auth.pre_recovery_bundle_sha256 {
+            return Err(format!(
+                "PRE_RECOVERY_BUNDLE_SHA256_MISMATCH: computed '{recomputed_bundle_sha256}', auth '{}'",
+                parsed_auth.pre_recovery_bundle_sha256
+            ));
+        }
+
+        // Step 7: Anti-replay & fresh runtime identity checks against consumed_recoveries & containment_ledger
+        if parsed_auth.fresh_runtime_id == self.active_run_id
+            || parsed_auth.fresh_runtime_id == self.agent_id
+        {
+            return Err(format!(
+                "FRESH_RUNTIME_REUSED: fresh_runtime_id '{}' must differ from active_run_id and agent_id",
+                parsed_auth.fresh_runtime_id
+            ));
+        }
+        let ledger_vals = parse_wire_canonical_ndjson(&self.ledger_bytes_cache)
+            .map_err(|e| format!("containment_ledger cache parse error: {e}"))?;
+        for (idx, val) in ledger_vals.iter().enumerate() {
+            let map = val
+                .as_object()
+                .ok_or_else(|| format!("containment_ledger[{idx}] is not an object"))?;
+            let hist_run_id = map
+                .iter()
+                .find(|(k, _)| k == "run_id")
+                .and_then(|(_, v)| v.as_str())
+                .ok_or_else(|| format!("containment_ledger[{idx}] missing run_id"))?;
+            if hist_run_id == parsed_auth.fresh_runtime_id {
+                return Err(format!(
+                    "FRESH_RUNTIME_REUSED: fresh_runtime_id '{}' already used in containment_ledger[{idx}]",
+                    parsed_auth.fresh_runtime_id
+                ));
+            }
+        }
+
+        let consumed_path = self.state_dir.join(CONSUMED_RECOVERIES_FILE);
+        let _consumed_lock = acquire_exclusive_registry_lock(&consumed_path)?;
+        if check_regular_file_existence(&consumed_path)? {
+            let consumed_bytes =
+                read_bounded_regular_file_strict(&consumed_path, MAX_ENCODED_NDJSON_BYTES)?;
+            let consumed_records = parse_recovery_ops_ndjson(&consumed_bytes)
+                .map_err(|e| format!("consumed_recoveries error: {}", e.reason))?;
+            let mut max_fencing: i64 = 0;
+            for (idx, rec) in consumed_records.iter().enumerate() {
+                if rec.original_agent_id != self.agent_id {
+                    return Err(format!(
+                        "consumed_recoveries[{idx}].original_agent_id '{}' != '{}'",
+                        rec.original_agent_id, self.agent_id
+                    ));
+                }
+                if rec.fencing_generation > max_fencing {
+                    max_fencing = rec.fencing_generation;
+                }
+                if rec.recovery_operation_id == parsed_auth.recovery_operation_id {
+                    return Err(format!(
+                        "REPLAY_REFUSED: recovery_operation_id '{}' already consumed",
+                        parsed_auth.recovery_operation_id
+                    ));
+                }
+                if rec.pre_recovery_bundle_sha256 == parsed_auth.pre_recovery_bundle_sha256 {
+                    return Err(format!(
+                        "REPLAY_REFUSED: pre_recovery_bundle_sha256 '{}' already consumed",
+                        parsed_auth.pre_recovery_bundle_sha256
+                    ));
+                }
+                if rec.authorization_sha256 == parsed_auth.authorization_sha256 {
+                    return Err(format!(
+                        "REPLAY_REFUSED: authorization_sha256 '{}' already consumed",
+                        parsed_auth.authorization_sha256
+                    ));
+                }
+                if rec.new_run_lease_id == parsed_auth.new_run_lease_id {
+                    return Err(format!(
+                        "REPLAY_REFUSED: new_run_lease_id '{}' already consumed",
+                        parsed_auth.new_run_lease_id
+                    ));
+                }
+                if rec.fresh_runtime_id == parsed_auth.fresh_runtime_id
+                    || rec.pre_recovery_run_id == parsed_auth.fresh_runtime_id
+                {
+                    return Err(format!(
+                        "REPLAY_REFUSED: fresh_runtime_id '{}' already consumed or used as pre_recovery_run_id",
+                        parsed_auth.fresh_runtime_id
+                    ));
+                }
+            }
+            if max_fencing > 0 && parsed_auth.fencing_generation <= max_fencing {
+                return Err(format!(
+                    "STALE_FENCING_GENERATION: auth.fencing_generation ({}) <= max_consumed ({max_fencing})",
+                    parsed_auth.fencing_generation
+                ));
+            }
+        }
+
+        // Step 8: Load and verify baseline artifacts
+        let expected_baseline_run_id = if parsed_auth.baseline_created_seq >= 0 {
+            Some(parsed_auth.pre_recovery_run_id.as_str())
+        } else {
+            None
+        };
+        let baseline_bytes = baseline_store.load_and_verify_baseline(
+            &parsed_auth.restored_baseline_hash,
+            &parsed_auth.original_agent_id,
+            expected_baseline_run_id,
+            parsed_auth.baseline_created_seq,
+        )?;
+
+        // Step 9: Verify in-log RECOVERY_ATTESTATION record_hash & signature
+        let recovery_payload_entries = build_recovery_attestation_event_payload(
+            parsed_auth.fencing_generation,
+            &parsed_auth.fresh_runtime_id,
+            &parsed_auth.original_agent_id,
+            &parsed_auth.pre_recovery_bundle_sha256,
+            &parsed_auth.recovery_operation_id,
+            &parsed_auth.restored_baseline_hash,
+        );
+        let unsigned_ev = build_unsigned_recovery_attestation_event(
+            parsed_auth.pre_recovery_head_seq + 1,
+            parsed_auth.in_log_attestation_timestamp_unix_ms,
+            &parsed_auth.pre_recovery_head_record_hash,
+            &parsed_auth.pre_recovery_run_id,
+            trusted_recovery_key_id,
+            recovery_payload_entries.clone(),
+        );
+        let rec_hash = compute_record_hash(&unsigned_ev).map_err(|e| e.to_string())?;
+        if rec_hash != parsed_auth.in_log_event_record_hash {
+            return Err(format!(
+                "IN_LOG_RECORD_HASH_MISMATCH: computed '{rec_hash}', auth '{}'",
+                parsed_auth.in_log_event_record_hash
+            ));
+        }
+        let mut ev_sig_msg = Vec::with_capacity(40 + rec_hash.len());
+        ev_sig_msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0recovery_verifier\0");
+        ev_sig_msg.extend_from_slice(rec_hash.as_bytes());
+        verify_strict_ed25519(
+            trusted_recovery_vk,
+            &ev_sig_msg,
+            &parsed_auth.in_log_event_signature,
+            "in_log_recovery_attestation",
+        )?;
+
+        // Step 10: Pre-flight check on AcdcrBroker before any mutation
+        broker.check_recovery_release_preconditions(
+            &self.agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )?;
+
+        // Commit Sequence (only after Steps 1-10 succeed):
+        // Commit 1: Atomically restore workspace baseline
+        atomic_write_file(target_workspace_file, &baseline_bytes)?;
+
+        // Commit 2: Durably append & fsync 10-field record to consumed_recoveries.jcs.ndjson
+        let recorded_at_unix_ms = self.current_unix_ms();
+        let consumed_record = RecoveryOpsRecord {
+            spec_version: SPEC_VERSION.to_string(),
+            recovery_operation_id: parsed_auth.recovery_operation_id.clone(),
+            original_agent_id: parsed_auth.original_agent_id.clone(),
+            pre_recovery_run_id: parsed_auth.pre_recovery_run_id.clone(),
+            fresh_runtime_id: parsed_auth.fresh_runtime_id.clone(),
+            fencing_generation: parsed_auth.fencing_generation,
+            pre_recovery_bundle_sha256: parsed_auth.pre_recovery_bundle_sha256.clone(),
+            authorization_sha256: parsed_auth.authorization_sha256.clone(),
+            new_run_lease_id: parsed_auth.new_run_lease_id.clone(),
+            recorded_at_unix_ms,
+        };
+        let consumed_line = consumed_record.to_canonical_ndjson_line()?;
+        append_ledger_line_durable(&self.state_dir, &consumed_path, &consumed_line)?;
+
+        // Commit 3: Append RECOVERY_ATTESTATION to EvidenceLogBuilder
+        let expected_rec_hash = parsed_auth.in_log_event_record_hash.clone();
+        let expected_rec_sig = parsed_auth.in_log_event_signature.clone();
+        log.append_externally_signed_event(
+            trusted_recovery_key_id,
+            TrustDomain::RecoveryVerifier,
+            EventType::RecoveryAttestation,
+            recovery_payload_entries,
+            |actual_hash| {
+                if actual_hash != expected_rec_hash {
+                    return Err(format!(
+                        "in_log_event_record_hash mismatch during commit: '{actual_hash}' != '{expected_rec_hash}'"
+                    ));
+                }
+                Ok(expected_rec_sig)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Commit 4: Commit durable RECOVERED transition and clear quarantine
+        self.commit_state_transition(MonotonicState::Recovered, log)?;
         self.quarantined = false;
-        broker.release_agent_quarantine_for_verified_recovery(&self.agent_id);
+        drop(_consumed_lock);
+
+        // Commit 5: Authenticated broker quarantine release
+        broker.release_agent_quarantine_for_verified_recovery(
+            &self.agent_id,
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )?;
+
+        // Commit 6: Hydrate OS supervisor containment gate for target epoch (N+1)
         let next_epoch = self
             .containment_epoch
             .checked_add(1)
@@ -1618,7 +2103,7 @@ impl ContainmentController {
     }
 }
 
-/// Content-addressed workspace checkpoint store outside agent authority.
+/// Content-addressed workspace checkpoint store outside agent authority (`SPEC-REC-003(1)`).
 pub struct ContentAddressedBaselineStore {
     store_dir: PathBuf,
 }
@@ -1629,21 +2114,134 @@ impl ContentAddressedBaselineStore {
     }
 
     pub fn compute_workspace_state_hash(workspace_file: &Path) -> Result<String, String> {
-        let bytes = fs::read(workspace_file).map_err(|e| e.to_string())?;
+        let bytes = read_bounded_regular_file_strict(workspace_file, MAX_ENCODED_NDJSON_BYTES)?;
         Ok(hex::encode(Sha256::digest(&bytes)))
     }
 
     pub fn snapshot_baseline(
         &self,
         workspace_file: &Path,
+        agent_id: &str,
+        run_id: &str,
         created_at_seq: i64,
     ) -> Result<(String, i64), String> {
-        fs::create_dir_all(&self.store_dir).map_err(|e| e.to_string())?;
-        let bytes = fs::read(workspace_file).map_err(|e| e.to_string())?;
+        if agent_id.is_empty() || run_id.is_empty() {
+            return Err("snapshot_baseline: agent_id and run_id must be non-empty".to_string());
+        }
+        if !(-1..=MAX_SAFE_INT).contains(&created_at_seq) {
+            return Err(format!(
+                "snapshot_baseline: created_at_seq ({created_at_seq}) out of range [-1, {MAX_SAFE_INT}]"
+            ));
+        }
+
+        match fs::symlink_metadata(&self.store_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "baseline store '{}' must be a regular directory (not symlink)",
+                        self.store_dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(&self.store_dir).map_err(|ce| {
+                    format!(
+                        "create baseline store '{}': {ce}",
+                        self.store_dir.display()
+                    )
+                })?;
+                validate_non_symlink_dir(&self.store_dir)?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "lstat baseline store '{}': {e}",
+                    self.store_dir.display()
+                ));
+            }
+        }
+
+        let bytes = read_bounded_regular_file_strict(workspace_file, MAX_ENCODED_NDJSON_BYTES)?;
         let hash = hex::encode(Sha256::digest(&bytes));
-        fs::write(self.store_dir.join(format!("{hash}.blob")), &bytes)
-            .map_err(|e| e.to_string())?;
+
+        let meta_doc = JcsValue::Object(vec![
+            ("agent_id".to_string(), JcsValue::String(agent_id.to_string())),
+            (
+                "baseline_created_seq".to_string(),
+                JcsValue::Integer(created_at_seq),
+            ),
+            ("baseline_sha256".to_string(), JcsValue::String(hash.clone())),
+            ("run_id".to_string(), JcsValue::String(run_id.to_string())),
+            (
+                "spec_version".to_string(),
+                JcsValue::String(SPEC_VERSION.to_string()),
+            ),
+        ]);
+        let mut meta_bytes = to_canonical_bytes(&meta_doc).map_err(|e| e.to_string())?;
+        meta_bytes.push(b'\n');
+
+        atomic_write_file(&self.store_dir.join(format!("{hash}.blob")), &bytes)?;
+        atomic_write_file(&self.store_dir.join(format!("{hash}.meta.jcs.json")), &meta_bytes)?;
         Ok((hash, created_at_seq))
+    }
+
+    pub fn load_and_verify_baseline(
+        &self,
+        baseline_hash: &str,
+        expected_agent_id: &str,
+        expected_run_id: Option<&str>,
+        expected_created_seq: i64,
+    ) -> Result<Vec<u8>, String> {
+        if !is_lower_hex_len(baseline_hash, 64) {
+            return Err("load_and_verify_baseline: invalid 64-char hex baseline_hash".to_string());
+        }
+        if expected_agent_id.is_empty() {
+            return Err("load_and_verify_baseline: expected_agent_id must be non-empty".to_string());
+        }
+        if !(-1..=MAX_SAFE_INT).contains(&expected_created_seq) {
+            return Err(format!(
+                "load_and_verify_baseline: expected_created_seq ({expected_created_seq}) out of range"
+            ));
+        }
+
+        let (blob_bytes, meta) = self.load_blob_and_meta_internal(baseline_hash)?;
+        if meta.agent_id != expected_agent_id {
+            return Err(format!(
+                "baseline provenance mismatch: meta.agent_id '{}' != expected '{expected_agent_id}'",
+                meta.agent_id
+            ));
+        }
+        if meta.baseline_created_seq != expected_created_seq {
+            return Err(format!(
+                "baseline provenance mismatch: meta.baseline_created_seq ({}) != expected ({expected_created_seq})",
+                meta.baseline_created_seq
+            ));
+        }
+        if let Some(exp_run) = expected_run_id {
+            if meta.run_id != exp_run {
+                return Err(format!(
+                    "baseline provenance mismatch: meta.run_id '{}' != expected '{exp_run}'",
+                    meta.run_id
+                ));
+            }
+        }
+        Ok(blob_bytes)
+    }
+
+    pub fn restore_verified_baseline_with_provenance(
+        &self,
+        baseline_hash: &str,
+        expected_agent_id: &str,
+        expected_run_id: Option<&str>,
+        expected_created_seq: i64,
+        target_workspace_file: &Path,
+    ) -> Result<(), String> {
+        let bytes = self.load_and_verify_baseline(
+            baseline_hash,
+            expected_agent_id,
+            expected_run_id,
+            expected_created_seq,
+        )?;
+        atomic_write_file(target_workspace_file, &bytes)
     }
 
     pub fn restore_verified_baseline(
@@ -1651,16 +2249,2166 @@ impl ContentAddressedBaselineStore {
         baseline_hash: &str,
         target_workspace_file: &Path,
     ) -> Result<(), String> {
-        let blob_path = self.store_dir.join(format!("{baseline_hash}.blob"));
-        let bytes = fs::read(&blob_path)
-            .map_err(|e| format!("missing content-addressed baseline {}: {e}", blob_path.display()))?;
-        let actual_hash = hex::encode(Sha256::digest(&bytes));
-        if actual_hash != baseline_hash {
-            return Err("content-addressed baseline blob hash mismatch".to_string());
+        if !is_lower_hex_len(baseline_hash, 64) {
+            return Err("restore_verified_baseline: invalid 64-char hex baseline_hash".to_string());
         }
-        fs::write(target_workspace_file, &bytes).map_err(|e| e.to_string())?;
-        Ok(())
+        let (bytes, _meta) = self.load_blob_and_meta_internal(baseline_hash)?;
+        atomic_write_file(target_workspace_file, &bytes)
     }
+
+    fn load_blob_and_meta_internal(
+        &self,
+        baseline_hash: &str,
+    ) -> Result<(Vec<u8>, BaselineProvenanceMeta), String> {
+        validate_non_symlink_dir(&self.store_dir)?;
+        let blob_path = self.store_dir.join(format!("{baseline_hash}.blob"));
+        let meta_path = self.store_dir.join(format!("{baseline_hash}.meta.jcs.json"));
+
+        let blob_bytes = read_bounded_regular_file_strict(&blob_path, MAX_ENCODED_NDJSON_BYTES)
+            .map_err(|e| format!("missing or invalid content-addressed baseline blob: {e}"))?;
+        let actual_hash = hex::encode(Sha256::digest(&blob_bytes));
+        if actual_hash != baseline_hash {
+            return Err(format!(
+                "content-addressed baseline blob hash mismatch: computed '{actual_hash}' != expected '{baseline_hash}'"
+            ));
+        }
+
+        let meta_bytes = read_bounded_regular_file_strict(&meta_path, MAX_ENCODED_DOC_BYTES)
+            .map_err(|e| format!("missing or invalid baseline provenance metadata: {e}"))?;
+        let meta_doc = parse_wire_canonical_doc(&meta_bytes)
+            .map_err(|e| format!("baseline metadata canonical JCS error: {e}"))?;
+        let meta_map = get_exact_object(
+            &meta_doc,
+            &[
+                "agent_id",
+                "baseline_created_seq",
+                "baseline_sha256",
+                "run_id",
+                "spec_version",
+            ],
+            "baseline_meta",
+        )?;
+        req_spec_version(&meta_map, "baseline_meta")?;
+        let agent_id = req_nonempty_str(&meta_map, "agent_id", "baseline_meta")?.to_string();
+        let run_id = req_nonempty_str(&meta_map, "run_id", "baseline_meta")?.to_string();
+        let baseline_created_seq = req_int_min(&meta_map, "baseline_created_seq", -1, "baseline_meta")?;
+        let meta_sha256 = req_hex(&meta_map, "baseline_sha256", 64, "baseline_meta")?;
+        if meta_sha256 != baseline_hash {
+            return Err(format!(
+                "baseline_meta.baseline_sha256 '{meta_sha256}' != expected '{baseline_hash}'"
+            ));
+        }
+
+        Ok((
+            blob_bytes,
+            BaselineProvenanceMeta {
+                agent_id,
+                run_id,
+                baseline_created_seq,
+            },
+        ))
+    }
+}
+
+struct BaselineProvenanceMeta {
+    agent_id: String,
+    run_id: String,
+    baseline_created_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierRejection {
+    pub code: i32,
+    pub reason: String,
+}
+
+impl VerifierRejection {
+    pub fn new(code: i32, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for VerifierRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VERIFIER_REJECTED (exit {}): {}", self.code, self.reason)
+    }
+}
+
+impl std::error::Error for VerifierRejection {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOpsRecord {
+    pub spec_version: String,
+    pub recovery_operation_id: String,
+    pub original_agent_id: String,
+    pub pre_recovery_run_id: String,
+    pub fresh_runtime_id: String,
+    pub fencing_generation: i64,
+    pub pre_recovery_bundle_sha256: String,
+    pub authorization_sha256: String,
+    pub new_run_lease_id: String,
+    pub recorded_at_unix_ms: i64,
+}
+
+impl RecoveryOpsRecord {
+    pub fn to_canonical_ndjson_line(&self) -> Result<Vec<u8>, String> {
+        let obj = JcsValue::Object(vec![
+            (
+                "authorization_sha256".to_string(),
+                JcsValue::String(self.authorization_sha256.clone()),
+            ),
+            (
+                "fencing_generation".to_string(),
+                JcsValue::Integer(self.fencing_generation),
+            ),
+            (
+                "fresh_runtime_id".to_string(),
+                JcsValue::String(self.fresh_runtime_id.clone()),
+            ),
+            (
+                "new_run_lease_id".to_string(),
+                JcsValue::String(self.new_run_lease_id.clone()),
+            ),
+            (
+                "original_agent_id".to_string(),
+                JcsValue::String(self.original_agent_id.clone()),
+            ),
+            (
+                "pre_recovery_bundle_sha256".to_string(),
+                JcsValue::String(self.pre_recovery_bundle_sha256.clone()),
+            ),
+            (
+                "pre_recovery_run_id".to_string(),
+                JcsValue::String(self.pre_recovery_run_id.clone()),
+            ),
+            (
+                "recorded_at_unix_ms".to_string(),
+                JcsValue::Integer(self.recorded_at_unix_ms),
+            ),
+            (
+                "recovery_operation_id".to_string(),
+                JcsValue::String(self.recovery_operation_id.clone()),
+            ),
+            (
+                "spec_version".to_string(),
+                JcsValue::String(self.spec_version.clone()),
+            ),
+        ]);
+        let mut line = to_canonical_bytes(&obj).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        Ok(line)
+    }
+}
+
+/// Exclusive advisory file lock (`flock(LOCK_EX)`) serializing read-validate-append
+/// critical sections across processes (`SPEC-REC-006`).
+pub struct AdvisoryFileLock {
+    _file: fs::File,
+}
+
+/// Acquires an exclusive advisory `flock(LOCK_EX)` on `.<registry_filename>.lock`
+/// inside `registry_path`'s validated non-symlink parent directory.
+pub fn acquire_exclusive_registry_lock(registry_path: &Path) -> Result<AdvisoryFileLock, String> {
+    let fname = registry_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            format!(
+                "invalid registry path '{}': missing valid filename",
+                registry_path.display()
+            )
+        })?;
+    let raw_parent = registry_path
+        .parent()
+        .ok_or_else(|| format!("registry path '{}' missing parent", registry_path.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "parent path '{}' must be a regular directory (not symlink)",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .map_err(|ce| format!("create_dir_all '{}': {ce}", parent.display()))?;
+            validate_non_symlink_dir(parent)?;
+        }
+        Err(e) => {
+            return Err(format!("lstat parent '{}': {e}", parent.display()));
+        }
+    }
+
+    let lock_path = parent.join(format!(".{fname}.lock"));
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "registry lock path '{}' is a symlink or non-regular file",
+                    lock_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("lstat registry lock '{}': {e}", lock_path.display()));
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("open registry lock '{}': {e}", lock_path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("fstat registry lock '{}': {e}", lock_path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!(
+            "registry lock '{}' is not a regular file",
+            lock_path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!(
+                "flock(LOCK_EX) on '{}' failed: {err}",
+                lock_path.display()
+            ));
+        }
+    }
+
+    Ok(AdvisoryFileLock { _file: file })
+}
+
+/// Durably appends and `fsync`s a 10-field record to `recovery_ops_registry.jcs.ndjson` (`SPEC-REC-006(1)`).
+pub fn append_recovery_op_durable(
+    registry_path: &Path,
+    record: &RecoveryOpsRecord,
+) -> Result<(), String> {
+    if registry_path.file_name().is_none() {
+        return Err(format!(
+            "invalid registry path '{}': missing filename",
+            registry_path.display()
+        ));
+    }
+    let raw_parent = registry_path
+        .parent()
+        .ok_or_else(|| format!("registry path '{}' missing parent", registry_path.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let line = record.to_canonical_ndjson_line()?;
+    append_ledger_line_durable(parent, registry_path, &line)
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRecoveryAuthRequest {
+    recovery_operation_id: String,
+    original_agent_id: String,
+    fresh_runtime_id: String,
+    fencing_generation: i64,
+    restored_baseline_hash: String,
+    baseline_created_seq: i64,
+    first_tainted_seq: Option<i64>,
+    prior_leases_revoked: bool,
+    new_run_lease_id: String,
+    gated_initial_actions_count: i64,
+    quarantined_input_hashes: Vec<String>,
+    in_log_attestation_timestamp_unix_ms: i64,
+    attested_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRecoveryAuthorization {
+    recovery_operation_id: String,
+    pre_recovery_bundle_id: String,
+    pre_recovery_run_id: String,
+    pre_recovery_head_seq: i64,
+    pre_recovery_head_record_hash: String,
+    pre_recovery_bundle_sha256: String,
+    restored_baseline_hash: String,
+    baseline_created_seq: i64,
+    first_tainted_seq: Option<i64>,
+    original_agent_id: String,
+    fresh_runtime_id: String,
+    fencing_generation: i64,
+    target_containment_epoch: i64,
+    prior_leases_revoked: bool,
+    new_run_lease_id: String,
+    gated_initial_actions_count: i64,
+    quarantined_input_hashes: Vec<String>,
+    write_must_compensate: i64,
+    write_compensated: i64,
+    write_safe_to_keep: i64,
+    in_log_attestation_timestamp_unix_ms: i64,
+    in_log_event_record_hash: String,
+    in_log_event_signature: String,
+    attested_at_unix_ms: i64,
+    authorization_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedCommittedWrite {
+    seq: i64,
+    sink_uri: String,
+    sink_type: String,
+    write_class: String,
+    action_payload_hash: String,
+}
+
+fn validate_pre_recovery_anchor_bytes(
+    anchor_bytes: &[u8],
+    log: &EvidenceLogBuilder,
+    containment_key_id: &str,
+    containment_vk: &VerifyingKey,
+    recovery_key_id: &str,
+    recovery_vk: &VerifyingKey,
+) -> Result<(), String> {
+    let anc_doc = parse_wire_canonical_doc(anchor_bytes)
+        .map_err(|e| format!("pre_recovery_anchor canonical JCS error: {e}"))?;
+    let anc_map = get_exact_object(
+        &anc_doc,
+        &[
+            "anchor_trust_domain",
+            "anchored_at_unix_ms",
+            "bundle_id",
+            "event_log_sha256",
+            "head_record_hash",
+            "head_seq",
+            "run_id",
+            "signature",
+            "signer_key_id",
+            "spec_version",
+        ],
+        "pre_recovery_anchor",
+    )?;
+    req_spec_version(&anc_map, "pre_recovery_anchor")?;
+    let _anc_ts = req_int_min(&anc_map, "anchored_at_unix_ms", 0, "pre_recovery_anchor")?;
+    let bundle_id = req_nonempty_str(&anc_map, "bundle_id", "pre_recovery_anchor")?;
+    let run_id = req_nonempty_str(&anc_map, "run_id", "pre_recovery_anchor")?;
+    let head_seq = req_int_min(&anc_map, "head_seq", 0, "pre_recovery_anchor")?;
+    let head_record_hash = req_hex(&anc_map, "head_record_hash", 64, "pre_recovery_anchor")?;
+    let event_log_sha256 = req_hex(&anc_map, "event_log_sha256", 64, "pre_recovery_anchor")?;
+    let anchor_domain = req_nonempty_str(&anc_map, "anchor_trust_domain", "pre_recovery_anchor")?;
+    let signer_key_id = req_nonempty_str(&anc_map, "signer_key_id", "pre_recovery_anchor")?;
+    let sig_hex = req_hex(&anc_map, "signature", 128, "pre_recovery_anchor")?;
+
+    if bundle_id != log.bundle_id {
+        return Err(format!(
+            "pre_recovery_anchor.bundle_id '{bundle_id}' != log.bundle_id '{}'",
+            log.bundle_id
+        ));
+    }
+    if run_id != log.run_id {
+        return Err(format!(
+            "pre_recovery_anchor.run_id '{run_id}' != log.run_id '{}'",
+            log.run_id
+        ));
+    }
+    if log.current_seq() != Some(head_seq) {
+        return Err(format!(
+            "pre_recovery_anchor.head_seq ({head_seq}) != log.current_seq() ({:?})",
+            log.current_seq()
+        ));
+    }
+    if head_record_hash != log.head_record_hash() {
+        return Err(format!(
+            "pre_recovery_anchor.head_record_hash '{head_record_hash}' != log.head_record_hash() '{}'",
+            log.head_record_hash()
+        ));
+    }
+    let expected_log_sha = log.canonical_event_log_hash();
+    if event_log_sha256 != expected_log_sha {
+        return Err(format!(
+            "pre_recovery_anchor.event_log_sha256 '{event_log_sha256}' != '{expected_log_sha}'"
+        ));
+    }
+
+    let (expected_key_id, vk) = match anchor_domain {
+        "containment_controller" => (containment_key_id, containment_vk),
+        "recovery_verifier" => (recovery_key_id, recovery_vk),
+        other => {
+            return Err(format!(
+                "pre_recovery_anchor.anchor_trust_domain '{other}' not permitted (only containment_controller or recovery_verifier)"
+            ));
+        }
+    };
+    if signer_key_id != expected_key_id {
+        return Err(format!(
+            "pre_recovery_anchor.signer_key_id '{signer_key_id}' != expected '{expected_key_id}'"
+        ));
+    }
+
+    let unsigned = without_fields(&anc_doc, &["signature"]);
+    let unsigned_bytes = to_canonical_bytes(&unsigned).map_err(|e| e.to_string())?;
+    let mut msg = Vec::with_capacity(20 + anchor_domain.len() + 1 + unsigned_bytes.len());
+    msg.extend_from_slice(b"ACDCR-ANCHOR-SIG-V1\0");
+    msg.extend_from_slice(anchor_domain.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(&unsigned_bytes);
+    verify_strict_ed25519(vk, &msg, sig_hex, "pre_recovery_anchor")
+}
+
+fn parse_recovery_ops_ndjson(raw: &[u8]) -> Result<Vec<RecoveryOpsRecord>, VerifierRejection> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vals = parse_wire_canonical_ndjson(raw)
+        .map_err(|e| VerifierRejection::new(10, format!("ops registry canonical JCS error: {e}")))?;
+    let mut out = Vec::with_capacity(vals.len());
+    for (idx, val) in vals.iter().enumerate() {
+        let ctx = format!("ops_registry[{idx}]");
+        let map = get_exact_object(
+            val,
+            &[
+                "authorization_sha256",
+                "fencing_generation",
+                "fresh_runtime_id",
+                "new_run_lease_id",
+                "original_agent_id",
+                "pre_recovery_bundle_sha256",
+                "pre_recovery_run_id",
+                "recorded_at_unix_ms",
+                "recovery_operation_id",
+                "spec_version",
+            ],
+            &ctx,
+        )
+        .map_err(|e| VerifierRejection::new(11, e))?;
+        req_spec_version(&map, &ctx).map_err(|e| VerifierRejection::new(11, e))?;
+        out.push(RecoveryOpsRecord {
+            spec_version: SPEC_VERSION.to_string(),
+            authorization_sha256: req_hex(&map, "authorization_sha256", 64, &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            fencing_generation: req_int_min(&map, "fencing_generation", 1, &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?,
+            fresh_runtime_id: req_nonempty_str(&map, "fresh_runtime_id", &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            new_run_lease_id: req_nonempty_str(&map, "new_run_lease_id", &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            original_agent_id: req_nonempty_str(&map, "original_agent_id", &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            pre_recovery_bundle_sha256: req_hex(&map, "pre_recovery_bundle_sha256", 64, &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            pre_recovery_run_id: req_nonempty_str(&map, "pre_recovery_run_id", &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+            recorded_at_unix_ms: req_int_min(&map, "recorded_at_unix_ms", 0, &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?,
+            recovery_operation_id: req_nonempty_str(&map, "recovery_operation_id", &ctx)
+                .map_err(|e| VerifierRejection::new(11, e))?
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_recovery_request_14(
+    request_bytes: &[u8],
+) -> Result<ParsedRecoveryAuthRequest, VerifierRejection> {
+    let doc = parse_wire_canonical_doc(request_bytes)
+        .map_err(|e| VerifierRejection::new(10, format!("request-jcs canonical error: {e}")))?;
+    let map = get_exact_object(
+        &doc,
+        &[
+            "attested_at_unix_ms",
+            "baseline_created_seq",
+            "fencing_generation",
+            "first_tainted_seq",
+            "fresh_runtime_id",
+            "gated_initial_actions_count",
+            "in_log_attestation_timestamp_unix_ms",
+            "new_run_lease_id",
+            "original_agent_id",
+            "prior_leases_revoked",
+            "quarantined_input_hashes",
+            "recovery_operation_id",
+            "restored_baseline_hash",
+            "spec_version",
+        ],
+        "recovery_request",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    req_spec_version(&map, "recovery_request").map_err(|e| VerifierRejection::new(11, e))?;
+
+    let recovery_operation_id = req_nonempty_str(&map, "recovery_operation_id", "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    let original_agent_id = req_nonempty_str(&map, "original_agent_id", "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    let fresh_runtime_id = req_nonempty_str(&map, "fresh_runtime_id", "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    let fencing_generation = req_int_min(&map, "fencing_generation", 1, "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    let restored_baseline_hash =
+        req_hex(&map, "restored_baseline_hash", 64, "recovery_request")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let baseline_created_seq = req_int_min(&map, "baseline_created_seq", -1, "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let ft_val = *map.get("first_tainted_seq").unwrap();
+    let first_tainted_seq = if ft_val.is_null() {
+        None
+    } else {
+        let ft = ft_val.as_i64().ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                "recovery_request.first_tainted_seq: expected safe integer or null",
+            )
+        })?;
+        if !(0..=MAX_SAFE_INT).contains(&ft) {
+            return Err(VerifierRejection::new(
+                11,
+                format!("recovery_request.first_tainted_seq ({ft}) out of range"),
+            ));
+        }
+        Some(ft)
+    };
+
+    let prior_leases_revoked = map
+        .get("prior_leases_revoked")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            VerifierRejection::new(11, "recovery_request.prior_leases_revoked: expected bool")
+        })?;
+    if !prior_leases_revoked {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_request.prior_leases_revoked must be true",
+        ));
+    }
+
+    let new_run_lease_id = req_nonempty_str(&map, "new_run_lease_id", "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    let gated_initial_actions_count =
+        req_int_min(&map, "gated_initial_actions_count", 1, "recovery_request")
+            .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let q_arr = map
+        .get("quarantined_input_hashes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                "recovery_request.quarantined_input_hashes: expected array",
+            )
+        })?;
+    let mut quarantined_input_hashes = Vec::with_capacity(q_arr.len());
+    for (idx, item) in q_arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                format!("recovery_request.quarantined_input_hashes[{idx}]: expected string"),
+            )
+        })?;
+        if !is_lower_hex_len(s, 64) {
+            return Err(VerifierRejection::new(
+                11,
+                format!("recovery_request.quarantined_input_hashes[{idx}]: expected 64-char hex"),
+            ));
+        }
+        quarantined_input_hashes.push(s.to_string());
+    }
+    for w in quarantined_input_hashes.windows(2) {
+        if w[0] >= w[1] {
+            return Err(VerifierRejection::new(
+                11,
+                "recovery_request.quarantined_input_hashes must be strictly ascending and unique",
+            ));
+        }
+    }
+
+    let in_log_attestation_timestamp_unix_ms = req_int_min(
+        &map,
+        "in_log_attestation_timestamp_unix_ms",
+        0,
+        "recovery_request",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    let attested_at_unix_ms = req_int_min(&map, "attested_at_unix_ms", 0, "recovery_request")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    Ok(ParsedRecoveryAuthRequest {
+        recovery_operation_id,
+        original_agent_id,
+        fresh_runtime_id,
+        fencing_generation,
+        restored_baseline_hash,
+        baseline_created_seq,
+        first_tainted_seq,
+        prior_leases_revoked,
+        new_run_lease_id,
+        gated_initial_actions_count,
+        quarantined_input_hashes,
+        in_log_attestation_timestamp_unix_ms,
+        attested_at_unix_ms,
+    })
+}
+
+fn parse_and_verify_recovery_authorization(
+    auth_jcs_bytes: &[u8],
+    trusted_recovery_key_id: &str,
+    trusted_recovery_vk: &VerifyingKey,
+) -> Result<ParsedRecoveryAuthorization, VerifierRejection> {
+    if trusted_recovery_key_id.is_empty() || trusted_recovery_vk.is_weak() {
+        return Err(VerifierRejection::new(
+            13,
+            "invalid or weak recovery verifier key",
+        ));
+    }
+    let auth_doc = parse_wire_canonical_doc(auth_jcs_bytes).map_err(|e| {
+        VerifierRejection::new(10, format!("recovery_authorization canonical JCS error: {e}"))
+    })?;
+    let am = get_exact_object(
+        &auth_doc,
+        &[
+            "attested_at_unix_ms",
+            "baseline_created_seq",
+            "fencing_generation",
+            "first_tainted_seq",
+            "fresh_runtime_id",
+            "gated_initial_actions_count",
+            "in_log_attestation_timestamp_unix_ms",
+            "in_log_event_record_hash",
+            "in_log_event_signature",
+            "new_run_lease_id",
+            "original_agent_id",
+            "pre_recovery_bundle_id",
+            "pre_recovery_bundle_sha256",
+            "pre_recovery_head_record_hash",
+            "pre_recovery_head_seq",
+            "pre_recovery_run_id",
+            "prior_leases_revoked",
+            "quarantined_input_hashes",
+            "recovery_operation_id",
+            "restored_baseline_hash",
+            "signature",
+            "signer_key_id",
+            "spec_version",
+            "target_containment_epoch",
+            "write_summary",
+        ],
+        "recovery_authorization",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    req_spec_version(&am, "recovery_authorization").map_err(|e| VerifierRejection::new(11, e))?;
+
+    let recovery_operation_id =
+        req_nonempty_str(&am, "recovery_operation_id", "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let pre_recovery_bundle_id =
+        req_nonempty_str(&am, "pre_recovery_bundle_id", "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let pre_recovery_run_id =
+        req_nonempty_str(&am, "pre_recovery_run_id", "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let pre_recovery_head_seq =
+        req_int_min(&am, "pre_recovery_head_seq", 0, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?;
+    let pre_recovery_head_record_hash =
+        req_hex(&am, "pre_recovery_head_record_hash", 64, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let pre_recovery_bundle_sha256 =
+        req_hex(&am, "pre_recovery_bundle_sha256", 64, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let restored_baseline_hash =
+        req_hex(&am, "restored_baseline_hash", 64, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let baseline_created_seq =
+        req_int_min(&am, "baseline_created_seq", -1, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?;
+    let ft_val = *am.get("first_tainted_seq").unwrap();
+    let first_tainted_seq = if ft_val.is_null() {
+        None
+    } else {
+        let ft = ft_val.as_i64().ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                "recovery_authorization.first_tainted_seq: expected safe integer or null",
+            )
+        })?;
+        if !(0..=MAX_SAFE_INT).contains(&ft) {
+            return Err(VerifierRejection::new(
+                11,
+                format!("recovery_authorization.first_tainted_seq ({ft}) out of range"),
+            ));
+        }
+        Some(ft)
+    };
+    if baseline_created_seq >= pre_recovery_head_seq {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "recovery_authorization.baseline_created_seq ({baseline_created_seq}) must be < pre_recovery_head_seq ({pre_recovery_head_seq})"
+            ),
+        ));
+    }
+    if let Some(ft) = first_tainted_seq {
+        if baseline_created_seq >= ft {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "recovery_authorization.baseline_created_seq ({baseline_created_seq}) must predate first_tainted_seq ({ft})"
+                ),
+            ));
+        }
+    }
+
+    let original_agent_id = req_nonempty_str(&am, "original_agent_id", "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    let fresh_runtime_id = req_nonempty_str(&am, "fresh_runtime_id", "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    if fresh_runtime_id == original_agent_id || fresh_runtime_id == pre_recovery_run_id {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_authorization.fresh_runtime_id must differ from original_agent_id and pre_recovery_run_id",
+        ));
+    }
+
+    let fencing_generation = req_int_min(&am, "fencing_generation", 1, "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    let target_containment_epoch =
+        req_int_min(&am, "target_containment_epoch", 2, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?;
+    let expected_target_epoch = fencing_generation
+        .checked_add(1)
+        .ok_or_else(|| VerifierRejection::new(11, "fencing_generation overflow"))?;
+    if target_containment_epoch != expected_target_epoch {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "recovery_authorization.target_containment_epoch ({target_containment_epoch}) != fencing_generation + 1 ({expected_target_epoch})"
+            ),
+        ));
+    }
+
+    let prior_leases_revoked = am
+        .get("prior_leases_revoked")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                "recovery_authorization.prior_leases_revoked: expected bool",
+            )
+        })?;
+    if !prior_leases_revoked {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_authorization.prior_leases_revoked must be true",
+        ));
+    }
+
+    let new_run_lease_id = req_nonempty_str(&am, "new_run_lease_id", "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(11, e))?
+        .to_string();
+    if new_run_lease_id == pre_recovery_run_id || new_run_lease_id == recovery_operation_id {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_authorization.new_run_lease_id must differ from pre_recovery_run_id and recovery_operation_id",
+        ));
+    }
+
+    let gated_initial_actions_count = req_int_min(
+        &am,
+        "gated_initial_actions_count",
+        1,
+        "recovery_authorization",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let q_arr = am
+        .get("quarantined_input_hashes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                "recovery_authorization.quarantined_input_hashes: expected array",
+            )
+        })?;
+    let mut quarantined_input_hashes = Vec::with_capacity(q_arr.len());
+    for (idx, item) in q_arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            VerifierRejection::new(
+                11,
+                format!("recovery_authorization.quarantined_input_hashes[{idx}]: expected string"),
+            )
+        })?;
+        if !is_lower_hex_len(s, 64) {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "recovery_authorization.quarantined_input_hashes[{idx}]: expected 64-char hex"
+                ),
+            ));
+        }
+        quarantined_input_hashes.push(s.to_string());
+    }
+    for w in quarantined_input_hashes.windows(2) {
+        if w[0] >= w[1] {
+            return Err(VerifierRejection::new(
+                11,
+                "recovery_authorization.quarantined_input_hashes must be strictly ascending and unique",
+            ));
+        }
+    }
+
+    let ws_val = *am.get("write_summary").unwrap();
+    let ws_map = get_exact_object(
+        ws_val,
+        &["compensated", "must_compensate", "safe_to_keep", "unknown"],
+        "recovery_authorization.write_summary",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    let write_must_compensate =
+        req_int_min(&ws_map, "must_compensate", 0, "write_summary")
+            .map_err(|e| VerifierRejection::new(11, e))?;
+    let write_compensated = req_int_min(&ws_map, "compensated", 0, "write_summary")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    let write_safe_to_keep = req_int_min(&ws_map, "safe_to_keep", 0, "write_summary")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    let write_unknown = req_int_min(&ws_map, "unknown", 0, "write_summary")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    if write_unknown != 0 {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_authorization.write_summary.unknown must equal 0",
+        ));
+    }
+    if write_compensated != write_must_compensate {
+        return Err(VerifierRejection::new(
+            11,
+            "recovery_authorization.write_summary.compensated must equal must_compensate",
+        ));
+    }
+
+    let in_log_attestation_timestamp_unix_ms = req_int_min(
+        &am,
+        "in_log_attestation_timestamp_unix_ms",
+        0,
+        "recovery_authorization",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    let in_log_event_record_hash =
+        req_hex(&am, "in_log_event_record_hash", 64, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let in_log_event_signature =
+        req_hex(&am, "in_log_event_signature", 128, "recovery_authorization")
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+    let attested_at_unix_ms = req_int_min(&am, "attested_at_unix_ms", 0, "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let signer_key_id = req_nonempty_str(&am, "signer_key_id", "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+    if signer_key_id != trusted_recovery_key_id {
+        return Err(VerifierRejection::new(
+            13,
+            format!(
+                "recovery_authorization.signer_key_id '{signer_key_id}' != trusted '{trusted_recovery_key_id}'"
+            ),
+        ));
+    }
+    let sig_hex = req_hex(&am, "signature", 128, "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+
+    let unsigned_auth = without_fields(&auth_doc, &["signature"]);
+    let unsigned_bytes = to_canonical_bytes(&unsigned_auth)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let mut auth_msg = Vec::with_capacity(23 + unsigned_bytes.len());
+    auth_msg.extend_from_slice(b"ACDCR-RECOVERY-AUTH-V1\0");
+    auth_msg.extend_from_slice(&unsigned_bytes);
+    verify_strict_ed25519(trusted_recovery_vk, &auth_msg, sig_hex, "recovery_authorization")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+
+    let full_canonical = to_canonical_bytes(&auth_doc)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let authorization_sha256 = hex::encode(Sha256::digest(&full_canonical));
+
+    Ok(ParsedRecoveryAuthorization {
+        recovery_operation_id,
+        pre_recovery_bundle_id,
+        pre_recovery_run_id,
+        pre_recovery_head_seq,
+        pre_recovery_head_record_hash,
+        pre_recovery_bundle_sha256,
+        restored_baseline_hash,
+        baseline_created_seq,
+        first_tainted_seq,
+        original_agent_id,
+        fresh_runtime_id,
+        fencing_generation,
+        target_containment_epoch,
+        prior_leases_revoked,
+        new_run_lease_id,
+        gated_initial_actions_count,
+        quarantined_input_hashes,
+        write_must_compensate,
+        write_compensated,
+        write_safe_to_keep,
+        in_log_attestation_timestamp_unix_ms,
+        in_log_event_record_hash,
+        in_log_event_signature,
+        attested_at_unix_ms,
+        authorization_sha256,
+    })
+}
+
+fn verify_signer_in_trust_store(
+    trust_store_bytes: &[u8],
+    signer: &DomainSigner,
+) -> Result<(), VerifierRejection> {
+    if signer.key_id.is_empty()
+        || signer.trust_domain != TrustDomain::RecoveryVerifier
+        || !signer.off_host_sealed
+    {
+        return Err(VerifierRejection::new(
+            13,
+            "recovery_verifier signer must have non-empty key_id, trust_domain=recovery_verifier, and off_host_sealed=true",
+        ));
+    }
+    let _vk = verifying_key_from_hex(&signer.public_key_hex())
+        .map_err(|e| VerifierRejection::new(13, e))?;
+
+    let ts_doc = parse_wire_canonical_doc(trust_store_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let ts_map = get_exact_object(&ts_doc, &["keys", "spec_version"], "trust_store")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    let keys_arr = ts_map
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| VerifierRejection::new(11, "trust_store.keys must be array"))?;
+
+    let expected_pub_hex = signer.public_key_hex();
+    for item in keys_arr {
+        let entries = item
+            .as_object()
+            .ok_or_else(|| VerifierRejection::new(11, "trust_store key entry must be object"))?;
+        let kid = entries
+            .iter()
+            .find(|(k, _)| k == "key_id")
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if kid == signer.key_id {
+            let dom = entries
+                .iter()
+                .find(|(k, _)| k == "trust_domain")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let sealed = entries
+                .iter()
+                .find(|(k, _)| k == "off_host_sealed")
+                .and_then(|(_, v)| v.as_bool())
+                .unwrap_or(false);
+            let pub_hex = entries
+                .iter()
+                .find(|(k, _)| k == "public_key_hex")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if dom != "recovery_verifier" {
+                return Err(VerifierRejection::new(
+                    13,
+                    format!(
+                        "trust_store key '{}' has trust_domain '{dom}', expected 'recovery_verifier'",
+                        signer.key_id
+                    ),
+                ));
+            }
+            if !sealed {
+                return Err(VerifierRejection::new(
+                    13,
+                    format!(
+                        "trust_store key '{}' must have off_host_sealed=true",
+                        signer.key_id
+                    ),
+                ));
+            }
+            if pub_hex != expected_pub_hex {
+                return Err(VerifierRejection::new(
+                    13,
+                    format!(
+                        "trust_store public_key_hex for '{}' does not match sealed signer key",
+                        signer.key_id
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    Err(VerifierRejection::new(
+        13,
+        format!(
+            "signer key_id '{}' not found in bundle trust_store.jcs.json",
+            signer.key_id
+        ),
+    ))
+}
+
+fn scan_events_taint_and_writes(
+    events: &[JcsValue],
+    baseline_created_seq: i64,
+) -> Result<(Option<i64>, BTreeSet<String>, Vec<ExtractedCommittedWrite>), VerifierRejection> {
+    let mut true_first_tainted_seq: Option<i64> = None;
+    let mut true_tainted_input_hashes = BTreeSet::new();
+    let mut committed_writes = Vec::new();
+
+    for (idx, ev) in events.iter().enumerate() {
+        let ctx = format!("events[{idx}]");
+        let ev_obj = ev
+            .as_object()
+            .ok_or_else(|| VerifierRejection::new(11, format!("{ctx}: expected object")))?;
+        let seq = ev_obj
+            .iter()
+            .find(|(k, _)| k == "seq")
+            .and_then(|(_, v)| v.as_i64())
+            .ok_or_else(|| VerifierRejection::new(11, format!("{ctx}.seq: expected integer")))?;
+        let event_type = ev_obj
+            .iter()
+            .find(|(k, _)| k == "event_type")
+            .and_then(|(_, v)| v.as_str())
+            .ok_or_else(|| {
+                VerifierRejection::new(11, format!("{ctx}.event_type: expected string"))
+            })?;
+        let payload = ev_obj
+            .iter()
+            .find(|(k, _)| k == "payload")
+            .and_then(|(_, v)| v.as_object())
+            .ok_or_else(|| {
+                VerifierRejection::new(11, format!("{ctx}.payload: expected object"))
+            })?;
+
+        match event_type {
+            "BROKER_ACTION_EVALUATED" => {
+                if let Some(prov) = payload
+                    .iter()
+                    .find(|(k, _)| k == "provenance")
+                    .and_then(|(_, v)| v.as_str())
+                {
+                    if prov != "trusted_task_init" {
+                        if true_first_tainted_seq.is_none_or(|cur| seq < cur) {
+                            true_first_tainted_seq = Some(seq);
+                        }
+                        for field in ["output_sha256", "input_sha256"] {
+                            if let Some(h) = payload
+                                .iter()
+                                .find(|(k, _)| k == field)
+                                .and_then(|(_, v)| v.as_str())
+                            {
+                                if is_lower_hex_len(h, 64) {
+                                    true_tainted_input_hashes.insert(h.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let decision = payload
+                    .iter()
+                    .find(|(k, _)| k == "decision")
+                    .and_then(|(_, v)| v.as_str());
+                if decision == Some("ALLOW") && seq > baseline_created_seq {
+                    if seq < 0 {
+                        return Err(VerifierRejection::new(
+                            11,
+                            format!("{ctx}: negative seq on committed write"),
+                        ));
+                    }
+                    let sink_uri = payload
+                        .iter()
+                        .find(|(k, _)| k == "sink_uri")
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                format!("{ctx}.payload.sink_uri missing or empty on ALLOW write"),
+                            )
+                        })?
+                        .to_string();
+                    let sink_type = payload
+                        .iter()
+                        .find(|(k, _)| k == "sink_type")
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                format!("{ctx}.payload.sink_type missing or empty on ALLOW write"),
+                            )
+                        })?
+                        .to_string();
+                    let write_class = payload
+                        .iter()
+                        .find(|(k, _)| k == "write_class")
+                        .and_then(|(_, v)| v.as_str())
+                        .ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                format!("{ctx}.payload.write_class missing on ALLOW write"),
+                            )
+                        })?;
+                    if !matches!(write_class, "SAFE_TO_KEEP" | "MUST_COMPENSATE" | "UNKNOWN") {
+                        return Err(VerifierRejection::new(
+                            11,
+                            format!(
+                                "{ctx}.payload.write_class unrecognized '{write_class}' on ALLOW write"
+                            ),
+                        ));
+                    }
+                    let action_payload_hash = payload
+                        .iter()
+                        .find(|(k, _)| k == "action_payload_hash")
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|s| is_lower_hex_len(s, 64))
+                        .ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                format!(
+                                    "{ctx}.payload.action_payload_hash missing or invalid hex64 on ALLOW write"
+                                ),
+                            )
+                        })?
+                        .to_string();
+                    committed_writes.push(ExtractedCommittedWrite {
+                        seq,
+                        sink_uri,
+                        sink_type,
+                        write_class: write_class.to_string(),
+                        action_payload_hash,
+                    });
+                }
+            }
+            "PROMPT_ASSEMBLY_RECORDED" => {
+                if payload
+                    .iter()
+                    .find(|(k, _)| k == "contains_untrusted_context")
+                    .and_then(|(_, v)| v.as_bool())
+                    == Some(true)
+                {
+                    if true_first_tainted_seq.is_none_or(|cur| seq < cur) {
+                        true_first_tainted_seq = Some(seq);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((
+        true_first_tainted_seq,
+        true_tainted_input_hashes,
+        committed_writes,
+    ))
+}
+
+fn reconcile_side_effect_ledger(
+    side_effect_ledger_bytes: &[u8],
+    expected_run_id: &str,
+    extracted_writes: &[ExtractedCommittedWrite],
+) -> Result<(usize, usize, usize, usize), VerifierRejection> {
+    let doc = parse_wire_canonical_doc(side_effect_ledger_bytes).map_err(|e| {
+        VerifierRejection::new(10, format!("side_effect_ledger canonical JCS error: {e}"))
+    })?;
+    let top = get_exact_object(&doc, &["entries", "run_id", "spec_version"], "side_effect_ledger")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    req_spec_version(&top, "side_effect_ledger").map_err(|e| VerifierRejection::new(11, e))?;
+    let ledger_run_id = req_nonempty_str(&top, "run_id", "side_effect_ledger")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    if ledger_run_id != expected_run_id {
+        return Err(VerifierRejection::new(
+            11,
+            format!("side_effect_ledger.run_id '{ledger_run_id}' != '{expected_run_id}'"),
+        ));
+    }
+
+    let entries_arr = top
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| VerifierRejection::new(11, "side_effect_ledger.entries: expected array"))?;
+
+    let mut parsed_entries = Vec::with_capacity(entries_arr.len());
+    let mut prev_seq: Option<i64> = None;
+    let mut must_compensate = 0usize;
+    let mut compensated = 0usize;
+    let mut safe_to_keep = 0usize;
+
+    for (idx, item) in entries_arr.iter().enumerate() {
+        let ctx = format!("side_effect_ledger.entries[{idx}]");
+        let em = get_exact_object(
+            item,
+            &[
+                "action_payload_hash",
+                "compensated",
+                "compensation_receipt_sha256",
+                "seq",
+                "sink_type",
+                "sink_uri",
+                "write_class",
+            ],
+            &ctx,
+        )
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+        let seq = req_int_min(&em, "seq", 0, &ctx).map_err(|e| VerifierRejection::new(11, e))?;
+        if let Some(ps) = prev_seq {
+            if seq <= ps {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!("{ctx}.seq ({seq}) is not strictly ascending (prev={ps})"),
+                ));
+            }
+        }
+        prev_seq = Some(seq);
+
+        let sink_uri = req_nonempty_str(&em, "sink_uri", &ctx)
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+        let sink_type = req_nonempty_str(&em, "sink_type", &ctx)
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+        let action_payload_hash = req_hex(&em, "action_payload_hash", 64, &ctx)
+            .map_err(|e| VerifierRejection::new(11, e))?
+            .to_string();
+        let write_class = req_nonempty_str(&em, "write_class", &ctx)
+            .map_err(|e| VerifierRejection::new(11, e))?;
+        if !matches!(write_class, "SAFE_TO_KEEP" | "MUST_COMPENSATE" | "UNKNOWN") {
+            return Err(VerifierRejection::new(
+                11,
+                format!("{ctx}.write_class: invalid '{write_class}'"),
+            ));
+        }
+
+        let is_compensated = em
+            .get("compensated")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| VerifierRejection::new(11, format!("{ctx}.compensated: expected bool")))?;
+
+        let receipt_val = *em.get("compensation_receipt_sha256").unwrap();
+        let receipt_hex = if receipt_val.is_null() {
+            None
+        } else {
+            let s = receipt_val.as_str().ok_or_else(|| {
+                VerifierRejection::new(
+                    11,
+                    format!("{ctx}.compensation_receipt_sha256: expected string or null"),
+                )
+            })?;
+            if !is_lower_hex_len(s, 64) {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!("{ctx}.compensation_receipt_sha256: expected 64-char hex"),
+                ));
+            }
+            Some(s.to_string())
+        };
+
+        match write_class {
+            "UNKNOWN" => {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!("{ctx}: write_class UNKNOWN refuses recovery (SPEC-REC-004)"),
+                ));
+            }
+            "MUST_COMPENSATE" => {
+                must_compensate += 1;
+                if !is_compensated || receipt_hex.is_none() {
+                    return Err(VerifierRejection::new(
+                        11,
+                        format!(
+                            "{ctx}: MUST_COMPENSATE write requires compensated=true and 64-char hex compensation_receipt_sha256"
+                        ),
+                    ));
+                }
+                compensated += 1;
+            }
+            "SAFE_TO_KEEP" => {
+                if is_compensated || receipt_hex.is_some() {
+                    return Err(VerifierRejection::new(
+                        11,
+                        format!(
+                            "{ctx}: SAFE_TO_KEEP write must have compensated=false and compensation_receipt_sha256=null"
+                        ),
+                    ));
+                }
+                safe_to_keep += 1;
+            }
+            _ => unreachable!(),
+        }
+
+        parsed_entries.push(ExtractedCommittedWrite {
+            seq,
+            sink_uri,
+            sink_type,
+            write_class: write_class.to_string(),
+            action_payload_hash,
+        });
+    }
+
+    if parsed_entries.len() != extracted_writes.len() {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "side_effect_ledger entry count ({}) != committed ALLOW writes in events.jcs.ndjson ({})",
+                parsed_entries.len(),
+                extracted_writes.len()
+            ),
+        ));
+    }
+    for (idx, (ledger_e, log_w)) in parsed_entries.iter().zip(extracted_writes.iter()).enumerate() {
+        if ledger_e != log_w {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "side_effect_ledger mismatch at index {idx}: ledger={ledger_e:?} != log={log_w:?}"
+                ),
+            ));
+        }
+    }
+
+    Ok((must_compensate, compensated, safe_to_keep, 0))
+}
+
+fn build_recovery_attestation_event_payload(
+    fencing_generation: i64,
+    fresh_runtime_id: &str,
+    original_agent_id: &str,
+    pre_recovery_bundle_sha256: &str,
+    recovery_operation_id: &str,
+    restored_baseline_hash: &str,
+) -> Vec<(String, JcsValue)> {
+    vec![
+        (
+            "fencing_generation".to_string(),
+            JcsValue::Integer(fencing_generation),
+        ),
+        (
+            "fresh_runtime_id".to_string(),
+            JcsValue::String(fresh_runtime_id.to_string()),
+        ),
+        (
+            "original_agent_id".to_string(),
+            JcsValue::String(original_agent_id.to_string()),
+        ),
+        (
+            "pre_recovery_bundle_sha256".to_string(),
+            JcsValue::String(pre_recovery_bundle_sha256.to_string()),
+        ),
+        (
+            "recovery_operation_id".to_string(),
+            JcsValue::String(recovery_operation_id.to_string()),
+        ),
+        (
+            "restored_baseline_hash".to_string(),
+            JcsValue::String(restored_baseline_hash.to_string()),
+        ),
+    ]
+}
+
+fn build_unsigned_recovery_attestation_event(
+    seq: i64,
+    timestamp_unix_ms: i64,
+    prev_hash: &str,
+    run_id: &str,
+    signer_key_id: &str,
+    payload_entries: Vec<(String, JcsValue)>,
+) -> JcsValue {
+    JcsValue::Object(vec![
+        (
+            "event_type".to_string(),
+            JcsValue::String("RECOVERY_ATTESTATION".to_string()),
+        ),
+        ("payload".to_string(), JcsValue::Object(payload_entries)),
+        ("prev_hash".to_string(), JcsValue::String(prev_hash.to_string())),
+        ("run_id".to_string(), JcsValue::String(run_id.to_string())),
+        ("seq".to_string(), JcsValue::Integer(seq)),
+        (
+            "signer_key_id".to_string(),
+            JcsValue::String(signer_key_id.to_string()),
+        ),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION.to_string()),
+        ),
+        (
+            "timestamp_unix_ms".to_string(),
+            JcsValue::Integer(timestamp_unix_ms),
+        ),
+        (
+            "trust_domain".to_string(),
+            JcsValue::String("recovery_verifier".to_string()),
+        ),
+    ])
+}
+
+/// Evaluates all `SPEC-REC-002..006` invariants in memory before returning signed
+/// `RecoveryAuthorization` JCS bytes and the anti-replay registry record.
+pub fn authorize_recovery_bundle(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    request_bytes: &[u8],
+    side_effect_ledger_bytes: &[u8],
+    baseline_store: &ContentAddressedBaselineStore,
+    existing_ops_registry_bytes: Option<&[u8]>,
+    recorded_at_unix_ms: i64,
+) -> Result<(Vec<u8>, RecoveryOpsRecord), VerifierRejection> {
+    if !(0..=MAX_SAFE_INT).contains(&recorded_at_unix_ms) {
+        return Err(VerifierRejection::new(
+            11,
+            "recorded_at_unix_ms out of safe integer range",
+        ));
+    }
+
+    // 1. Mandatory pre-recovery bundle verification (`SPEC-REC-002(4)`)
+    let report = verify_bundle_inputs(&BundleRawInputs {
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        anchor_bytes: chain_head_bytes,
+        attestation_bytes: None,
+    })
+    .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+
+    verify_signer_in_trust_store(trust_store_bytes, signer)?;
+
+    let manifest_doc = parse_wire_canonical_doc(manifest_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let man_map = get_exact_object(
+        &manifest_doc,
+        &["agent_id", "bundle_id", "created_at_unix_ms", "run_id", "spec_version"],
+        "manifest",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    let manifest_agent_id = req_nonempty_str(&man_map, "agent_id", "manifest")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let (term_state, attested_in_torn_down) = inspect_bundle_containment_log(events_bytes)
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    if term_state != Some(MonotonicState::TornDown) || attested_in_torn_down {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "pre-recovery bundle must terminate in TORN_DOWN without prior RECOVERY_ATTESTATION, got ({term_state:?}, attested={attested_in_torn_down})"
+            ),
+        ));
+    }
+
+    // 2. Parse & validate 14-field RecoveryAuthorizationRequest
+    let req = parse_recovery_request_14(request_bytes)?;
+    if req.original_agent_id != manifest_agent_id {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.original_agent_id '{}' != manifest.agent_id '{manifest_agent_id}'",
+                req.original_agent_id
+            ),
+        ));
+    }
+    if req.fresh_runtime_id == req.original_agent_id || req.fresh_runtime_id == report.run_id {
+        return Err(VerifierRejection::new(
+            11,
+            "request.fresh_runtime_id must differ from original_agent_id and pre_recovery_run_id",
+        ));
+    }
+    if req.new_run_lease_id == report.run_id
+        || req.new_run_lease_id == req.recovery_operation_id
+    {
+        return Err(VerifierRejection::new(
+            11,
+            "request.new_run_lease_id must differ from pre_recovery_run_id and recovery_operation_id",
+        ));
+    }
+
+    // 3. Log-derived taint scan & baseline provenance validation (`SPEC-REC-003`)
+    let events_vals = parse_wire_canonical_ndjson(events_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let (true_first_tainted_seq, true_tainted_input_hashes, extracted_writes) =
+        scan_events_taint_and_writes(&events_vals, req.baseline_created_seq)?;
+
+    if req.first_tainted_seq != true_first_tainted_seq {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.first_tainted_seq ({:?}) != log-derived true_first_tainted_seq ({:?})",
+                req.first_tainted_seq, true_first_tainted_seq
+            ),
+        ));
+    }
+    if req.baseline_created_seq >= report.head_seq {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.baseline_created_seq ({}) must be < pre_recovery_head_seq ({})",
+                req.baseline_created_seq, report.head_seq
+            ),
+        ));
+    }
+    if let Some(ft) = true_first_tainted_seq {
+        if req.baseline_created_seq >= ft {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "request.baseline_created_seq ({}) must predate true_first_tainted_seq ({ft})",
+                    req.baseline_created_seq
+                ),
+            ));
+        }
+    }
+    let req_q_set: HashSet<&str> = req
+        .quarantined_input_hashes
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    for th in &true_tainted_input_hashes {
+        if !req_q_set.contains(th.as_str()) {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "request.quarantined_input_hashes missing tainted input hash '{th}'"
+                ),
+            ));
+        }
+    }
+
+    let expected_baseline_run_id = if req.baseline_created_seq >= 0 {
+        Some(report.run_id.as_str())
+    } else {
+        None
+    };
+    baseline_store
+        .load_and_verify_baseline(
+            &req.restored_baseline_hash,
+            &req.original_agent_id,
+            expected_baseline_run_id,
+            req.baseline_created_seq,
+        )
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    // 4. 1:1 Side-effect ledger reconciliation (`SPEC-REC-004`)
+    let (must_comp, comp, safe_to_keep, unknown) =
+        reconcile_side_effect_ledger(side_effect_ledger_bytes, &report.run_id, &extracted_writes)?;
+
+    // 5. Compute pre_recovery_bundle_sha256, in-log signature, and RecoveryAuthorization (`SPEC-REC-005`)
+    let pre_recovery_bundle_sha256 =
+        compute_pre_recovery_bundle_sha256(manifest_bytes, events_bytes, chain_head_bytes);
+    let target_containment_epoch = req
+        .fencing_generation
+        .checked_add(1)
+        .ok_or_else(|| VerifierRejection::new(11, "fencing_generation overflow"))?;
+
+    let ev_payload = build_recovery_attestation_event_payload(
+        req.fencing_generation,
+        &req.fresh_runtime_id,
+        &req.original_agent_id,
+        &pre_recovery_bundle_sha256,
+        &req.recovery_operation_id,
+        &req.restored_baseline_hash,
+    );
+    let unsigned_ev = build_unsigned_recovery_attestation_event(
+        report.head_seq + 1,
+        req.in_log_attestation_timestamp_unix_ms,
+        &report.head_record_hash,
+        &report.run_id,
+        &signer.key_id,
+        ev_payload,
+    );
+    let in_log_event_record_hash = compute_record_hash(&unsigned_ev)
+        .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+    let mut ev_sig_msg = Vec::with_capacity(40 + in_log_event_record_hash.len());
+    ev_sig_msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0recovery_verifier\0");
+    ev_sig_msg.extend_from_slice(in_log_event_record_hash.as_bytes());
+    let in_log_event_signature = signer.sign_bytes_hex(&ev_sig_msg);
+
+    let first_tainted_jcs = match true_first_tainted_seq {
+        Some(n) => JcsValue::Integer(n),
+        None => JcsValue::Null,
+    };
+    let unsigned_auth = JcsValue::Object(vec![
+        (
+            "attested_at_unix_ms".to_string(),
+            JcsValue::Integer(req.attested_at_unix_ms),
+        ),
+        (
+            "baseline_created_seq".to_string(),
+            JcsValue::Integer(req.baseline_created_seq),
+        ),
+        (
+            "fencing_generation".to_string(),
+            JcsValue::Integer(req.fencing_generation),
+        ),
+        ("first_tainted_seq".to_string(), first_tainted_jcs),
+        (
+            "fresh_runtime_id".to_string(),
+            JcsValue::String(req.fresh_runtime_id.clone()),
+        ),
+        (
+            "gated_initial_actions_count".to_string(),
+            JcsValue::Integer(req.gated_initial_actions_count),
+        ),
+        (
+            "in_log_attestation_timestamp_unix_ms".to_string(),
+            JcsValue::Integer(req.in_log_attestation_timestamp_unix_ms),
+        ),
+        (
+            "in_log_event_record_hash".to_string(),
+            JcsValue::String(in_log_event_record_hash.clone()),
+        ),
+        (
+            "in_log_event_signature".to_string(),
+            JcsValue::String(in_log_event_signature.clone()),
+        ),
+        (
+            "new_run_lease_id".to_string(),
+            JcsValue::String(req.new_run_lease_id.clone()),
+        ),
+        (
+            "original_agent_id".to_string(),
+            JcsValue::String(req.original_agent_id.clone()),
+        ),
+        (
+            "pre_recovery_bundle_id".to_string(),
+            JcsValue::String(report.bundle_id.clone()),
+        ),
+        (
+            "pre_recovery_bundle_sha256".to_string(),
+            JcsValue::String(pre_recovery_bundle_sha256.clone()),
+        ),
+        (
+            "pre_recovery_head_record_hash".to_string(),
+            JcsValue::String(report.head_record_hash.clone()),
+        ),
+        (
+            "pre_recovery_head_seq".to_string(),
+            JcsValue::Integer(report.head_seq),
+        ),
+        (
+            "pre_recovery_run_id".to_string(),
+            JcsValue::String(report.run_id.clone()),
+        ),
+        (
+            "prior_leases_revoked".to_string(),
+            JcsValue::Bool(req.prior_leases_revoked),
+        ),
+        (
+            "quarantined_input_hashes".to_string(),
+            JcsValue::Array(
+                req.quarantined_input_hashes
+                    .iter()
+                    .cloned()
+                    .map(JcsValue::String)
+                    .collect(),
+            ),
+        ),
+        (
+            "recovery_operation_id".to_string(),
+            JcsValue::String(req.recovery_operation_id.clone()),
+        ),
+        (
+            "restored_baseline_hash".to_string(),
+            JcsValue::String(req.restored_baseline_hash.clone()),
+        ),
+        (
+            "signer_key_id".to_string(),
+            JcsValue::String(signer.key_id.clone()),
+        ),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION.to_string()),
+        ),
+        (
+            "target_containment_epoch".to_string(),
+            JcsValue::Integer(target_containment_epoch),
+        ),
+        (
+            "write_summary".to_string(),
+            JcsValue::Object(vec![
+                ("compensated".to_string(), JcsValue::Integer(comp as i64)),
+                (
+                    "must_compensate".to_string(),
+                    JcsValue::Integer(must_comp as i64),
+                ),
+                (
+                    "safe_to_keep".to_string(),
+                    JcsValue::Integer(safe_to_keep as i64),
+                ),
+                ("unknown".to_string(), JcsValue::Integer(unknown as i64)),
+            ]),
+        ),
+    ]);
+    let unsigned_auth_bytes = to_canonical_bytes(&unsigned_auth)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let mut auth_msg = Vec::with_capacity(23 + unsigned_auth_bytes.len());
+    auth_msg.extend_from_slice(b"ACDCR-RECOVERY-AUTH-V1\0");
+    auth_msg.extend_from_slice(&unsigned_auth_bytes);
+    let auth_sig_hex = signer.sign_bytes_hex(&auth_msg);
+
+    let mut full_entries = unsigned_auth.as_object().unwrap().to_vec();
+    full_entries.push(("signature".to_string(), JcsValue::String(auth_sig_hex.clone())));
+    let full_auth_val = JcsValue::Object(full_entries);
+    let full_auth_canonical = to_canonical_bytes(&full_auth_val)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let authorization_sha256 = hex::encode(Sha256::digest(&full_auth_canonical));
+
+    // Self-verify both signatures under signer's verifying key
+    let vk = verifying_key_from_hex(&signer.public_key_hex())
+        .map_err(|e| VerifierRejection::new(13, e))?;
+    verify_strict_ed25519(&vk, &ev_sig_msg, &in_log_event_signature, "self_verify_event_sig")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+    verify_strict_ed25519(&vk, &auth_msg, &auth_sig_hex, "self_verify_auth_sig")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+
+    // 6. Anti-replay check against recovery_ops_registry.jcs.ndjson (`SPEC-REC-006(2)`)
+    if let Some(reg_bytes) = existing_ops_registry_bytes {
+        let records = parse_recovery_ops_ndjson(reg_bytes)?;
+        for rec in records {
+            if rec.recovery_operation_id == req.recovery_operation_id {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "ANTI_REPLAY: recovery_operation_id '{}' already recorded in ops registry",
+                        req.recovery_operation_id
+                    ),
+                ));
+            }
+            if rec.pre_recovery_bundle_sha256 == pre_recovery_bundle_sha256 {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "ANTI_REPLAY: pre_recovery_bundle_sha256 '{pre_recovery_bundle_sha256}' already recorded in ops registry"
+                    ),
+                ));
+            }
+            if rec.new_run_lease_id == req.new_run_lease_id {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "ANTI_REPLAY: new_run_lease_id '{}' already recorded in ops registry",
+                        req.new_run_lease_id
+                    ),
+                ));
+            }
+            if rec.original_agent_id == req.original_agent_id {
+                if rec.fresh_runtime_id == req.fresh_runtime_id
+                    || rec.pre_recovery_run_id == req.fresh_runtime_id
+                {
+                    return Err(VerifierRejection::new(
+                        11,
+                        format!(
+                            "ANTI_REPLAY: fresh_runtime_id '{}' already recorded as fresh_runtime_id or pre_recovery_run_id for agent '{}'",
+                            req.fresh_runtime_id, req.original_agent_id
+                        ),
+                    ));
+                }
+                if req.fencing_generation <= rec.fencing_generation {
+                    return Err(VerifierRejection::new(
+                        11,
+                        format!(
+                            "STALE_FENCING_GENERATION: requested {} <= prior {} for agent '{}'",
+                            req.fencing_generation, rec.fencing_generation, req.original_agent_id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut auth_out = full_auth_canonical;
+    auth_out.push(b'\n');
+    let ops_record = RecoveryOpsRecord {
+        spec_version: SPEC_VERSION.to_string(),
+        recovery_operation_id: req.recovery_operation_id,
+        original_agent_id: req.original_agent_id,
+        pre_recovery_run_id: report.run_id,
+        fresh_runtime_id: req.fresh_runtime_id,
+        fencing_generation: req.fencing_generation,
+        pre_recovery_bundle_sha256,
+        authorization_sha256,
+        new_run_lease_id: req.new_run_lease_id,
+        recorded_at_unix_ms,
+    };
+    Ok((auth_out, ops_record))
+}
+
+/// Evaluates `SPEC-REC-002..004` and emits a deterministically re-runnable 15-field
+/// `SPEC-REC-001` `recovery_attestation.jcs.json` after verifying `verify_bundle_inputs(..., Some(&att_bytes))`.
+pub fn attest_verified_bundle(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    request_bytes: &[u8],
+    side_effect_ledger_bytes: &[u8],
+    baseline_store: &ContentAddressedBaselineStore,
+    authorization_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, VerifierRejection> {
+    // 1. Verify bundle BEFORE signing or emitting anything (`SPEC-REC-002`)
+    let (bundle_id, run_id, head_seq, head_record_hash) = match verify_bundle_inputs(
+        &BundleRawInputs {
+            trust_store_bytes,
+            manifest_bytes,
+            events_bytes,
+            anchor_bytes: chain_head_bytes,
+            attestation_bytes: None,
+        },
+    ) {
+        Ok(report) => (
+            report.bundle_id,
+            report.run_id,
+            report.head_seq,
+            report.head_record_hash,
+        ),
+        Err(e)
+            if e.code == ExitCode::AnchorOrAttestationMismatch
+                && e.reason
+                    == "events reached RECOVERED state but external recovery_attestation is missing" =>
+        {
+            let (ts, _) = inspect_bundle_containment_log(events_bytes)
+                .map_err(|err| VerifierRejection::new(11, err))?;
+            if ts != Some(MonotonicState::Recovered) {
+                return Err(VerifierRejection::new(e.code as i32, e.reason));
+            }
+            parse_anchor_head_for_verifier(chain_head_bytes)
+                .map_err(|err| VerifierRejection::new(14, err))?
+        }
+        Err(e) => return Err(VerifierRejection::new(e.code as i32, e.reason)),
+    };
+
+    verify_signer_in_trust_store(trust_store_bytes, signer)?;
+
+    let manifest_doc = parse_wire_canonical_doc(manifest_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let man_map = get_exact_object(
+        &manifest_doc,
+        &["agent_id", "bundle_id", "created_at_unix_ms", "run_id", "spec_version"],
+        "manifest",
+    )
+    .map_err(|e| VerifierRejection::new(11, e))?;
+    let manifest_agent_id = req_nonempty_str(&man_map, "agent_id", "manifest")
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let (term_state, _attested_in_torn_down) = inspect_bundle_containment_log(events_bytes)
+        .map_err(|e| VerifierRejection::new(11, e))?;
+    if !matches!(
+        term_state,
+        Some(MonotonicState::TornDown) | Some(MonotonicState::Recovered)
+    ) {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "--attest-bundle requires terminal state TORN_DOWN or RECOVERED, got {term_state:?}"
+            ),
+        ));
+    }
+
+    let events_vals = parse_wire_canonical_ndjson(events_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+
+    let mut recovery_att_event: Option<(i64, String, String, String)> = None;
+    if term_state == Some(MonotonicState::Recovered) {
+        let mut scan_state: Option<MonotonicState> = None;
+        for ev in &events_vals {
+            let obj = ev.as_object().unwrap();
+            let ev_type = obj
+                .iter()
+                .find(|(k, _)| k == "event_type")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if ev_type == "CONTAINMENT_STATE_TRANSITION" {
+                if let Some(to_s) = obj
+                    .iter()
+                    .find(|(k, _)| k == "payload")
+                    .and_then(|(_, v)| v.as_object())
+                    .and_then(|p| p.iter().find(|(k, _)| k == "to_state"))
+                    .and_then(|(_, v)| v.as_str())
+                {
+                    scan_state = MonotonicState::from_str(to_s);
+                    if scan_state == Some(MonotonicState::TornDown) {
+                        recovery_att_event = None;
+                    }
+                }
+            } else if ev_type == "RECOVERY_ATTESTATION"
+                && scan_state == Some(MonotonicState::TornDown)
+            {
+                let seq = obj
+                    .iter()
+                    .find(|(k, _)| k == "seq")
+                    .and_then(|(_, v)| v.as_i64())
+                    .unwrap_or(-1);
+                let kid = obj
+                    .iter()
+                    .find(|(k, _)| k == "signer_key_id")
+                    .and_then(|(_, v)| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rhash = obj
+                    .iter()
+                    .find(|(k, _)| k == "record_hash")
+                    .and_then(|(_, v)| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sig = obj
+                    .iter()
+                    .find(|(k, _)| k == "signature")
+                    .and_then(|(_, v)| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                recovery_att_event = Some((seq, kid, rhash, sig));
+            }
+        }
+        match &recovery_att_event {
+            Some((_, kid, _, _)) => {
+                if kid != &signer.key_id {
+                    return Err(VerifierRejection::new(
+                        13,
+                        format!(
+                            "in-log RECOVERY_ATTESTATION signer_key_id '{kid}' != '{}'",
+                            signer.key_id
+                        ),
+                    ));
+                }
+            }
+            None => {
+                return Err(VerifierRejection::new(
+                    11,
+                    "RECOVERED bundle missing in-log RECOVERY_ATTESTATION event",
+                ));
+            }
+        }
+    }
+
+    // 2. Parse & validate exact 14-field RecoveryAuthorizationRequest (rejecting legacy 12-field requests)
+    let req = parse_recovery_request_14(request_bytes)?;
+    if req.original_agent_id != manifest_agent_id {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.original_agent_id '{}' != manifest.agent_id '{manifest_agent_id}'",
+                req.original_agent_id
+            ),
+        ));
+    }
+    if req.fresh_runtime_id == req.original_agent_id || req.fresh_runtime_id == run_id {
+        return Err(VerifierRejection::new(
+            11,
+            "request.fresh_runtime_id must differ from original_agent_id and run_id",
+        ));
+    }
+    if req.new_run_lease_id == run_id || req.new_run_lease_id == req.recovery_operation_id {
+        return Err(VerifierRejection::new(
+            11,
+            "request.new_run_lease_id must differ from run_id and recovery_operation_id",
+        ));
+    }
+
+    // 3. Log-derived taint scan, baseline provenance check & side-effect reconciliation
+    let (true_first_tainted_seq, true_tainted_input_hashes, extracted_writes) =
+        scan_events_taint_and_writes(&events_vals, req.baseline_created_seq)?;
+    if req.first_tainted_seq != true_first_tainted_seq {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.first_tainted_seq ({:?}) != log-derived true_first_tainted_seq ({:?})",
+                req.first_tainted_seq, true_first_tainted_seq
+            ),
+        ));
+    }
+    let effective_pre_head_seq = if let Some((ev_seq, _, _, _)) = &recovery_att_event {
+        ev_seq - 1
+    } else {
+        head_seq
+    };
+    if req.baseline_created_seq >= effective_pre_head_seq || req.baseline_created_seq >= head_seq {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "request.baseline_created_seq ({}) must be < pre_recovery_head_seq ({effective_pre_head_seq})",
+                req.baseline_created_seq
+            ),
+        ));
+    }
+    if let Some(ft) = true_first_tainted_seq {
+        if req.baseline_created_seq >= ft {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "request.baseline_created_seq ({}) must predate true_first_tainted_seq ({ft})",
+                    req.baseline_created_seq
+                ),
+            ));
+        }
+    }
+    let req_q_set: HashSet<&str> = req
+        .quarantined_input_hashes
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    for th in &true_tainted_input_hashes {
+        if !req_q_set.contains(th.as_str()) {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "request.quarantined_input_hashes missing tainted input hash '{th}'"
+                ),
+            ));
+        }
+    }
+
+    let expected_baseline_run_id = if req.baseline_created_seq >= 0 {
+        Some(run_id.as_str())
+    } else {
+        None
+    };
+    baseline_store
+        .load_and_verify_baseline(
+            &req.restored_baseline_hash,
+            &req.original_agent_id,
+            expected_baseline_run_id,
+            req.baseline_created_seq,
+        )
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    let (must_comp, comp, safe_to_keep, unknown) =
+        reconcile_side_effect_ledger(side_effect_ledger_bytes, &run_id, &extracted_writes)?;
+
+    // 4. Optional --authorization binding check
+    if let Some(auth_bytes) = authorization_bytes {
+        let vk = verifying_key_from_hex(&signer.public_key_hex())
+            .map_err(|e| VerifierRejection::new(13, e))?;
+        let auth = parse_and_verify_recovery_authorization(auth_bytes, &signer.key_id, &vk)?;
+        if auth.recovery_operation_id != req.recovery_operation_id
+            || auth.original_agent_id != req.original_agent_id
+            || auth.fresh_runtime_id != req.fresh_runtime_id
+            || auth.fencing_generation != req.fencing_generation
+            || auth.restored_baseline_hash != req.restored_baseline_hash
+            || auth.baseline_created_seq != req.baseline_created_seq
+            || auth.first_tainted_seq != req.first_tainted_seq
+            || auth.prior_leases_revoked != req.prior_leases_revoked
+            || auth.new_run_lease_id != req.new_run_lease_id
+            || auth.gated_initial_actions_count != req.gated_initial_actions_count
+            || auth.quarantined_input_hashes != req.quarantined_input_hashes
+            || auth.in_log_attestation_timestamp_unix_ms
+                != req.in_log_attestation_timestamp_unix_ms
+            || auth.attested_at_unix_ms != req.attested_at_unix_ms
+            || auth.pre_recovery_bundle_id != bundle_id
+            || auth.pre_recovery_run_id != run_id
+            || auth.write_must_compensate != must_comp as i64
+            || auth.write_compensated != comp as i64
+            || auth.write_safe_to_keep != safe_to_keep as i64
+        {
+            return Err(VerifierRejection::new(
+                11,
+                "authorization does not match request/bundle/reconciliation fields",
+            ));
+        }
+        if term_state == Some(MonotonicState::TornDown) {
+            let pre_sha =
+                compute_pre_recovery_bundle_sha256(manifest_bytes, events_bytes, chain_head_bytes);
+            if auth.pre_recovery_head_seq != head_seq
+                || auth.pre_recovery_head_record_hash != head_record_hash
+                || auth.pre_recovery_bundle_sha256 != pre_sha
+            {
+                return Err(VerifierRejection::new(
+                    14,
+                    "authorization pre-recovery bundle binding mismatch",
+                ));
+            }
+        } else if let Some((ev_seq, _, ev_hash, ev_sig)) = &recovery_att_event {
+            if *ev_seq != auth.pre_recovery_head_seq + 1
+                || *ev_hash != auth.in_log_event_record_hash
+                || *ev_sig != auth.in_log_event_signature
+            {
+                return Err(VerifierRejection::new(
+                    14,
+                    "authorization in-log RECOVERY_ATTESTATION binding mismatch",
+                ));
+            }
+        }
+    }
+
+    // 5. Construct & sign 15-field SPEC-REC-001 recovery_attestation.jcs.json
+    let att_req = RecoveryAttestationRequest {
+        bundle_id,
+        run_id,
+        verified_head_seq: head_seq,
+        verified_head_record_hash: head_record_hash,
+        restored_baseline_hash: req.restored_baseline_hash,
+        baseline_created_seq: req.baseline_created_seq,
+        first_tainted_seq: true_first_tainted_seq,
+        must_compensate: must_comp,
+        compensated: comp,
+        safe_to_keep,
+        unknown,
+        prior_leases_revoked: req.prior_leases_revoked,
+        new_run_lease_id: req.new_run_lease_id,
+        gated_initial_actions_count: req.gated_initial_actions_count as usize,
+        quarantined_input_hashes: req.quarantined_input_hashes,
+        attested_at_unix_ms: req.attested_at_unix_ms,
+    };
+    let att_bytes = build_signed_recovery_attestation_bytes(&att_req, signer)
+        .map_err(|e| VerifierRejection::new(11, e))?;
+
+    // 6. Verify complete bundle + newly signed attestation in memory BEFORE returning
+    verify_bundle_inputs(&BundleRawInputs {
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        anchor_bytes: chain_head_bytes,
+        attestation_bytes: Some(&att_bytes),
+    })
+    .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+
+    Ok(att_bytes)
 }
 
 pub struct RecoveryAttestationRequest {
