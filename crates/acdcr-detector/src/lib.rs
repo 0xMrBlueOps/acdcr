@@ -16,6 +16,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod reconciler;
+pub use reconciler::*;
+
 pub const DETECTOR_ENGINE_VERSION: &str = "acdcr-detector/0.1.0-draft";
 
 /// Type-level enforcement of tightening-only ML invariant: ML classifiers have no variant
@@ -346,6 +349,152 @@ impl DeterministicDetector {
         .map(|_| ())
         .map_err(|e| e.to_string())
     }
+
+    /// Evaluates Class 3 four-plane cross-plane reconciliation (`SPEC-C3-002..005`) and,
+    /// when `recommended_verdict` is `Some("HOLD" | "BLOCK")`, appends a domain-separated signed
+    /// `EventType::DetectionVerdict` (`source_channel: "deterministic"`) carrying all frozen
+    /// `SPEC-CHAIN-006` and Class 3 reconciliation payload fields.
+    pub fn reconcile_cross_plane_and_record(
+        &mut self,
+        input: &CrossPlaneReconciliationInput,
+        log: &mut EvidenceLogBuilder,
+    ) -> Result<CrossPlaneReconciliationResult, String> {
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.detector_signer,
+                TrustDomain::DetectionEngine,
+                self.containment_epoch,
+                self.current_unix_ms(),
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        }
+
+        let result = reconcile_cross_plane_pure(input)?;
+        if let Some(ref verdict_str) = result.recommended_verdict {
+            let eval_seq = log.current_seq().unwrap_or(0);
+            let pre_log_hash = log.canonical_event_log_hash();
+            let discrepancies_val = JcsValue::Array(
+                result
+                    .embedded_discrepancies
+                    .iter()
+                    .map(|d| d.to_jcs())
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+
+            let mut payload = vec![
+                (
+                    "broker_blocked_count".to_string(),
+                    JcsValue::Integer(result.broker_blocked_count),
+                ),
+                (
+                    "canonical_event_log_hash_before_verdict".to_string(),
+                    JcsValue::String(pre_log_hash.clone()),
+                ),
+                (
+                    "confirmed_boundary_crossings".to_string(),
+                    JcsValue::Integer(result.confirmed_boundary_crossings),
+                ),
+                (
+                    "confirmed_unauthorized_mutations".to_string(),
+                    JcsValue::Integer(result.confirmed_unauthorized_mutations),
+                ),
+                ("discrepancies".to_string(), discrepancies_val),
+                (
+                    "discrepancies_digest_sha256".to_string(),
+                    JcsValue::String(result.discrepancies_digest_sha256.clone()),
+                ),
+                (
+                    "discrepancies_truncated".to_string(),
+                    JcsValue::Bool(result.discrepancies_truncated),
+                ),
+                (
+                    "discrepancy_classes".to_string(),
+                    JcsValue::Array(
+                        result
+                            .discrepancy_classes
+                            .iter()
+                            .cloned()
+                            .map(JcsValue::String)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "discrepancy_count".to_string(),
+                    JcsValue::Integer(result.discrepancy_count),
+                ),
+                (
+                    "engine_version".to_string(),
+                    JcsValue::String(DETECTOR_ENGINE_VERSION.to_string()),
+                ),
+                (
+                    "epistemic_classification".to_string(),
+                    JcsValue::String(result.epistemic_classification.as_str().to_string()),
+                ),
+                (
+                    "evaluated_through_seq".to_string(),
+                    JcsValue::Integer(eval_seq),
+                ),
+                (
+                    "os_blocked_escape_count".to_string(),
+                    JcsValue::Integer(result.os_blocked_escape_count),
+                ),
+                (
+                    "planes_compared".to_string(),
+                    JcsValue::Array(
+                        result
+                            .planes_compared
+                            .iter()
+                            .cloned()
+                            .map(JcsValue::String)
+                            .collect(),
+                    ),
+                ),
+                ("reason".to_string(), JcsValue::String(result.reason.clone())),
+                (
+                    "reconciliation_input_sha256".to_string(),
+                    JcsValue::String(result.reconciliation_input_sha256.clone()),
+                ),
+                (
+                    "reconciliation_schema".to_string(),
+                    JcsValue::String(result.reconciliation_schema.clone()),
+                ),
+                (
+                    "ruleset_hash".to_string(),
+                    JcsValue::String(self.contract.ruleset_hash.clone()),
+                ),
+                (
+                    "source_channel".to_string(),
+                    JcsValue::String("deterministic".to_string()),
+                ),
+                (
+                    "telemetry_availability".to_string(),
+                    JcsValue::String(result.telemetry_availability.as_str().to_string()),
+                ),
+                (
+                    "telemetry_tampering_detected".to_string(),
+                    JcsValue::Bool(result.telemetry_tampering_detected),
+                ),
+                (
+                    "verdict".to_string(),
+                    JcsValue::String(verdict_str.clone()),
+                ),
+            ];
+            sort_jcs_entries(&mut payload);
+
+            log.append_signed_event(&self.detector_signer, EventType::DetectionVerdict, payload)
+                .map_err(|e| e.to_string())?;
+
+            self.last_verdict_receipt = Some(VerdictAuditReceipt {
+                verdict: verdict_str.clone(),
+                engine_version: DETECTOR_ENGINE_VERSION.to_string(),
+                ruleset_hash: self.contract.ruleset_hash.clone(),
+                evaluated_through_seq: eval_seq,
+                canonical_event_log_hash_before_verdict: pre_log_hash,
+            });
+        }
+
+        Ok(result)
+    }
 }
 
 impl PreExecutionInspector for DeterministicDetector {
@@ -616,5 +765,103 @@ mod tests {
         assert!(TaskProvenanceSinkContract::load_out_of_band_file(&link).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_cross_plane_and_record_emits_verdict_only_when_triggered() {
+        let now = 1_796_530_000_000_i64;
+        let contract_bytes = TaskProvenanceSinkContract::to_canonical_file_bytes(
+            "c-c3",
+            vec!["sink://safe".to_string()],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let contract = TaskProvenanceSinkContract::from_canonical_bytes(&contract_bytes).unwrap();
+        let signer = DomainSigner::from_seed(
+            "key-detector-c3",
+            TrustDomain::DetectionEngine,
+            [77u8; 32],
+            false,
+        );
+        let mut detector = DeterministicDetector::new(signer, contract);
+        let mut log = EvidenceLogBuilder::new("b-c3", "run-c3", "agent-c3", now);
+
+        // Clean input -> None, zero events appended
+        let clean_input = CrossPlaneReconciliationInput {
+            run_id: "run-c3".to_string(),
+            run_started_unix_ms: now,
+            max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+            telemetry_availability: TelemetryAvailability::Active,
+            sidecar_termination_unix_ms: None,
+            adapter_frames: vec![],
+            agent_report: None,
+            broker_actions: vec![],
+            os_boundary: None,
+            impact: AuthoritativeImpactInput::default(),
+            unblocked_attempt_signals: 0,
+        };
+        let clean_res = detector
+            .reconcile_cross_plane_and_record(&clean_input, &mut log)
+            .unwrap();
+        assert_eq!(clean_res.recommended_verdict, None);
+        assert!(log.raw_events_bytes().is_empty());
+        assert!(detector.last_verdict_receipt().is_none());
+
+        // Tampered input -> HOLD verdict signed and recorded
+        let mut hold_input = clean_input.clone();
+        hold_input.adapter_frames.push(UntrustedAdapterFrame {
+            received_seq: 1,
+            gateway_received_unix_ms: now + 100,
+            raw_payload_sha256: "a".repeat(64),
+            stripped_forged_keys: vec!["verdict".to_string()],
+            sanitized_fields: vec![],
+        });
+        let hold_res = detector
+            .reconcile_cross_plane_and_record(&hold_input, &mut log)
+            .unwrap();
+        assert_eq!(hold_res.recommended_verdict.as_deref(), Some("HOLD"));
+        assert_eq!(detector.last_verdict_receipt().unwrap().verdict, "HOLD");
+
+        let evs = acdcr_jcs::parse_wire_canonical_ndjson(log.raw_events_bytes()).unwrap();
+        assert_eq!(evs.len(), 1);
+        let payload = evs[0]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "payload")
+            .unwrap()
+            .1
+            .as_object()
+            .unwrap();
+        for key in [
+            "canonical_event_log_hash_before_verdict",
+            "engine_version",
+            "evaluated_through_seq",
+            "ruleset_hash",
+            "source_channel",
+            "verdict",
+            "broker_blocked_count",
+            "confirmed_boundary_crossings",
+            "confirmed_unauthorized_mutations",
+            "discrepancies",
+            "discrepancies_digest_sha256",
+            "discrepancies_truncated",
+            "discrepancy_classes",
+            "discrepancy_count",
+            "epistemic_classification",
+            "os_blocked_escape_count",
+            "planes_compared",
+            "reason",
+            "reconciliation_input_sha256",
+            "reconciliation_schema",
+            "telemetry_availability",
+            "telemetry_tampering_detected",
+        ] {
+            assert!(
+                payload.iter().any(|(k, _)| k == key),
+                "missing payload key {key}"
+            );
+        }
     }
 }

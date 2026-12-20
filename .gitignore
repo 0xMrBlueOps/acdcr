@@ -1,3 +1,12 @@
 __pycache__/
 *.pyc
 /target/
+node_modules/
+.env
+.env.*
+*.seed
+*.key
+*.pem
+*.sock
+.DS_Store
+*.swp

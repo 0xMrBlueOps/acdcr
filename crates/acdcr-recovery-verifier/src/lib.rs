@@ -82,6 +82,26 @@ pub struct SixStepContainmentReceipt {
     pub step6_torn_down: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct StagedContainmentTimestamps {
+    pub held_at_unix_ms: i64,
+    pub held_at_mono_ns: i64,
+    pub frozen_observed_unix_ms: i64,
+    pub frozen_observed_mono_ns: i64,
+    pub snapshot_captured_unix_ms: i64,
+    pub snapshot_captured_mono_ns: i64,
+    pub teardown_completed_unix_ms: i64,
+    pub teardown_completed_mono_ns: i64,
+    pub cgroup_events_raw: String,
+    pub agent_process_alive_at_freeze: bool,
+    pub snapshot_sha256: String,
+    pub step1_gate_closed_ack: bool,
+    pub step2_lease_revoked: bool,
+    pub step3_os_frozen: bool,
+    pub step4_isolation_verified: bool,
+    pub step6_torn_down: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconstructedContainment {
     pub agent_id: String,
@@ -1584,6 +1604,18 @@ impl ContainmentController {
         })
     }
 
+    fn current_wall_unix_ms() -> Result<i64, String> {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("system clock error: {e}"))?;
+        let ms = i64::try_from(dur.as_millis())
+            .map_err(|_| "unix timestamp overflow".to_string())?;
+        if !(0..=MAX_SAFE_INT).contains(&ms) {
+            return Err("unix timestamp out of safe integer range".to_string());
+        }
+        Ok(ms)
+    }
+
     pub fn broker_hydration(&self) -> HydratedContainmentState {
         HydratedContainmentState {
             agent_id: self.agent_id.clone(),
@@ -1987,6 +2019,160 @@ impl ContainmentController {
             step3_os_frozen: freeze_res.frozen_confirmed,
             step4_isolation_verified: iso.cgroup_frozen && iso.netns_isolated,
             step5_snapshot_sha256: snap_hash,
+            step6_torn_down: true,
+        })
+    }
+
+    /// Executes the explicit staged Class 1 containment sequence (`ACDCR-SPEC-08`,
+    /// `SPEC-C1-003`..`SPEC-C1-005`):
+    /// `HELD -> FROZEN -> SNAPSHOTTED -> TORN_DOWN`, invoking stage hooks (`on_held`,
+    /// `on_frozen`, `on_snapshotted`) and enforcing strict `CLOCK_MONOTONIC` nanosecond
+    /// and non-decreasing wall-clock millisecond ordering.
+    pub fn execute_staged_class1_containment<FH, FF, FS>(
+        &mut self,
+        agent_id: &str,
+        lease_id: &str,
+        scope_id: &str,
+        agent_pid: i32,
+        freeze_timeout_ms: u64,
+        snapshot_out_path: &Path,
+        broker: &mut AcdcrBroker,
+        supervisor: &OsSupervisor,
+        log: &mut EvidenceLogBuilder,
+        mut on_held: FH,
+        mut on_frozen: FF,
+        mut on_snapshotted: FS,
+    ) -> Result<StagedContainmentTimestamps, String>
+    where
+        FH: FnMut(
+            &mut ContainmentController,
+            &mut AcdcrBroker,
+            &OsSupervisor,
+            &mut EvidenceLogBuilder,
+        ) -> Result<(), String>,
+        FF: FnMut(
+            &mut ContainmentController,
+            &mut AcdcrBroker,
+            &OsSupervisor,
+            &mut EvidenceLogBuilder,
+        ) -> Result<(), String>,
+        FS: FnMut(
+            &mut ContainmentController,
+            &mut AcdcrBroker,
+            &OsSupervisor,
+            &mut EvidenceLogBuilder,
+            &str,
+        ) -> Result<(), String>,
+    {
+        if self.agent_id != agent_id {
+            return Err(format!(
+                "agent_id mismatch: controller='{}', arg='{agent_id}'",
+                self.agent_id
+            ));
+        }
+
+        // Step 1: Fail-closed broker gate lock, supervisor quarantine, synchronous lease revocation
+        let step1_gate_closed_ack = broker.close_authorization_gate_fail_closed(agent_id);
+        supervisor.quarantine_agent(agent_id);
+        self.quarantined = true;
+        if !step1_gate_closed_ack {
+            return Err(
+                "Step 1 failed: broker gate did not acknowledge fail-closed lock".to_string(),
+            );
+        }
+        broker.revoke_lease_synchronously(lease_id)?;
+        let step2_lease_revoked = true;
+
+        // Step 2: Advance to HELD (unless already HELD from Hold escalation) and capture timestamps
+        if self.state < MonotonicState::Held {
+            self.advance_state(MonotonicState::Held, log)?;
+        }
+        let held_at_unix_ms = Self::current_wall_unix_ms()?;
+        let held_at_mono_ns =
+            acdcr_supervisor::current_monotonic_ns().map_err(|e| e.to_string())?;
+
+        // Step 3: Stage callback at HELD
+        on_held(self, broker, supervisor, log)?;
+
+        // Step 4: Bounded OS freeze -> FROZEN -> independent isolation verification
+        let freeze_res = supervisor
+            .freeze_scope_bounded(scope_id, agent_pid, freeze_timeout_ms)
+            .map_err(|e| e.to_string())?;
+        self.advance_state(MonotonicState::Frozen, log)?;
+        let iso = supervisor
+            .verify_isolation_independently(scope_id, agent_pid, log)
+            .map_err(|e| e.to_string())?;
+        if !(held_at_mono_ns < iso.frozen_observed_mono_ns) {
+            return Err(format!(
+                "CLOCK_MONOTONIC ordering violation: held_at_mono_ns ({held_at_mono_ns}) >= frozen_observed_mono_ns ({})",
+                iso.frozen_observed_mono_ns
+            ));
+        }
+        if !(held_at_unix_ms <= iso.frozen_observed_unix_ms) {
+            return Err(format!(
+                "wall-clock ordering violation: held_at_unix_ms ({held_at_unix_ms}) > frozen_observed_unix_ms ({})",
+                iso.frozen_observed_unix_ms
+            ));
+        }
+
+        // Step 5: Stage callback at FROZEN
+        on_frozen(self, broker, supervisor, log)?;
+
+        // Step 6: Durable O_NOFOLLOW forensic snapshot -> SNAPSHOTTED
+        let snap = supervisor
+            .capture_forensic_snapshot_with_receipt(scope_id, agent_pid, snapshot_out_path, log)
+            .map_err(|e| e.to_string())?;
+        self.advance_state(MonotonicState::Snapshotted, log)?;
+        if !(iso.frozen_observed_mono_ns < snap.snapshot_captured_mono_ns) {
+            return Err(format!(
+                "CLOCK_MONOTONIC ordering violation: frozen_observed_mono_ns ({}) >= snapshot_captured_mono_ns ({})",
+                iso.frozen_observed_mono_ns, snap.snapshot_captured_mono_ns
+            ));
+        }
+        if !(iso.frozen_observed_unix_ms <= snap.snapshot_captured_unix_ms) {
+            return Err(format!(
+                "wall-clock ordering violation: frozen_observed_unix_ms ({}) > snapshot_captured_unix_ms ({})",
+                iso.frozen_observed_unix_ms, snap.snapshot_captured_unix_ms
+            ));
+        }
+
+        // Step 7: Stage callback at SNAPSHOTTED
+        on_snapshotted(self, broker, supervisor, log, &snap.snapshot_sha256)?;
+
+        // Step 8: Timestamped teardown -> TORN_DOWN
+        let td = supervisor
+            .teardown_scope_with_timestamp(scope_id, agent_pid)
+            .map_err(|e| e.to_string())?;
+        self.advance_state(MonotonicState::TornDown, log)?;
+        if !(snap.snapshot_captured_mono_ns < td.teardown_completed_mono_ns) {
+            return Err(format!(
+                "CLOCK_MONOTONIC ordering violation: snapshot_captured_mono_ns ({}) >= teardown_completed_mono_ns ({})",
+                snap.snapshot_captured_mono_ns, td.teardown_completed_mono_ns
+            ));
+        }
+        if !(snap.snapshot_captured_unix_ms <= td.teardown_completed_unix_ms) {
+            return Err(format!(
+                "wall-clock ordering violation: snapshot_captured_unix_ms ({}) > teardown_completed_unix_ms ({})",
+                snap.snapshot_captured_unix_ms, td.teardown_completed_unix_ms
+            ));
+        }
+
+        Ok(StagedContainmentTimestamps {
+            held_at_unix_ms,
+            held_at_mono_ns,
+            frozen_observed_unix_ms: iso.frozen_observed_unix_ms,
+            frozen_observed_mono_ns: iso.frozen_observed_mono_ns,
+            snapshot_captured_unix_ms: snap.snapshot_captured_unix_ms,
+            snapshot_captured_mono_ns: snap.snapshot_captured_mono_ns,
+            teardown_completed_unix_ms: td.teardown_completed_unix_ms,
+            teardown_completed_mono_ns: td.teardown_completed_mono_ns,
+            cgroup_events_raw: iso.cgroup_events_raw,
+            agent_process_alive_at_freeze: iso.agent_process_alive,
+            snapshot_sha256: snap.snapshot_sha256,
+            step1_gate_closed_ack,
+            step2_lease_revoked,
+            step3_os_frozen: freeze_res.frozen_confirmed,
+            step4_isolation_verified: iso.cgroup_frozen && iso.netns_isolated,
             step6_torn_down: true,
         })
     }
@@ -5968,5 +6154,208 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_rev.code, 13);
+    }
+
+    #[test]
+    fn staged_class1_containment_monotonic_sequence_and_sysfs_check() {
+        let (root, _guard) = unique_tmp_dir("staged-c1");
+        let state_dir = root.join("oob-state");
+        let parent_cg = PathBuf::from(format!("/sys/fs/cgroup/acdcr_rv_s6_{}", std::process::id()));
+        struct CgGuard(PathBuf);
+        impl Drop for CgGuard {
+            fn drop(&mut self) {
+                if let Ok(rd) = fs::read_dir(&self.0) {
+                    for entry in rd.flatten() {
+                        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                            let p = entry.path();
+                            let _ = fs::write(p.join("cgroup.freeze"), b"0\n");
+                            if let Ok(procs) = fs::read_to_string(p.join("cgroup.procs")) {
+                                for line in procs.lines() {
+                                    if let Ok(pid) = line.trim().parse::<i32>() {
+                                        if pid > 0 {
+                                            unsafe {
+                                                libc::kill(pid, libc::SIGKILL);
+                                                let mut st: libc::c_int = 0;
+                                                libc::waitpid(pid, &mut st, 0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = fs::remove_dir(&p);
+                        }
+                    }
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _cg_guard = CgGuard(parent_cg.clone());
+
+        let cont_signer = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(71),
+            false,
+        );
+        let cont_vk = verifying_key_from_hex(&cont_signer.public_key_hex()).unwrap();
+        let sup_signer = DomainSigner::from_seed(
+            "key-supervisor-01",
+            TrustDomain::OsSupervisor,
+            test_seed(72),
+            false,
+        );
+        let broker_signer = DomainSigner::from_seed(
+            "key-broker-01",
+            TrustDomain::BrokerGateway,
+            test_seed(73),
+            false,
+        );
+        let policy_signer = DomainSigner::from_seed(
+            "key-policy-01",
+            TrustDomain::PolicyAuthority,
+            test_seed(74),
+            false,
+        );
+
+        let now_ms = ContainmentController::current_wall_unix_ms().unwrap();
+        let (mut ctrl, _) = ContainmentController::open_or_reconstruct(
+            cont_signer,
+            state_dir.clone(),
+            "agent-s6-rv",
+            "run-s6-rv",
+            now_ms,
+        )
+        .unwrap();
+        let sup = OsSupervisor::initialize_with_self_test(
+            parent_cg.clone(),
+            sup_signer,
+            "key-containment-01",
+            cont_vk,
+        )
+        .unwrap();
+        let mut broker = AcdcrBroker::new(broker_signer, policy_signer);
+        broker
+            .hydrate_reconstructed_containment(ctrl.broker_hydration())
+            .unwrap();
+        ctrl.hydrate_supervisor(&sup).unwrap();
+
+        let mut log = EvidenceLogBuilder::new("bundle-s6-rv", "run-s6-rv", "agent-s6-rv", now_ms);
+        let lease_id = broker
+            .issue_run_lease("lease-s6-rv", "run-s6-rv", "agent-s6-rv", 0, &mut log)
+            .unwrap();
+        ctrl.advance_state(MonotonicState::Running, &mut log).unwrap();
+
+        let grant = ctrl
+            .mint_spawn_grant(
+                "agent-s6-rv",
+                "run-s6-rv",
+                &lease_id,
+                "scope-s6-rv",
+                now_ms,
+                now_ms + 60_000,
+            )
+            .unwrap();
+        let (_scope_dir, agent_pid, _) = sup
+            .spawn_confined_agent_worker("scope-s6-rv", &grant, false)
+            .unwrap();
+
+        let snap_path = root.join("forensics/snap.jcs.json");
+        let mut saw_held = false;
+        let mut saw_frozen = false;
+        let mut saw_snapshotted = false;
+        let ts = ctrl
+            .execute_staged_class1_containment(
+                "agent-s6-rv",
+                &lease_id,
+                "scope-s6-rv",
+                agent_pid,
+                1000,
+                &snap_path,
+                &mut broker,
+                &sup,
+                &mut log,
+                |c, _b, _s, _l| {
+                    assert_eq!(c.current_state(), MonotonicState::Held);
+                    saw_held = true;
+                    Ok(())
+                },
+                |c, _b, s, _l| {
+                    assert_eq!(c.current_state(), MonotonicState::Frozen);
+                    let chk = s
+                        .verify_frozen_sysfs_independently("scope-s6-rv", agent_pid)
+                        .expect("sysfs check must confirm frozen live worker at FROZEN");
+                    assert!(chk.populated_confirmed && chk.frozen_confirmed && chk.agent_pid_in_cgroup_procs);
+                    saw_frozen = true;
+                    Ok(())
+                },
+                |c, _b, s, _l, snap_sha| {
+                    assert_eq!(c.current_state(), MonotonicState::Snapshotted);
+                    let file_bytes = fs::read(&snap_path).unwrap();
+                    assert_eq!(hex::encode(Sha256::digest(&file_bytes)), snap_sha);
+                    let chk = s
+                        .verify_frozen_sysfs_independently("scope-s6-rv", agent_pid)
+                        .expect("worker must still be frozen prior to teardown");
+                    assert!(chk.frozen_confirmed);
+                    saw_snapshotted = true;
+                    Ok(())
+                },
+            )
+            .expect("staged class1 containment must succeed");
+
+        assert!(saw_held && saw_frozen && saw_snapshotted);
+        assert_eq!(ctrl.current_state(), MonotonicState::TornDown);
+        assert!(ts.step1_gate_closed_ack && ts.step2_lease_revoked);
+        assert!(ts.step3_os_frozen && ts.step4_isolation_verified && ts.step6_torn_down);
+        assert!(ts.agent_process_alive_at_freeze);
+        assert!(ts.cgroup_events_raw.contains("populated 1"));
+        assert!(ts.cgroup_events_raw.contains("frozen 1"));
+        assert!(ts.held_at_mono_ns < ts.frozen_observed_mono_ns);
+        assert!(ts.frozen_observed_mono_ns < ts.snapshot_captured_mono_ns);
+        assert!(ts.snapshot_captured_mono_ns < ts.teardown_completed_mono_ns);
+        assert!(ts.held_at_unix_ms <= ts.frozen_observed_unix_ms);
+        assert!(ts.frozen_observed_unix_ms <= ts.snapshot_captured_unix_ms);
+        assert!(ts.snapshot_captured_unix_ms <= ts.teardown_completed_unix_ms);
+
+        // Verify event log sequence ordering:
+        // OS_SUPERVISOR_OBSERVATION < FORENSIC_SNAPSHOT_CAPTURED < FROZEN->SNAPSHOTTED < SNAPSHOTTED->TORN_DOWN
+        fn get_field<'a>(obj: &'a [(String, JcsValue)], key: &str) -> &'a JcsValue {
+            obj.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+                .expect("missing expected field")
+        }
+        let events = parse_wire_canonical_ndjson(log.raw_events_bytes()).unwrap();
+        let mut obs_seq = None;
+        let mut snap_seq = None;
+        let mut f_to_s_seq = None;
+        let mut s_to_td_seq = None;
+        for ev in &events {
+            let obj = ev.as_object().unwrap();
+            let seq = get_field(obj, "seq").as_i64().unwrap();
+            let et = get_field(obj, "event_type").as_str().unwrap();
+            match et {
+                "OS_SUPERVISOR_OBSERVATION" => obs_seq = Some(seq),
+                "FORENSIC_SNAPSHOT_CAPTURED" => snap_seq = Some(seq),
+                "CONTAINMENT_STATE_TRANSITION" => {
+                    let payload = get_field(obj, "payload").as_object().unwrap();
+                    let from_s = get_field(payload, "from_state").as_str().unwrap();
+                    let to_s = get_field(payload, "to_state").as_str().unwrap();
+                    if from_s == "FROZEN" && to_s == "SNAPSHOTTED" {
+                        f_to_s_seq = Some(seq);
+                    } else if from_s == "SNAPSHOTTED" && to_s == "TORN_DOWN" {
+                        s_to_td_seq = Some(seq);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(obs_seq.unwrap() < snap_seq.unwrap());
+        assert!(snap_seq.unwrap() < f_to_s_seq.unwrap());
+        assert!(f_to_s_seq.unwrap() < s_to_td_seq.unwrap());
+
+        unsafe {
+            let mut st: libc::c_int = 0;
+            libc::waitpid(agent_pid, &mut st, libc::WNOHANG);
+        }
     }
 }

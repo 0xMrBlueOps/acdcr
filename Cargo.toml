@@ -11,6 +11,7 @@ members = [
     "crates/acdcr-supervisor",
     "crates/acdcr-detector",
     "crates/acdcr-recovery-verifier",
+    "crates/acdcr-cli",
 ]
 
 [workspace.package]

@@ -15,6 +15,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "acdcr-cli"
+version = "0.1.0-draft"
+dependencies = [
+ "acdcr-broker",
+ "acdcr-custody",
+ "acdcr-detector",
+ "acdcr-evidence",
+ "acdcr-jcs",
+ "acdcr-recovery-verifier",
+ "acdcr-supervisor",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "acdcr-custody"
 version = "0.1.0-draft"
 dependencies = [

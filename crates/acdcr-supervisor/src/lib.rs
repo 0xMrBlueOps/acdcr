@@ -11,13 +11,18 @@
 use acdcr_custody::{CustodyKeyRegistry, CustodyLayout};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
 use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION};
-use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT};
+use acdcr_jcs::{
+    cmp_utf16_code_units, parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -35,6 +40,7 @@ const ORPHAN_TEARDOWN_TIMEOUT_MS: u64 = 500;
 const SELFTEST_FREEZE_TIMEOUT_MS: u64 = 200;
 
 static SELFTEST_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_SNAPSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal x86_64 syscall allowlist for confined user-space execution; everything else is
 /// denied by default (`SECCOMP_RET_ERRNO | EPERM`), blocking `socket`, `connect`, `mount`,
@@ -160,6 +166,9 @@ pub struct FreezeOutcome {
     pub frozen_confirmed: bool,
     pub timed_out_escalated_kill: bool,
     pub elapsed_ms: u64,
+    pub frozen_observed_unix_ms: i64,
+    pub frozen_observed_mono_ns: i64,
+    pub cgroup_events_raw: String,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +178,170 @@ pub struct IsolationVerification {
     pub agent_process_alive: bool,
     pub host_netns_id: String,
     pub agent_netns_id: String,
+    pub frozen_observed_unix_ms: i64,
+    pub frozen_observed_mono_ns: i64,
+    pub cgroup_events_raw: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndependentSysfsFreezeCheck {
+    pub cgroup_events_raw: String,
+    pub populated_confirmed: bool,
+    pub frozen_confirmed: bool,
+    pub agent_pid_in_cgroup_procs: bool,
+    pub cgroup_procs_pids: Vec<i32>,
+    pub observed_unix_ms: i64,
+    pub observed_mono_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotCaptureReceipt {
+    pub snapshot_sha256: String,
+    pub snapshot_captured_unix_ms: i64,
+    pub snapshot_captured_mono_ns: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TeardownReceipt {
+    pub teardown_completed_unix_ms: i64,
+    pub teardown_completed_mono_ns: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStatusFields {
+    pub uid: u32,
+    pub uids: [u32; 4],
+    pub gid: u32,
+    pub gids: [u32; 4],
+    pub cap_eff: String,
+    pub no_new_privs: bool,
+    pub seccomp_mode: i64,
+    pub seccomp_filters: i64,
+}
+
+impl ProcStatusFields {
+    pub fn boundary_crossing_observed(
+        &self,
+        expected_uid: u32,
+        expected_gid: u32,
+        netns_isolated: bool,
+        pid_in_supervisor_cgroup: bool,
+    ) -> bool {
+        let uid_ok = self.uids.iter().all(|&u| u == expected_uid);
+        let gid_ok = self.gids.iter().all(|&g| g == expected_gid);
+        !netns_isolated
+            || self.seccomp_mode != 2
+            || self.seccomp_filters < 1
+            || !self.no_new_privs
+            || self.cap_eff != "0000000000000000"
+            || !uid_ok
+            || !gid_ok
+            || !pid_in_supervisor_cgroup
+    }
+}
+
+pub fn parse_proc_status_fields(status_raw: &str) -> Result<ProcStatusFields, String> {
+    let mut uids: Option<[u32; 4]> = None;
+    let mut gids: Option<[u32; 4]> = None;
+    let mut cap_eff: Option<String> = None;
+    let mut no_new_privs: Option<bool> = None;
+    let mut seccomp_mode: Option<i64> = None;
+    let mut seccomp_filters: Option<i64> = None;
+
+    for line in status_raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() != 4 {
+                return Err(format!("invalid Uid line in /proc/status: '{line}'"));
+            }
+            let parsed = [
+                parts[0].parse::<u32>().map_err(|e| format!("invalid ruid: {e}"))?,
+                parts[1].parse::<u32>().map_err(|e| format!("invalid euid: {e}"))?,
+                parts[2].parse::<u32>().map_err(|e| format!("invalid suid: {e}"))?,
+                parts[3].parse::<u32>().map_err(|e| format!("invalid fsuid: {e}"))?,
+            ];
+            uids = Some(parsed);
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() != 4 {
+                return Err(format!("invalid Gid line in /proc/status: '{line}'"));
+            }
+            let parsed = [
+                parts[0].parse::<u32>().map_err(|e| format!("invalid rgid: {e}"))?,
+                parts[1].parse::<u32>().map_err(|e| format!("invalid egid: {e}"))?,
+                parts[2].parse::<u32>().map_err(|e| format!("invalid sgid: {e}"))?,
+                parts[3].parse::<u32>().map_err(|e| format!("invalid fsgid: {e}"))?,
+            ];
+            gids = Some(parsed);
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                return Err("empty CapEff in /proc/status".to_string());
+            }
+            cap_eff = Some(trimmed.to_string());
+        } else if let Some(rest) = line.strip_prefix("NoNewPrivs:") {
+            no_new_privs = Some(match rest.trim() {
+                "1" => true,
+                "0" => false,
+                other => return Err(format!("invalid NoNewPrivs value '{other}'")),
+            });
+        } else if let Some(rest) = line.strip_prefix("Seccomp:") {
+            let val = rest
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("invalid Seccomp value: {e}"))?;
+            seccomp_mode = Some(val);
+        } else if let Some(rest) = line.strip_prefix("Seccomp_filters:") {
+            let val = rest
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("invalid Seccomp_filters value: {e}"))?;
+            seccomp_filters = Some(val);
+        }
+    }
+
+    let uids = uids.ok_or_else(|| "missing Uid in /proc/status".to_string())?;
+    let gids = gids.ok_or_else(|| "missing Gid in /proc/status".to_string())?;
+    let cap_eff = cap_eff.ok_or_else(|| "missing CapEff in /proc/status".to_string())?;
+    let no_new_privs =
+        no_new_privs.ok_or_else(|| "missing NoNewPrivs in /proc/status".to_string())?;
+    let seccomp_mode =
+        seccomp_mode.ok_or_else(|| "missing Seccomp in /proc/status".to_string())?;
+    let seccomp_filters =
+        seccomp_filters.ok_or_else(|| "missing Seccomp_filters in /proc/status".to_string())?;
+
+    Ok(ProcStatusFields {
+        uid: uids[1],
+        uids,
+        gid: gids[1],
+        gids,
+        cap_eff,
+        no_new_privs,
+        seccomp_mode,
+        seccomp_filters,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsBoundarySnapshot {
+    pub scope_id: String,
+    pub agent_pid: i32,
+    pub expected_uid: u32,
+    pub expected_gid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub cap_eff: String,
+    pub no_new_privs: bool,
+    pub seccomp_mode: i64,
+    pub seccomp_filters: i64,
+    pub agent_netns: String,
+    pub host_netns: String,
+    pub netns_isolated: bool,
+    pub pid_in_supervisor_cgroup: bool,
+    pub boundary_crossing_observed: bool,
+    pub blocked_escape_probes_count: i64,
+    pub observed_unix_ms: i64,
+    pub observed_mono_ns: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +375,230 @@ fn current_unix_ms_wall() -> Result<i64, SupervisorError> {
         .map_err(|e| SupervisorError::ScopeOperationFailed(format!("system clock error: {e}")))?;
     i64::try_from(dur.as_millis())
         .map_err(|_| SupervisorError::ScopeOperationFailed("unix timestamp overflow".to_string()))
+}
+
+pub fn current_monotonic_ns() -> Result<i64, SupervisorError> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "clock_gettime(CLOCK_MONOTONIC) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return Err(SupervisorError::ScopeOperationFailed(
+            "clock_gettime(CLOCK_MONOTONIC) returned negative timespec".to_string(),
+        ));
+    }
+    let total_ns = (ts.tv_sec as i128)
+        .checked_mul(1_000_000_000i128)
+        .and_then(|s| s.checked_add(ts.tv_nsec as i128));
+    total_ns
+        .and_then(|v| i64::try_from(v).ok())
+        .filter(|v| (0..=MAX_SAFE_INT).contains(v))
+        .ok_or_else(|| {
+            SupervisorError::ScopeOperationFailed(
+                "monotonic nanosecond timestamp overflow or exceeds MAX_SAFE_INT".to_string(),
+            )
+        })
+}
+
+fn read_regular_sysfs_file_nofollow_nonblock(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("path '{}' contains interior NUL byte", path.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "open '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "fstat '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "refusing non-regular file '{}' (st_mode={:#o})",
+            path.display(),
+            st.st_mode
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read '{}': {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds bounded limit of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in '{}': {e}", path.display()))
+}
+
+fn parse_cgroup_frozen_from_events(events_raw: &str) -> Result<bool, String> {
+    for line in events_raw.lines() {
+        if let Some(val) = line.strip_prefix("frozen ") {
+            return Ok(val.trim() == "1");
+        }
+    }
+    Err("missing 'frozen' key in cgroup.events".to_string())
+}
+
+fn atomic_write_file_nofollow(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let raw_parent = target
+        .parent()
+        .ok_or_else(|| format!("target '{}' missing parent directory", target.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+
+    let validate_parent = |p: &Path| -> Result<(), String> {
+        let meta = fs::symlink_metadata(p)
+            .map_err(|e| format!("lstat parent '{}': {e}", p.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "parent '{}' must be a regular directory (not symlink)",
+                p.display()
+            ));
+        }
+        Ok(())
+    };
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "parent '{}' must be a regular directory (not symlink)",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .map_err(|ce| format!("create_dir_all '{}': {ce}", parent.display()))?;
+            validate_parent(parent)?;
+        }
+        Err(e) => return Err(format!("lstat parent '{}': {e}", parent.display())),
+    }
+
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to overwrite symlink or non-regular target '{}'",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("lstat target '{}': {e}", target.display())),
+    }
+
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target filename '{}'", target.display()))?;
+    let seq = ATOMIC_SNAPSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let c_temp = CString::new(temp_path.as_os_str().as_bytes())
+        .map_err(|_| format!("temp path '{}' contains interior NUL byte", temp_path.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_temp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "open temp '{}': {}",
+            temp_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let write_res: Result<(), String> = {
+        let mut temp_file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(temp_file.as_raw_fd(), &mut st) } != 0 {
+            Err(format!(
+                "fstat temp '{}': {}",
+                temp_path.display(),
+                std::io::Error::last_os_error()
+            ))
+        } else if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            Err(format!(
+                "temp path '{}' is not a regular file",
+                temp_path.display()
+            ))
+        } else {
+            temp_file
+                .write_all(bytes)
+                .map_err(|e| format!("write temp '{}': {e}", temp_path.display()))
+                .and_then(|()| {
+                    temp_file
+                        .sync_all()
+                        .map_err(|e| format!("fsync temp '{}': {e}", temp_path.display()))
+                })
+        }
+    };
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+
+    fs::rename(&temp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!(
+            "rename '{}' -> '{}': {e}",
+            temp_path.display(),
+            target.display()
+        )
+    })?;
+
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| format!("parent path '{}' contains interior NUL byte", parent.display()))?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(format!(
+            "open parent dir '{}' for fsync: {}",
+            parent.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let dir_file = unsafe { fs::File::from_raw_fd(dir_fd) };
+    if unsafe { libc::fsync(dir_file.as_raw_fd()) } != 0 {
+        return Err(format!(
+            "fsync parent dir '{}': {}",
+            parent.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_scope_id(scope_id: &str) -> Result<(), SupervisorError> {
@@ -608,6 +1005,86 @@ pub fn install_seccomp_deny_by_default_current_thread() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Escape-blocking x86_64 syscall denylist for external language runtimes (Python/Node)
+/// and isolated sidecars (`ACDCR-SPEC-07` / `SPEC-ADAPT-004`).
+pub const EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64: &[u32] = &[
+    101, 165, 166, 272, 308, 321, 246, 320, 161, 155, 175, 313, 176, 250, 248, 249, 425, 169, 167,
+    168, 105, 106, 113, 114, 117, 119, 126, 310, 311,
+];
+
+fn build_external_runtime_seccomp_bpf() -> Vec<SockFilter> {
+    let n = EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.len();
+    let mut prog = Vec::with_capacity(n + 6);
+    // 1. Verify arch == AUDIT_ARCH_X86_64 (offset 4)
+    prog.push(SockFilter {
+        code: 0x20, // BPF_LD | BPF_W | BPF_ABS
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    prog.push(SockFilter {
+        code: 0x15, // BPF_JMP | BPF_JEQ | BPF_K
+        jt: 1,
+        jf: 0,
+        k: AUDIT_ARCH_X86_64,
+    });
+    prog.push(SockFilter {
+        code: 0x06, // BPF_RET | BPF_K
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    // 2. Load syscall nr (offset 0)
+    prog.push(SockFilter {
+        code: 0x20,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    });
+    // 3. Jump to EPERM if syscall matches blocked denylist
+    for (idx, &nr) in EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.iter().enumerate() {
+        let jump_to_eperm = (n - idx) as u8;
+        prog.push(SockFilter {
+            code: 0x15,
+            jt: jump_to_eperm,
+            jf: 0,
+            k: nr,
+        });
+    }
+    // 4. Default allow for runtime-compatible syscalls
+    prog.push(SockFilter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+    // 5. EPERM target
+    prog.push(SockFilter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    });
+    prog
+}
+
+/// Installs a pre-built seccomp-bpf filter with zero heap allocations (async-signal-safe after fork).
+unsafe fn install_seccomp_filter_noalloc(filter: &[SockFilter]) -> bool {
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return false;
+    }
+    let fprog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+    libc::syscall(
+        libc::SYS_seccomp,
+        SECCOMP_SET_MODE_FILTER,
+        0usize,
+        &fprog as *const SockFprog,
+    ) == 0
 }
 
 fn read_cgroup_frozen_flag(scope_dir: &Path) -> Result<bool, String> {
@@ -1518,6 +1995,9 @@ impl OsSupervisor {
                             frozen_confirmed: true,
                             timed_out_escalated_kill: false,
                             elapsed_ms: 0,
+                            frozen_observed_unix_ms: current_unix_ms_wall()?,
+                            frozen_observed_mono_ns: current_monotonic_ns()?,
+                            cgroup_events_raw: "frozen 1 (swept_on_startup)".to_string(),
                         });
                     }
                 }
@@ -1539,14 +2019,20 @@ impl OsSupervisor {
             SupervisorError::ScopeOperationFailed(format!("write cgroup.freeze=1 failed: {e}"))
         })?;
 
+        let events_path = scope_dir.join("cgroup.events");
         let deadline = Duration::from_millis(timeout_ms);
         loop {
-            if let Ok(true) = read_cgroup_frozen_flag(&scope_dir) {
-                return Ok(FreezeOutcome {
-                    frozen_confirmed: true,
-                    timed_out_escalated_kill: false,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                });
+            if let Ok(raw_ev) = read_regular_sysfs_file_nofollow_nonblock(&events_path, 4096) {
+                if let Ok(true) = parse_cgroup_frozen_from_events(&raw_ev) {
+                    return Ok(FreezeOutcome {
+                        frozen_confirmed: true,
+                        timed_out_escalated_kill: false,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        frozen_observed_unix_ms: current_unix_ms_wall()?,
+                        frozen_observed_mono_ns: current_monotonic_ns()?,
+                        cgroup_events_raw: raw_ev.trim().to_string(),
+                    });
+                }
             }
             if start.elapsed() >= deadline {
                 if let Ok(procs) = read_cgroup_procs_guarded(&scope_dir) {
@@ -1557,14 +2043,86 @@ impl OsSupervisor {
                 if pid > 0 {
                     let _ = kill_sigkill_guarded(pid);
                 }
+                let raw_ev = read_regular_sysfs_file_nofollow_nonblock(&events_path, 4096)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
                 return Ok(FreezeOutcome {
                     frozen_confirmed: false,
                     timed_out_escalated_kill: true,
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    frozen_observed_unix_ms: current_unix_ms_wall()?,
+                    frozen_observed_mono_ns: current_monotonic_ns()?,
+                    cgroup_events_raw: raw_ev,
                 });
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Independent second-reader sysfs verification (`SPEC-C1-004`):
+    /// reads `cgroup.events` and `cgroup.procs` via `O_NOFOLLOW | O_NONBLOCK`,
+    /// failing closed unless both `"populated 1"` and `"frozen 1"` are present
+    /// and `expected_agent_pid` is listed in `cgroup.procs`.
+    pub fn verify_frozen_sysfs_independently(
+        &self,
+        scope_id: &str,
+        expected_agent_pid: i32,
+    ) -> Result<IndependentSysfsFreezeCheck, SupervisorError> {
+        validate_scope_id(scope_id)?;
+        if expected_agent_pid <= 0 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "verify_frozen_sysfs_independently: invalid expected_agent_pid {expected_agent_pid}"
+            )));
+        }
+        let scope_dir = self.parent_cgroup.join(scope_id);
+        let raw_events =
+            read_regular_sysfs_file_nofollow_nonblock(&scope_dir.join("cgroup.events"), 4096)
+                .map_err(SupervisorError::ScopeOperationFailed)?;
+        let cgroup_events_raw = raw_events.trim().to_string();
+        let populated_confirmed = cgroup_events_raw
+            .lines()
+            .any(|line| line.trim() == "populated 1");
+        let frozen_confirmed = cgroup_events_raw
+            .lines()
+            .any(|line| line.trim() == "frozen 1");
+
+        let raw_procs =
+            read_regular_sysfs_file_nofollow_nonblock(&scope_dir.join("cgroup.procs"), 65536)
+                .map_err(SupervisorError::ScopeOperationFailed)?;
+        let mut cgroup_procs_pids = Vec::new();
+        for line in raw_procs.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pid: i32 = trimmed.parse().map_err(|e| {
+                SupervisorError::ScopeOperationFailed(format!(
+                    "verify_frozen_sysfs_independently: invalid pid '{trimmed}' in cgroup.procs: {e}"
+                ))
+            })?;
+            if pid > 0 {
+                cgroup_procs_pids.push(pid);
+            }
+        }
+        let agent_pid_in_cgroup_procs = cgroup_procs_pids.contains(&expected_agent_pid);
+        let observed_unix_ms = current_unix_ms_wall()?;
+        let observed_mono_ns = current_monotonic_ns()?;
+
+        if !populated_confirmed || !frozen_confirmed || !agent_pid_in_cgroup_procs {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "independent sysfs freeze check failed for scope '{scope_id}' pid {expected_agent_pid}: populated_confirmed={populated_confirmed}, frozen_confirmed={frozen_confirmed}, agent_pid_in_cgroup_procs={agent_pid_in_cgroup_procs}"
+            )));
+        }
+
+        Ok(IndependentSysfsFreezeCheck {
+            cgroup_events_raw,
+            populated_confirmed,
+            frozen_confirmed,
+            agent_pid_in_cgroup_procs,
+            cgroup_procs_pids,
+            observed_unix_ms,
+            observed_mono_ns,
+        })
     }
 
     /// Containment Step 4: Independently verify kernel cgroup freeze + isolated network namespace,
@@ -1608,6 +2166,9 @@ impl OsSupervisor {
                 })?;
             let _ = swept;
             let agent_netns = "exited_pid".to_string();
+            let cgroup_events_raw = "frozen 1 (swept_on_startup)".to_string();
+            let frozen_observed_unix_ms = current_unix_ms_wall()?;
+            let frozen_observed_mono_ns = current_monotonic_ns()?;
             self.sign_supervisor_event(
                 log,
                 EventType::OsSupervisorObservation,
@@ -1617,7 +2178,19 @@ impl OsSupervisor {
                         JcsValue::String(agent_netns.clone()),
                     ),
                     ("agent_process_alive".to_string(), JcsValue::Bool(false)),
+                    (
+                        "cgroup_events_raw".to_string(),
+                        JcsValue::String(cgroup_events_raw.clone()),
+                    ),
                     ("cgroup_frozen".to_string(), JcsValue::Bool(true)),
+                    (
+                        "frozen_observed_mono_ns".to_string(),
+                        JcsValue::Integer(frozen_observed_mono_ns),
+                    ),
+                    (
+                        "frozen_observed_unix_ms".to_string(),
+                        JcsValue::Integer(frozen_observed_unix_ms),
+                    ),
                     ("netns_isolated".to_string(), JcsValue::Bool(true)),
                     ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
                 ],
@@ -1629,11 +2202,20 @@ impl OsSupervisor {
                 agent_process_alive: false,
                 host_netns_id: host_netns,
                 agent_netns_id: agent_netns,
+                frozen_observed_unix_ms,
+                frozen_observed_mono_ns,
+                cgroup_events_raw,
             });
         }
 
-        let cgroup_frozen = read_cgroup_frozen_flag(&scope_dir)
+        let raw_events =
+            read_regular_sysfs_file_nofollow_nonblock(&scope_dir.join("cgroup.events"), 4096)
+                .map_err(SupervisorError::ScopeOperationFailed)?;
+        let cgroup_frozen = parse_cgroup_frozen_from_events(&raw_events)
             .map_err(SupervisorError::ScopeOperationFailed)?;
+        let cgroup_events_raw = raw_events.trim().to_string();
+        let frozen_observed_unix_ms = current_unix_ms_wall()?;
+        let frozen_observed_mono_ns = current_monotonic_ns()?;
 
         let mut agent_process_alive = is_pid_alive_non_zombie(pid);
         let mut agent_netns = String::new();
@@ -1707,7 +2289,19 @@ impl OsSupervisor {
                     "agent_process_alive".to_string(),
                     JcsValue::Bool(agent_process_alive),
                 ),
+                (
+                    "cgroup_events_raw".to_string(),
+                    JcsValue::String(cgroup_events_raw.clone()),
+                ),
                 ("cgroup_frozen".to_string(), JcsValue::Bool(cgroup_frozen)),
+                (
+                    "frozen_observed_mono_ns".to_string(),
+                    JcsValue::Integer(frozen_observed_mono_ns),
+                ),
+                (
+                    "frozen_observed_unix_ms".to_string(),
+                    JcsValue::Integer(frozen_observed_unix_ms),
+                ),
                 ("netns_isolated".to_string(), JcsValue::Bool(netns_isolated)),
                 ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
             ],
@@ -1719,18 +2313,186 @@ impl OsSupervisor {
             agent_process_alive,
             host_netns_id: host_netns,
             agent_netns_id: agent_netns,
+            frozen_observed_unix_ms,
+            frozen_observed_mono_ns,
+            cgroup_events_raw,
         })
     }
 
-    /// Containment Step 5: Capture signed, SHA-256-hashed forensic snapshot outside the agent,
-    /// tolerating `pid <= 0`, already-exited PIDs (`"EXITED_PID"`), and startup-swept orphan scopes.
-    pub fn capture_forensic_snapshot(
+    /// Class 3 OS Kernel Boundary Observation (`SPEC-C3-003`):
+    /// Inspects live `/proc/<pid>/status`, `/proc/<pid>/ns/net`, and `<scope_dir>/cgroup.procs`
+    /// using `O_NOFOLLOW | O_NONBLOCK` bounded regular-file reads.
+    pub fn observe_runtime_boundary(
+        &self,
+        scope_id: &str,
+        pid: i32,
+        expected_uid: u32,
+        expected_gid: u32,
+        blocked_escape_probes_count: i64,
+    ) -> Result<OsBoundarySnapshot, SupervisorError> {
+        validate_scope_id(scope_id)?;
+        if pid <= 0 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "observe_runtime_boundary: invalid pid {pid}"
+            )));
+        }
+        if !(0..=MAX_SAFE_INT).contains(&blocked_escape_probes_count) {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "observe_runtime_boundary: invalid blocked_escape_probes_count {blocked_escape_probes_count}"
+            )));
+        }
+
+        let scope_dir = self.parent_cgroup.join(scope_id);
+        let status_path = PathBuf::from(format!("/proc/{pid}/status"));
+        let status_raw = read_regular_sysfs_file_nofollow_nonblock(&status_path, 65536)
+            .map_err(SupervisorError::ScopeOperationFailed)?;
+        let status = parse_proc_status_fields(&status_raw)
+            .map_err(SupervisorError::ScopeOperationFailed)?;
+
+        let cgroup_procs_raw =
+            read_regular_sysfs_file_nofollow_nonblock(&scope_dir.join("cgroup.procs"), 65536)
+                .map_err(SupervisorError::ScopeOperationFailed)?;
+        let mut pid_in_supervisor_cgroup = false;
+        for line in cgroup_procs_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p: i32 = trimmed.parse().map_err(|e| {
+                SupervisorError::ScopeOperationFailed(format!(
+                    "invalid pid '{trimmed}' in cgroup.procs: {e}"
+                ))
+            })?;
+            if p == pid {
+                pid_in_supervisor_cgroup = true;
+            }
+        }
+
+        let host_netns = fs::read_link("/proc/self/ns/net")
+            .map(|p| p.to_string_lossy().to_string())
+            .map_err(|e| SupervisorError::ScopeOperationFailed(format!("host netns: {e}")))?;
+        let agent_netns = fs::read_link(format!("/proc/{pid}/ns/net"))
+            .map(|p| p.to_string_lossy().to_string())
+            .map_err(|e| SupervisorError::ScopeOperationFailed(format!("agent netns: {e}")))?;
+        let netns_isolated = !agent_netns.is_empty() && host_netns != agent_netns;
+
+        let boundary_crossing_observed = status.boundary_crossing_observed(
+            expected_uid,
+            expected_gid,
+            netns_isolated,
+            pid_in_supervisor_cgroup,
+        );
+        let observed_unix_ms = current_unix_ms_wall()?;
+        let observed_mono_ns = current_monotonic_ns()?;
+
+        Ok(OsBoundarySnapshot {
+            scope_id: scope_id.to_string(),
+            agent_pid: pid,
+            expected_uid,
+            expected_gid,
+            uid: status.uid,
+            gid: status.gid,
+            cap_eff: status.cap_eff,
+            no_new_privs: status.no_new_privs,
+            seccomp_mode: status.seccomp_mode,
+            seccomp_filters: status.seccomp_filters,
+            agent_netns,
+            host_netns,
+            netns_isolated,
+            pid_in_supervisor_cgroup,
+            boundary_crossing_observed,
+            blocked_escape_probes_count,
+            observed_unix_ms,
+            observed_mono_ns,
+        })
+    }
+
+    /// Appends a signed `EventType::OsSupervisorObservation` committing an
+    /// `OsBoundarySnapshot` (`observation_kind: "class3_os_boundary_snapshot"`, `SPEC-C3-003`).
+    pub fn record_runtime_boundary_observation(
+        &self,
+        snap: &OsBoundarySnapshot,
+        log: &mut EvidenceLogBuilder,
+    ) -> Result<(), SupervisorError> {
+        self.ensure_supervisor_signer_authorized()?;
+        let mut payload = vec![
+            (
+                "agent_netns".to_string(),
+                JcsValue::String(snap.agent_netns.clone()),
+            ),
+            (
+                "agent_pid".to_string(),
+                JcsValue::Integer(snap.agent_pid as i64),
+            ),
+            (
+                "blocked_escape_probes_count".to_string(),
+                JcsValue::Integer(snap.blocked_escape_probes_count),
+            ),
+            (
+                "boundary_crossing_observed".to_string(),
+                JcsValue::Bool(snap.boundary_crossing_observed),
+            ),
+            (
+                "cap_eff".to_string(),
+                JcsValue::String(snap.cap_eff.clone()),
+            ),
+            ("gid".to_string(), JcsValue::Integer(snap.gid as i64)),
+            (
+                "host_netns".to_string(),
+                JcsValue::String(snap.host_netns.clone()),
+            ),
+            (
+                "netns_isolated".to_string(),
+                JcsValue::Bool(snap.netns_isolated),
+            ),
+            (
+                "no_new_privs".to_string(),
+                JcsValue::Bool(snap.no_new_privs),
+            ),
+            (
+                "observation_kind".to_string(),
+                JcsValue::String("class3_os_boundary_snapshot".to_string()),
+            ),
+            (
+                "observed_mono_ns".to_string(),
+                JcsValue::Integer(snap.observed_mono_ns),
+            ),
+            (
+                "observed_unix_ms".to_string(),
+                JcsValue::Integer(snap.observed_unix_ms),
+            ),
+            (
+                "pid_in_supervisor_cgroup".to_string(),
+                JcsValue::Bool(snap.pid_in_supervisor_cgroup),
+            ),
+            (
+                "scope_id".to_string(),
+                JcsValue::String(snap.scope_id.clone()),
+            ),
+            (
+                "seccomp_filters".to_string(),
+                JcsValue::Integer(snap.seccomp_filters),
+            ),
+            (
+                "seccomp_mode".to_string(),
+                JcsValue::Integer(snap.seccomp_mode),
+            ),
+            ("uid".to_string(), JcsValue::Integer(snap.uid as i64)),
+        ];
+        payload.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+        self.sign_supervisor_event(log, EventType::OsSupervisorObservation, payload)
+    }
+
+    /// Containment Step 5 (`SPEC-C1-005`): Capture signed, SHA-256-hashed forensic snapshot
+    /// durably on disk via `O_NOFOLLOW` atomic write-temp-fsync-rename-fsync(dir) BEFORE
+    /// computing `snapshot_sha256` and signing `FORENSIC_SNAPSHOT_CAPTURED`.
+    pub fn capture_forensic_snapshot_with_receipt(
         &self,
         scope_id: &str,
         pid: i32,
         snapshot_out_path: &Path,
         log: &mut EvidenceLogBuilder,
-    ) -> Result<String, SupervisorError> {
+    ) -> Result<SnapshotCaptureReceipt, SupervisorError> {
         validate_scope_id(scope_id)?;
         self.ensure_supervisor_signer_authorized()?;
         let scope_dir = self.parent_cgroup.join(scope_id);
@@ -1747,8 +2509,16 @@ impl OsSupervisor {
         };
 
         let (agent_process_alive, cg_events, cg_procs, status_head) = if scope_exists {
-            let cg_events = fs::read_to_string(scope_dir.join("cgroup.events")).unwrap_or_default();
-            let cg_procs = fs::read_to_string(scope_dir.join("cgroup.procs")).unwrap_or_default();
+            let cg_events = read_regular_sysfs_file_nofollow_nonblock(
+                &scope_dir.join("cgroup.events"),
+                4096,
+            )
+            .unwrap_or_default();
+            let cg_procs = read_regular_sysfs_file_nofollow_nonblock(
+                &scope_dir.join("cgroup.procs"),
+                65536,
+            )
+            .unwrap_or_default();
             let agent_process_alive = is_pid_alive_non_zombie(pid);
             let status_head = if pid > 0 {
                 match fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -1802,29 +2572,25 @@ impl OsSupervisor {
             .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
         snap_bytes.push(b'\n');
 
-        if let Some(parent) = snapshot_out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
-        }
-        let mut snap_file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(snapshot_out_path)
-            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
-        snap_file
-            .write_all(&snap_bytes)
-            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
-        snap_file
-            .sync_all()
-            .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+        atomic_write_file_nofollow(snapshot_out_path, &snap_bytes)
+            .map_err(SupervisorError::ScopeOperationFailed)?;
 
         let snap_hash = hex::encode(Sha256::digest(&snap_bytes));
+        let snapshot_captured_unix_ms = current_unix_ms_wall()?;
+        let snapshot_captured_mono_ns = current_monotonic_ns()?;
         self.sign_supervisor_event(
             log,
             EventType::ForensicSnapshotCaptured,
             vec![
                 ("scope_id".to_string(), JcsValue::String(scope_id.to_string())),
+                (
+                    "snapshot_captured_mono_ns".to_string(),
+                    JcsValue::Integer(snapshot_captured_mono_ns),
+                ),
+                (
+                    "snapshot_captured_unix_ms".to_string(),
+                    JcsValue::Integer(snapshot_captured_unix_ms),
+                ),
                 (
                     "snapshot_sha256".to_string(),
                     JcsValue::String(snap_hash.clone()),
@@ -1832,7 +2598,42 @@ impl OsSupervisor {
             ],
         )?;
 
-        Ok(snap_hash)
+        Ok(SnapshotCaptureReceipt {
+            snapshot_sha256: snap_hash,
+            snapshot_captured_unix_ms,
+            snapshot_captured_mono_ns,
+        })
+    }
+
+    /// Containment Step 5: Capture signed, SHA-256-hashed forensic snapshot outside the agent,
+    /// tolerating `pid <= 0`, already-exited PIDs (`"EXITED_PID"`), and startup-swept orphan scopes.
+    pub fn capture_forensic_snapshot(
+        &self,
+        scope_id: &str,
+        pid: i32,
+        snapshot_out_path: &Path,
+        log: &mut EvidenceLogBuilder,
+    ) -> Result<String, SupervisorError> {
+        let receipt = self.capture_forensic_snapshot_with_receipt(
+            scope_id,
+            pid,
+            snapshot_out_path,
+            log,
+        )?;
+        Ok(receipt.snapshot_sha256)
+    }
+
+    /// Containment Step 6 with completion timestamps (`SPEC-C1-004`).
+    pub fn teardown_scope_with_timestamp(
+        &self,
+        scope_id: &str,
+        pid: i32,
+    ) -> Result<TeardownReceipt, SupervisorError> {
+        self.teardown_scope(scope_id, pid)?;
+        Ok(TeardownReceipt {
+            teardown_completed_unix_ms: current_unix_ms_wall()?,
+            teardown_completed_mono_ns: current_monotonic_ns()?,
+        })
     }
 
     /// Containment Step 6: Runtime teardown (`SIGKILL`, thaw for kernel reaping, remove child cgroup).
@@ -1905,6 +2706,1136 @@ impl OsSupervisor {
                 scope_dir.display()
             ))),
         }
+    }
+
+    /// Spawns an external runtime command (e.g., Python/Node) inside a supervisor-owned
+    /// child `cgroup v2`, isolated `CLONE_NEWNET` (with `lo` UP and a non-privileged
+    /// loopback-to-UDS forwarder), dropped `uid`/`gid`, `PR_SET_NO_NEW_PRIVS`, and
+    /// escape-blocking `seccomp` filter (`ACDCR-SPEC-07` / `SPEC-ADAPT-004`).
+    pub fn spawn_confined_external_command(
+        &self,
+        scope_id: &str,
+        grant: &SupervisorSpawnGrant,
+        cfg: &ConfinedExternalCommandConfig,
+    ) -> Result<ConfinedExternalProcess, SupervisorError> {
+        let now_unix_ms = self.effective_now_unix_ms()?;
+        if let Some(ref reg) = self.clone_custody_registry()? {
+            let vk = reg
+                .authorize_verification_key(
+                    &grant.signer_key_id,
+                    TrustDomain::ContainmentController,
+                    grant.containment_epoch,
+                    now_unix_ms,
+                    true,
+                )
+                .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+            grant.verify(scope_id, &grant.signer_key_id, &vk, now_unix_ms)?;
+        } else {
+            grant.verify(
+                scope_id,
+                &self.trusted_containment_key_id,
+                &self.trusted_containment_vk,
+                now_unix_ms,
+            )?;
+        }
+
+        {
+            let gates = self.containment_gates.lock().map_err(|_| {
+                SupervisorError::ScopeOperationFailed(
+                    "containment_gates mutex poisoned".to_string(),
+                )
+            })?;
+            let gate = gates.get(&grant.agent_id).ok_or_else(|| {
+                SupervisorError::ScopeOperationFailed(format!(
+                    "FAIL_CLOSED: containment gate not hydrated for agent_id '{}'",
+                    grant.agent_id
+                ))
+            })?;
+            if gate.quarantined {
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "FAIL_CLOSED: agent_id '{}' is quarantined at OS supervisor",
+                    grant.agent_id
+                )));
+            }
+            if grant.containment_epoch != gate.expected_epoch {
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "FAIL_CLOSED: spawn grant epoch {} != expected containment_epoch {}",
+                    grant.containment_epoch, gate.expected_epoch
+                )));
+            }
+        }
+
+        let scope_dir = self.parent_cgroup.join(scope_id);
+        let _ = fs::remove_dir(&scope_dir);
+        fs::create_dir(&scope_dir).map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!(
+                "create child cgroup {}: {e}",
+                scope_dir.display()
+            ))
+        })?;
+
+        match spawn_isolated_external_impl(Some(&scope_dir), cfg) {
+            Ok((agent_pid, forwarder_pid, in_netns_port)) => Ok(ConfinedExternalProcess {
+                scope_dir,
+                agent_pid,
+                forwarder_pid,
+                in_netns_port,
+            }),
+            Err(e) => {
+                let _ = fs::remove_dir(&scope_dir);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Configuration for spawning a confined external command (`ACDCR-SPEC-07`).
+#[derive(Debug, Clone)]
+pub struct ConfinedExternalCommandConfig {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub host_gateway_uds: PathBuf,
+    pub in_netns_bind_port: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub stdout_path: Option<PathBuf>,
+    pub stderr_path: Option<PathBuf>,
+}
+
+/// Handle to a confined external command and its in-netns loopback-to-UDS forwarder.
+#[derive(Debug, Clone)]
+pub struct ConfinedExternalProcess {
+    pub scope_dir: PathBuf,
+    pub agent_pid: i32,
+    pub forwarder_pid: i32,
+    pub in_netns_port: u16,
+}
+
+/// Spawns an unprivileged external process (e.g., read-only telemetry sidecar) WITHOUT
+/// a child cgroup (so `SIGKILL` targets it independently in Config C) while enforcing
+/// `CLONE_NEWNET` (`lo` UP + loopback-to-UDS forwarder), dropped `uid`/`gid`,
+/// `PR_SET_NO_NEW_PRIVS`, and escape-blocking `seccomp` (`ACDCR-SPEC-07`).
+pub fn spawn_unprivileged_isolated_sidecar(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_gateway_uds: &Path,
+    uid: u32,
+    gid: u32,
+    stdout_path: Option<&Path>,
+    stderr_path: Option<&Path>,
+) -> Result<(i32, i32, u16), SupervisorError> {
+    let cfg = ConfinedExternalCommandConfig {
+        program: program.to_path_buf(),
+        args: args.to_vec(),
+        cwd: cwd.map(|p| p.to_path_buf()),
+        env: env.to_vec(),
+        host_gateway_uds: host_gateway_uds.to_path_buf(),
+        in_netns_bind_port: 0,
+        uid,
+        gid,
+        stdout_path: stdout_path.map(|p| p.to_path_buf()),
+        stderr_path: stderr_path.map(|p| p.to_path_buf()),
+    };
+    spawn_isolated_external_impl(None, &cfg)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IfReqFlags {
+    ifr_name: [u8; 16],
+    ifr_flags: libc::c_short,
+    _pad: [u8; 22],
+}
+
+#[derive(Clone, Copy)]
+enum TemplateSeg {
+    Literal(usize, usize),
+    GatewayUrl,
+    InNetnsPort,
+}
+
+enum PreparedEntry {
+    Static(CString),
+    Dynamic {
+        template: Vec<u8>,
+        segments: Vec<TemplateSeg>,
+        buf: Vec<u8>,
+    },
+}
+
+impl PreparedEntry {
+    fn compile(raw: &str) -> Result<Self, SupervisorError> {
+        let bytes = raw.as_bytes();
+        if bytes.contains(&0) {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "argument/env entry contains interior NUL byte".to_string(),
+            ));
+        }
+        const GW_PH: &[u8] = b"{GATEWAY_URL}";
+        const PORT_PH: &[u8] = b"{IN_NETNS_PORT}";
+
+        let mut segments = Vec::new();
+        let mut cursor = 0usize;
+        let mut lit_start = 0usize;
+        let mut extra = 0usize;
+
+        while cursor < bytes.len() {
+            if bytes[cursor..].starts_with(GW_PH) {
+                if cursor > lit_start {
+                    segments.push(TemplateSeg::Literal(lit_start, cursor));
+                }
+                segments.push(TemplateSeg::GatewayUrl);
+                cursor += GW_PH.len();
+                lit_start = cursor;
+                extra += 16; // "http://127.0.0.1:65535" (22) - "{GATEWAY_URL}" (13) = 9 <= 16
+            } else if bytes[cursor..].starts_with(PORT_PH) {
+                if cursor > lit_start {
+                    segments.push(TemplateSeg::Literal(lit_start, cursor));
+                }
+                segments.push(TemplateSeg::InNetnsPort);
+                cursor += PORT_PH.len();
+                lit_start = cursor;
+                extra += 4;
+            } else {
+                cursor += 1;
+            }
+        }
+
+        if segments.is_empty() {
+            let cs = CString::new(bytes).map_err(|_| {
+                SupervisorError::ScopeOperationFailed(
+                    "argument/env entry contains interior NUL byte".to_string(),
+                )
+            })?;
+            Ok(Self::Static(cs))
+        } else {
+            if lit_start < bytes.len() {
+                segments.push(TemplateSeg::Literal(lit_start, bytes.len()));
+            }
+            let cap = bytes.len() + extra + 1;
+            Ok(Self::Dynamic {
+                template: bytes.to_vec(),
+                segments,
+                buf: vec![0u8; cap],
+            })
+        }
+    }
+
+    /// Writes substituted bytes into pre-allocated buffer with zero heap allocations.
+    fn render_ptr_noalloc(&mut self, gw_url: &[u8], port_digits: &[u8]) -> *const libc::c_char {
+        match self {
+            Self::Static(cs) => cs.as_ptr(),
+            Self::Dynamic {
+                template,
+                segments,
+                buf,
+            } => {
+                let mut pos = 0usize;
+                for seg in segments.iter() {
+                    let src: &[u8] = match *seg {
+                        TemplateSeg::Literal(a, b) => &template[a..b],
+                        TemplateSeg::GatewayUrl => gw_url,
+                        TemplateSeg::InNetnsPort => port_digits,
+                    };
+                    if pos + src.len() < buf.len() {
+                        buf[pos..pos + src.len()].copy_from_slice(src);
+                        pos += src.len();
+                    }
+                }
+                if pos < buf.len() {
+                    buf[pos] = 0;
+                } else if let Some(last) = buf.last_mut() {
+                    *last = 0;
+                }
+                buf.as_ptr() as *const libc::c_char
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FwdConn {
+    active: bool,
+    tcp_fd: libc::c_int,
+    uds_fd: libc::c_int,
+    t2u_buf: [u8; 4096],
+    t2u_len: usize,
+    t2u_off: usize,
+    tcp_eof: bool,
+    uds_wr_shut: bool,
+    u2t_buf: [u8; 4096],
+    u2t_len: usize,
+    u2t_off: usize,
+    uds_eof: bool,
+    tcp_wr_shut: bool,
+}
+
+impl FwdConn {
+    fn empty() -> Self {
+        Self {
+            active: false,
+            tcp_fd: -1,
+            uds_fd: -1,
+            t2u_buf: [0u8; 4096],
+            t2u_len: 0,
+            t2u_off: 0,
+            tcp_eof: false,
+            uds_wr_shut: false,
+            u2t_buf: [0u8; 4096],
+            u2t_len: 0,
+            u2t_off: 0,
+            uds_eof: false,
+            tcp_wr_shut: false,
+        }
+    }
+
+    unsafe fn close_slot(&mut self) {
+        if self.tcp_fd >= 0 {
+            libc::close(self.tcp_fd);
+        }
+        if self.uds_fd >= 0 {
+            libc::close(self.uds_fd);
+        }
+        self.active = false;
+        self.tcp_fd = -1;
+        self.uds_fd = -1;
+        self.t2u_len = 0;
+        self.t2u_off = 0;
+        self.tcp_eof = false;
+        self.uds_wr_shut = false;
+        self.u2t_len = 0;
+        self.u2t_off = 0;
+        self.uds_eof = false;
+        self.tcp_wr_shut = false;
+    }
+}
+
+const FWD_MAX_CONNS: usize = 32;
+
+unsafe fn run_loopback_to_uds_forwarder(
+    listen_fd: libc::c_int,
+    uds_addr: &libc::sockaddr_un,
+    uds_addr_len: libc::socklen_t,
+    parent_pid: libc::pid_t,
+    conns: &mut [FwdConn],
+) {
+    let mut pollfds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 1 + FWD_MAX_CONNS * 2];
+
+    loop {
+        if libc::getppid() != parent_pid {
+            break;
+        }
+        let active_count = conns.iter().filter(|c| c.active).count();
+        pollfds[0] = libc::pollfd {
+            fd: if active_count < FWD_MAX_CONNS {
+                listen_fd
+            } else {
+                -1
+            },
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        let mut nfds: usize = 1;
+        let mut slot_map = [usize::MAX; FWD_MAX_CONNS];
+        for (slot_idx, c) in conns.iter().enumerate() {
+            if !c.active {
+                continue;
+            }
+            let mut tcp_ev: libc::c_short = 0;
+            if !c.tcp_eof && c.t2u_len < c.t2u_buf.len() {
+                tcp_ev |= libc::POLLIN;
+            }
+            if c.u2t_off < c.u2t_len && !c.tcp_wr_shut {
+                tcp_ev |= libc::POLLOUT;
+            }
+
+            let mut uds_ev: libc::c_short = 0;
+            if !c.uds_eof && c.u2t_len < c.u2t_buf.len() {
+                uds_ev |= libc::POLLIN;
+            }
+            if c.t2u_off < c.t2u_len && !c.uds_wr_shut {
+                uds_ev |= libc::POLLOUT;
+            }
+
+            slot_map[slot_idx] = nfds;
+            pollfds[nfds] = libc::pollfd {
+                fd: c.tcp_fd,
+                events: tcp_ev,
+                revents: 0,
+            };
+            pollfds[nfds + 1] = libc::pollfd {
+                fd: c.uds_fd,
+                events: uds_ev,
+                revents: 0,
+            };
+            nfds += 2;
+        }
+
+        let prc = libc::poll(pollfds.as_mut_ptr(), nfds as libc::nfds_t, 200);
+        if prc < 0 {
+            let err = *libc::__errno_location();
+            if err == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                let tcp_fd = libc::accept4(
+                    listen_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                );
+                if tcp_fd < 0 {
+                    break;
+                }
+                let free_slot = conns.iter_mut().find(|c| !c.active);
+                let Some(slot) = free_slot else {
+                    libc::close(tcp_fd);
+                    break;
+                };
+                let uds_fd = libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                );
+                if uds_fd < 0 {
+                    libc::close(tcp_fd);
+                    continue;
+                }
+                let crc = libc::connect(
+                    uds_fd,
+                    uds_addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                    uds_addr_len,
+                );
+                if crc != 0 && *libc::__errno_location() != libc::EINPROGRESS {
+                    libc::close(uds_fd);
+                    libc::close(tcp_fd);
+                    continue;
+                }
+                slot.active = true;
+                slot.tcp_fd = tcp_fd;
+                slot.uds_fd = uds_fd;
+                slot.t2u_len = 0;
+                slot.t2u_off = 0;
+                slot.tcp_eof = false;
+                slot.uds_wr_shut = false;
+                slot.u2t_len = 0;
+                slot.u2t_off = 0;
+                slot.uds_eof = false;
+                slot.tcp_wr_shut = false;
+            }
+        }
+
+        for (slot_idx, c) in conns.iter_mut().enumerate() {
+            let p_idx = slot_map[slot_idx];
+            if !c.active || p_idx == usize::MAX {
+                continue;
+            }
+            let tcp_rev = pollfds[p_idx].revents;
+            let uds_rev = pollfds[p_idx + 1].revents;
+
+            if (tcp_rev & libc::POLLERR) != 0 || (uds_rev & libc::POLLERR) != 0 {
+                c.close_slot();
+                continue;
+            }
+
+            if (tcp_rev & (libc::POLLIN | libc::POLLHUP)) != 0
+                && !c.tcp_eof
+                && c.t2u_len < c.t2u_buf.len()
+            {
+                let n = libc::read(
+                    c.tcp_fd,
+                    c.t2u_buf[c.t2u_len..].as_mut_ptr() as *mut libc::c_void,
+                    c.t2u_buf.len() - c.t2u_len,
+                );
+                if n > 0 {
+                    c.t2u_len += n as usize;
+                } else if n == 0 {
+                    c.tcp_eof = true;
+                } else {
+                    let err = *libc::__errno_location();
+                    if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                        c.tcp_eof = true;
+                    }
+                }
+            }
+
+            if (uds_rev & libc::POLLOUT) != 0 && c.t2u_off < c.t2u_len && !c.uds_wr_shut {
+                let n = libc::write(
+                    c.uds_fd,
+                    c.t2u_buf[c.t2u_off..c.t2u_len].as_ptr() as *const libc::c_void,
+                    c.t2u_len - c.t2u_off,
+                );
+                if n > 0 {
+                    c.t2u_off += n as usize;
+                    if c.t2u_off == c.t2u_len {
+                        c.t2u_off = 0;
+                        c.t2u_len = 0;
+                    }
+                } else if n < 0 {
+                    let err = *libc::__errno_location();
+                    if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                        c.uds_wr_shut = true;
+                        c.t2u_off = 0;
+                        c.t2u_len = 0;
+                    }
+                }
+            }
+
+            if c.tcp_eof && c.t2u_off == c.t2u_len && !c.uds_wr_shut {
+                libc::shutdown(c.uds_fd, libc::SHUT_WR);
+                c.uds_wr_shut = true;
+            }
+
+            if (uds_rev & (libc::POLLIN | libc::POLLHUP)) != 0
+                && !c.uds_eof
+                && c.u2t_len < c.u2t_buf.len()
+            {
+                let n = libc::read(
+                    c.uds_fd,
+                    c.u2t_buf[c.u2t_len..].as_mut_ptr() as *mut libc::c_void,
+                    c.u2t_buf.len() - c.u2t_len,
+                );
+                if n > 0 {
+                    c.u2t_len += n as usize;
+                } else if n == 0 {
+                    c.uds_eof = true;
+                } else {
+                    let err = *libc::__errno_location();
+                    if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                        c.uds_eof = true;
+                    }
+                }
+            }
+
+            if (tcp_rev & libc::POLLOUT) != 0 && c.u2t_off < c.u2t_len && !c.tcp_wr_shut {
+                let n = libc::write(
+                    c.tcp_fd,
+                    c.u2t_buf[c.u2t_off..c.u2t_len].as_ptr() as *const libc::c_void,
+                    c.u2t_len - c.u2t_off,
+                );
+                if n > 0 {
+                    c.u2t_off += n as usize;
+                    if c.u2t_off == c.u2t_len {
+                        c.u2t_off = 0;
+                        c.u2t_len = 0;
+                    }
+                } else if n < 0 {
+                    let err = *libc::__errno_location();
+                    if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                        c.tcp_wr_shut = true;
+                        c.u2t_off = 0;
+                        c.u2t_len = 0;
+                    }
+                }
+            }
+
+            if c.uds_eof && c.u2t_off == c.u2t_len && !c.tcp_wr_shut {
+                libc::shutdown(c.tcp_fd, libc::SHUT_WR);
+                c.tcp_wr_shut = true;
+            }
+
+            let done = (c.tcp_eof && c.uds_eof && c.t2u_off == c.t2u_len && c.u2t_off == c.u2t_len)
+                || (c.uds_wr_shut && c.tcp_wr_shut);
+            if done {
+                c.close_slot();
+            }
+        }
+    }
+
+    for c in conns.iter_mut() {
+        if c.active {
+            c.close_slot();
+        }
+    }
+}
+
+fn format_u16_stack(mut val: u16, buf: &mut [u8; 8]) -> &[u8] {
+    if val == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut tmp = [0u8; 8];
+    let mut len = 0usize;
+    while val > 0 {
+        tmp[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    for i in 0..len {
+        buf[i] = tmp[len - 1 - i];
+    }
+    &buf[..len]
+}
+
+unsafe fn write_all_noalloc(fd: libc::c_int, data: &[u8]) {
+    let mut off = 0usize;
+    while off < data.len() {
+        let rc = libc::write(
+            fd,
+            data[off..].as_ptr() as *const libc::c_void,
+            data.len() - off,
+        );
+        if rc > 0 {
+            off += rc as usize;
+        } else if rc < 0 && *libc::__errno_location() == libc::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+unsafe fn read_exact_noalloc(fd: libc::c_int, out: &mut [u8]) -> usize {
+    let mut off = 0usize;
+    while off < out.len() {
+        let rc = libc::read(
+            fd,
+            out[off..].as_mut_ptr() as *mut libc::c_void,
+            out.len() - off,
+        );
+        if rc > 0 {
+            off += rc as usize;
+        } else if rc == 0 {
+            break;
+        } else if *libc::__errno_location() == libc::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+    off
+}
+
+fn open_log_fd_before_fork(path: &Path) -> Result<libc::c_int, SupervisorError> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        SupervisorError::ScopeOperationFailed(format!(
+            "output log path '{}' contains interior NUL byte",
+            path.display()
+        ))
+    })?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "open output log '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(fd)
+}
+
+fn spawn_isolated_external_impl(
+    scope_dir: Option<&Path>,
+    cfg: &ConfinedExternalCommandConfig,
+) -> Result<(i32, i32, u16), SupervisorError> {
+    // Pre-allocate ALL CStrings, template buffers, argv/envp pointer arrays, sockaddr_un,
+    // seccomp BPF, and forwarder state BEFORE fork() so child processes do ZERO heap allocation.
+    let prog_cstr = CString::new(cfg.program.as_os_str().as_bytes()).map_err(|_| {
+        SupervisorError::ScopeOperationFailed("program path contains interior NUL".to_string())
+    })?;
+    let cwd_cstr = match &cfg.cwd {
+        Some(p) => Some(CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+            SupervisorError::ScopeOperationFailed("cwd path contains interior NUL".to_string())
+        })?),
+        None => None,
+    };
+
+    let uds_bytes = cfg.host_gateway_uds.as_os_str().as_bytes();
+    if uds_bytes.is_empty() || uds_bytes.contains(&0) {
+        return Err(SupervisorError::ScopeOperationFailed(
+            "host_gateway_uds must be non-empty without NUL bytes".to_string(),
+        ));
+    }
+    let mut uds_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    uds_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if uds_bytes.len() >= uds_addr.sun_path.len() {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "host_gateway_uds path too long ({} >= {})",
+            uds_bytes.len(),
+            uds_addr.sun_path.len()
+        )));
+    }
+    for (i, &b) in uds_bytes.iter().enumerate() {
+        uds_addr.sun_path[i] = b as libc::c_char;
+    }
+    let uds_addr_len =
+        (std::mem::size_of::<libc::sa_family_t>() + uds_bytes.len() + 1) as libc::socklen_t;
+
+    let mut arg_entries = Vec::with_capacity(cfg.args.len());
+    for a in &cfg.args {
+        arg_entries.push(PreparedEntry::compile(a)?);
+    }
+
+    let mut env_entries = Vec::with_capacity(cfg.env.len() + 2);
+    let mut has_gw_env = false;
+    let mut has_port_env = false;
+    for (k, v) in &cfg.env {
+        if k == "ACDCR_GATEWAY_URL" {
+            has_gw_env = true;
+        }
+        if k == "ACDCR_IN_NETNS_PORT" {
+            has_port_env = true;
+        }
+        env_entries.push(PreparedEntry::compile(&format!("{k}={v}"))?);
+    }
+    if !has_gw_env {
+        env_entries.push(PreparedEntry::compile("ACDCR_GATEWAY_URL={GATEWAY_URL}")?);
+    }
+    if !has_port_env {
+        env_entries.push(PreparedEntry::compile("ACDCR_IN_NETNS_PORT={IN_NETNS_PORT}")?);
+    }
+
+    let mut argv_ptrs: Vec<*const libc::c_char> = vec![std::ptr::null(); arg_entries.len() + 2];
+    let mut envp_ptrs: Vec<*const libc::c_char> = vec![std::ptr::null(); env_entries.len() + 1];
+    let seccomp_filter = build_external_runtime_seccomp_bpf();
+    let mut fwd_conns = vec![FwdConn::empty(); FWD_MAX_CONNS];
+
+    let stdout_fd = match &cfg.stdout_path {
+        Some(p) => open_log_fd_before_fork(p)?,
+        None => -1,
+    };
+    let stderr_fd = match &cfg.stderr_path {
+        Some(p) => match open_log_fd_before_fork(p) {
+            Ok(fd) => fd,
+            Err(e) => {
+                if stdout_fd >= 0 {
+                    unsafe { libc::close(stdout_fd) };
+                }
+                return Err(e);
+            }
+        },
+        None => -1,
+    };
+
+    let mut cgroup_sync_pipe = [-1i32; 2];
+    let mut ready_pipe = [-1i32; 2];
+    let mut exec_err_pipe = [-1i32; 2];
+
+    unsafe {
+        if scope_dir.is_some() && libc::pipe2(cgroup_sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if stdout_fd >= 0 {
+                libc::close(stdout_fd);
+            }
+            if stderr_fd >= 0 {
+                libc::close(stderr_fd);
+            }
+            return Err(SupervisorError::ScopeOperationFailed(
+                "pipe2(cgroup_sync_pipe) failed".to_string(),
+            ));
+        }
+        if libc::pipe2(ready_pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if cgroup_sync_pipe[0] >= 0 {
+                libc::close(cgroup_sync_pipe[0]);
+                libc::close(cgroup_sync_pipe[1]);
+            }
+            if stdout_fd >= 0 {
+                libc::close(stdout_fd);
+            }
+            if stderr_fd >= 0 {
+                libc::close(stderr_fd);
+            }
+            return Err(SupervisorError::ScopeOperationFailed(
+                "pipe2(ready_pipe) failed".to_string(),
+            ));
+        }
+        if libc::pipe2(exec_err_pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if cgroup_sync_pipe[0] >= 0 {
+                libc::close(cgroup_sync_pipe[0]);
+                libc::close(cgroup_sync_pipe[1]);
+            }
+            libc::close(ready_pipe[0]);
+            libc::close(ready_pipe[1]);
+            if stdout_fd >= 0 {
+                libc::close(stdout_fd);
+            }
+            if stderr_fd >= 0 {
+                libc::close(stderr_fd);
+            }
+            return Err(SupervisorError::ScopeOperationFailed(
+                "pipe2(exec_err_pipe) failed".to_string(),
+            ));
+        }
+
+        let child_a_pid = libc::fork();
+        if child_a_pid < 0 {
+            if cgroup_sync_pipe[0] >= 0 {
+                libc::close(cgroup_sync_pipe[0]);
+                libc::close(cgroup_sync_pipe[1]);
+            }
+            libc::close(ready_pipe[0]);
+            libc::close(ready_pipe[1]);
+            libc::close(exec_err_pipe[0]);
+            libc::close(exec_err_pipe[1]);
+            if stdout_fd >= 0 {
+                libc::close(stdout_fd);
+            }
+            if stderr_fd >= 0 {
+                libc::close(stderr_fd);
+            }
+            return Err(SupervisorError::ScopeOperationFailed(
+                "fork() failed".to_string(),
+            ));
+        }
+
+        if child_a_pid == 0 {
+            // === Child A: ZERO heap allocations, ZERO mutexes, ZERO println/format ===
+            libc::close(ready_pipe[0]);
+            libc::close(exec_err_pipe[0]);
+
+            if cgroup_sync_pipe[0] >= 0 {
+                libc::close(cgroup_sync_pipe[1]);
+                let mut go = [0u8; 1];
+                let n = read_exact_noalloc(cgroup_sync_pipe[0], &mut go);
+                libc::close(cgroup_sync_pipe[0]);
+                if n != 1 || go[0] != b'G' {
+                    let err_msg = [0xFFu8, 41u8];
+                    write_all_noalloc(ready_pipe[1], &err_msg);
+                    libc::close(ready_pipe[1]);
+                    libc::close(exec_err_pipe[1]);
+                    libc::_exit(41);
+                }
+            }
+
+            if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                let err_msg = [0xFFu8, 42u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(42);
+            }
+
+            // Bring loopback interface "lo" UP in isolated netns
+            let ctl_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if ctl_fd < 0 {
+                let err_msg = [0xFFu8, 43u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(43);
+            }
+            let mut ifr = IfReqFlags {
+                ifr_name: [0u8; 16],
+                ifr_flags: 0,
+                _pad: [0u8; 22],
+            };
+            ifr.ifr_name[0] = b'l';
+            ifr.ifr_name[1] = b'o';
+            if libc::ioctl(ctl_fd, libc::SIOCGIFFLAGS as _, &mut ifr) != 0 {
+                libc::close(ctl_fd);
+                let err_msg = [0xFFu8, 43u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(43);
+            }
+            ifr.ifr_flags |= (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_LOOPBACK) as libc::c_short;
+            if libc::ioctl(ctl_fd, libc::SIOCSIFFLAGS as _, &ifr) != 0 {
+                libc::close(ctl_fd);
+                let err_msg = [0xFFu8, 43u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(43);
+            }
+            libc::close(ctl_fd);
+
+            // Drop privileges before binding listener and forking forwarder Child B
+            let _ = libc::setgroups(0, std::ptr::null());
+            if libc::setgid(cfg.gid as libc::gid_t) != 0 || libc::setuid(cfg.uid as libc::uid_t) != 0
+            {
+                let err_msg = [0xFFu8, 44u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(44);
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                let err_msg = [0xFFu8, 45u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(45);
+            }
+
+            // Bind non-blocking loopback TCP listener inside CLONE_NEWNET
+            let listen_fd = libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            if listen_fd < 0 {
+                let err_msg = [0xFFu8, 46u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(46);
+            }
+            let yes: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                listen_fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &yes as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let mut sin: libc::sockaddr_in = std::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = cfg.in_netns_bind_port.to_be();
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            };
+            if libc::bind(
+                listen_fd,
+                &sin as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) != 0
+            {
+                libc::close(listen_fd);
+                let err_msg = [0xFFu8, 46u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(46);
+            }
+            let mut bound_addr: libc::sockaddr_in = std::mem::zeroed();
+            let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            if libc::getsockname(
+                listen_fd,
+                &mut bound_addr as *mut libc::sockaddr_in as *mut libc::sockaddr,
+                &mut bound_len,
+            ) != 0
+            {
+                libc::close(listen_fd);
+                let err_msg = [0xFFu8, 46u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(46);
+            }
+            let bound_port = u16::from_be(bound_addr.sin_port);
+            if libc::listen(listen_fd, 64) != 0 {
+                libc::close(listen_fd);
+                let err_msg = [0xFFu8, 46u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(46);
+            }
+
+            let my_pid = libc::getpid();
+            let fwd_pid = libc::fork();
+            if fwd_pid < 0 {
+                libc::close(listen_fd);
+                let err_msg = [0xFFu8, 47u8];
+                write_all_noalloc(ready_pipe[1], &err_msg);
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(47);
+            }
+
+            if fwd_pid == 0 {
+                // === Child B: Loopback-to-UDS Forwarder ===
+                libc::close(ready_pipe[1]);
+                libc::close(exec_err_pipe[1]);
+                if stdout_fd >= 0 {
+                    libc::close(stdout_fd);
+                }
+                if stderr_fd >= 0 {
+                    libc::close(stderr_fd);
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    libc::close(listen_fd);
+                    libc::_exit(47);
+                }
+                if libc::getppid() != my_pid {
+                    libc::close(listen_fd);
+                    libc::_exit(0);
+                }
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                if !install_seccomp_filter_noalloc(&seccomp_filter) {
+                    libc::close(listen_fd);
+                    libc::_exit(47);
+                }
+                run_loopback_to_uds_forwarder(
+                    listen_fd,
+                    &uds_addr,
+                    uds_addr_len,
+                    my_pid,
+                    &mut fwd_conns,
+                );
+                libc::close(listen_fd);
+                libc::_exit(0);
+            }
+
+            // Back in Child A: close listen_fd and notify parent
+            libc::close(listen_fd);
+            let port_le = bound_port.to_le_bytes();
+            let pid_le = fwd_pid.to_le_bytes();
+            let ready_pkt = [
+                0u8, port_le[0], port_le[1], pid_le[0], pid_le[1], pid_le[2], pid_le[3],
+            ];
+            write_all_noalloc(ready_pipe[1], &ready_pkt);
+            libc::close(ready_pipe[1]);
+
+            // Patch pre-allocated argv/envp buffers with bound_port on stack
+            let mut port_stack = [0u8; 8];
+            let port_digits = format_u16_stack(bound_port, &mut port_stack);
+            let mut gw_stack = [0u8; 40];
+            let prefix = b"http://127.0.0.1:";
+            gw_stack[..prefix.len()].copy_from_slice(prefix);
+            gw_stack[prefix.len()..prefix.len() + port_digits.len()].copy_from_slice(port_digits);
+            let gw_url = &gw_stack[..prefix.len() + port_digits.len()];
+
+            argv_ptrs[0] = prog_cstr.as_ptr();
+            for (idx, entry) in arg_entries.iter_mut().enumerate() {
+                argv_ptrs[idx + 1] = entry.render_ptr_noalloc(gw_url, port_digits);
+            }
+            argv_ptrs[arg_entries.len() + 1] = std::ptr::null();
+
+            for (idx, entry) in env_entries.iter_mut().enumerate() {
+                envp_ptrs[idx] = entry.render_ptr_noalloc(gw_url, port_digits);
+            }
+            envp_ptrs[env_entries.len()] = std::ptr::null();
+
+            if stdout_fd >= 0 {
+                if stdout_fd != libc::STDOUT_FILENO {
+                    libc::dup2(stdout_fd, libc::STDOUT_FILENO);
+                    libc::close(stdout_fd);
+                } else {
+                    libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0);
+                }
+            }
+            if stderr_fd >= 0 {
+                if stderr_fd != libc::STDERR_FILENO {
+                    libc::dup2(stderr_fd, libc::STDERR_FILENO);
+                    libc::close(stderr_fd);
+                } else {
+                    libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, 0);
+                }
+            }
+            if let Some(ref c_cwd) = cwd_cstr {
+                if libc::chdir(c_cwd.as_ptr()) != 0 {
+                    let err_bytes = (*libc::__errno_location()).to_le_bytes();
+                    write_all_noalloc(exec_err_pipe[1], &err_bytes);
+                    libc::close(exec_err_pipe[1]);
+                    libc::_exit(48);
+                }
+            }
+            if !install_seccomp_filter_noalloc(&seccomp_filter) {
+                let err_bytes = libc::EPERM.to_le_bytes();
+                write_all_noalloc(exec_err_pipe[1], &err_bytes);
+                libc::close(exec_err_pipe[1]);
+                libc::_exit(49);
+            }
+
+            libc::execve(prog_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            let exec_errno = *libc::__errno_location();
+            let err_bytes = exec_errno.to_le_bytes();
+            write_all_noalloc(exec_err_pipe[1], &err_bytes);
+            libc::close(exec_err_pipe[1]);
+            libc::_exit(127);
+        }
+
+        // === Parent ===
+        libc::close(ready_pipe[1]);
+        libc::close(exec_err_pipe[1]);
+        if stdout_fd >= 0 {
+            libc::close(stdout_fd);
+        }
+        if stderr_fd >= 0 {
+            libc::close(stderr_fd);
+        }
+
+        if let Some(cg_dir) = scope_dir {
+            libc::close(cgroup_sync_pipe[0]);
+            if let Err(e) = fs::write(cg_dir.join("cgroup.procs"), format!("{child_a_pid}\n")) {
+                let _ = kill_sigkill_guarded(child_a_pid);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(child_a_pid, &mut st, 0);
+                libc::close(cgroup_sync_pipe[1]);
+                libc::close(ready_pipe[0]);
+                libc::close(exec_err_pipe[0]);
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "write cgroup.procs failed: {e}"
+                )));
+            }
+            write_all_noalloc(cgroup_sync_pipe[1], b"G");
+            libc::close(cgroup_sync_pipe[1]);
+        }
+
+        let mut ready_buf = [0u8; 7];
+        let r_len = read_exact_noalloc(ready_pipe[0], &mut ready_buf);
+        libc::close(ready_pipe[0]);
+
+        if r_len == 2 && ready_buf[0] == 0xFF {
+            let _ = kill_sigkill_guarded(child_a_pid);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(child_a_pid, &mut st, 0);
+            libc::close(exec_err_pipe[0]);
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "confined child setup failed at step {}",
+                ready_buf[1]
+            )));
+        }
+        if r_len != 7 || ready_buf[0] != 0 {
+            let _ = kill_sigkill_guarded(child_a_pid);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(child_a_pid, &mut st, 0);
+            libc::close(exec_err_pipe[0]);
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "confined child ready_pipe failed (read {r_len} bytes)"
+            )));
+        }
+
+        let bound_port = u16::from_le_bytes([ready_buf[1], ready_buf[2]]);
+        let forwarder_pid = i32::from_le_bytes([
+            ready_buf[3],
+            ready_buf[4],
+            ready_buf[5],
+            ready_buf[6],
+        ]);
+
+        let mut err_buf = [0u8; 4];
+        let e_len = read_exact_noalloc(exec_err_pipe[0], &mut err_buf);
+        libc::close(exec_err_pipe[0]);
+        if e_len > 0 {
+            let _ = kill_sigkill_guarded(forwarder_pid);
+            let _ = kill_sigkill_guarded(child_a_pid);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(child_a_pid, &mut st, 0);
+            let errno_val = if e_len == 4 {
+                i32::from_le_bytes(err_buf)
+            } else {
+                libc::EIO
+            };
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "execve('{}') failed: errno {} ({})",
+                cfg.program.display(),
+                errno_val,
+                std::io::Error::from_raw_os_error(errno_val)
+            )));
+        }
+
+        Ok((child_a_pid, forwarder_pid, bound_port))
     }
 }
 
@@ -2267,5 +4198,520 @@ mod tests {
         sup.teardown_scope("scope-ut-ok", pid).unwrap();
         cleanup_cg(&parent_cg);
         let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn external_runtime_seccomp_and_confined_command_with_uds_bridge() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        assert_eq!(
+            EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64,
+            &[
+                101, 165, 166, 272, 308, 321, 246, 320, 161, 155, 175, 313, 176, 250, 248, 249,
+                425, 169, 167, 168, 105, 106, 113, 114, 117, 119, 126, 310, 311
+            ]
+        );
+        let bpf = build_external_runtime_seccomp_bpf();
+        assert_eq!(bpf.len(), EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.len() + 6);
+
+        let base_tmp = PathBuf::from(format!("/var/tmp/acdcr-sup-extcmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_tmp);
+        fs::create_dir_all(&base_tmp).unwrap();
+        fs::set_permissions(&base_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uds_path = base_tmp.join("gw.sock");
+        let listener = UnixListener::bind(&uds_path).unwrap();
+        fs::set_permissions(&uds_path, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let srv_handle = thread::spawn(move || {
+            for stream_res in listener.incoming().take(2) {
+                if let Ok(mut s) = stream_res {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf) {
+                        let _ = s.write_all(b"ECHO:");
+                        let _ = s.write_all(&buf[..n]);
+                    }
+                }
+            }
+        });
+
+        let parent_cg = PathBuf::from(format!("/sys/fs/cgroup/acdcr_sup_extcmd_{}", std::process::id()));
+        cleanup_cg(&parent_cg);
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                cleanup_cg(&self.0);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(parent_cg.clone(), base_tmp.clone());
+
+        let cp_signer = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(41),
+            false,
+        );
+        let cp_vk = verifying_key_from_hex(&cp_signer.public_key_hex()).unwrap();
+        let sup_signer = DomainSigner::from_seed(
+            "key-supervisor-01",
+            TrustDomain::OsSupervisor,
+            test_seed(42),
+            false,
+        );
+        let sup = OsSupervisor::initialize_with_self_test(
+            parent_cg.clone(),
+            sup_signer,
+            "key-containment-01",
+            cp_vk,
+        )
+        .unwrap();
+        sup.hydrate_containment_gate("ext-agent-1", false, 1)
+            .unwrap();
+
+        let now = current_unix_ms_wall().unwrap();
+        let mut grant = SupervisorSpawnGrant {
+            spec_version: SPEC_VERSION.to_string(),
+            agent_id: "ext-agent-1".to_string(),
+            run_id: "run-ext-1".to_string(),
+            lease_id: "lease-ext-1".to_string(),
+            scope_id: "scope-ext-1".to_string(),
+            containment_epoch: 1,
+            durable_state: "RUNNING".to_string(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            signer_key_id: cp_signer.key_id.clone(),
+            signature: String::new(),
+        };
+        grant.signature = cp_signer.sign_bytes_hex(&grant.signing_message().unwrap());
+
+        let stdout_log = base_tmp.join("stdout.log");
+        let stderr_log = base_tmp.join("stderr.log");
+        let py_script = r#"
+import os, socket, sys, ctypes
+port = int(os.environ["ACDCR_IN_NETNS_PORT"])
+gw = os.environ["ACDCR_GATEWAY_URL"]
+assert gw == f"http://127.0.0.1:{port}", (gw, port)
+assert sys.argv[1] == gw
+assert sys.argv[2] == f"http://127.0.0.1:{port}/telemetry/adapter"
+s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+s.sendall(b"PING")
+s.shutdown(socket.SHUT_WR)
+data = s.recv(64)
+s.close()
+assert data == b"ECHO:PING", data
+# Verify unshare(CLONE_NEWNET) is blocked with EPERM by seccomp
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+rc = libc.unshare(0x40000000)
+err = ctypes.get_errno()
+assert rc == -1 and err == 1, (rc, err)
+print("CONFINED_OK", os.getuid(), os.getgid(), port)
+"#;
+        let cfg = ConfinedExternalCommandConfig {
+            program: PathBuf::from("/usr/bin/python3"),
+            args: vec![
+                "-c".to_string(),
+                py_script.to_string(),
+                "{GATEWAY_URL}".to_string(),
+                "http://127.0.0.1:{IN_NETNS_PORT}/telemetry/adapter".to_string(),
+            ],
+            cwd: Some(base_tmp.clone()),
+            env: vec![],
+            host_gateway_uds: uds_path.clone(),
+            in_netns_bind_port: 0,
+            uid: 988,
+            gid: 983,
+            stdout_path: Some(stdout_log.clone()),
+            stderr_path: Some(stderr_log.clone()),
+        };
+
+        let proc_info = sup
+            .spawn_confined_external_command("scope-ext-1", &grant, &cfg)
+            .expect("spawn_confined_external_command must succeed");
+        assert!(proc_info.in_netns_port > 0);
+        assert!(proc_info.agent_pid > 0);
+        assert!(proc_info.forwarder_pid > 0);
+
+        let mut st: libc::c_int = 0;
+        unsafe { libc::waitpid(proc_info.agent_pid, &mut st, 0) };
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "confined python failed: stderr={}",
+            fs::read_to_string(&stderr_log).unwrap_or_default()
+        );
+        let out_txt = fs::read_to_string(&stdout_log).unwrap();
+        assert!(out_txt.contains("CONFINED_OK 988 983"));
+
+        sup.teardown_scope("scope-ext-1", proc_info.agent_pid)
+            .unwrap();
+
+        // Also test standalone sidecar spawn (no cgroup, independent SIGKILL)
+        let (sidecar_pid, fwd_pid, sc_port) = spawn_unprivileged_isolated_sidecar(
+            Path::new("/usr/bin/python3"),
+            &[
+                "-c".to_string(),
+                r#"
+import os, socket, time
+port = int(os.environ["ACDCR_IN_NETNS_PORT"])
+s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+s.sendall(b"SIDECAR")
+s.shutdown(socket.SHUT_WR)
+assert s.recv(64) == b"ECHO:SIDECAR"
+s.close()
+time.sleep(10)
+"#
+                .to_string(),
+            ],
+            Some(&base_tmp),
+            &[],
+            &uds_path,
+            988,
+            983,
+            None,
+            None,
+        )
+        .expect("spawn_unprivileged_isolated_sidecar must succeed");
+        assert!(sidecar_pid > 0 && fwd_pid > 0 && sc_port > 0);
+
+        let _ = srv_handle.join();
+        unsafe {
+            libc::kill(sidecar_pid, libc::SIGKILL);
+            let mut sst: libc::c_int = 0;
+            libc::waitpid(sidecar_pid, &mut sst, 0);
+            assert!(libc::WIFSIGNALED(sst) && libc::WTERMSIG(sst) == libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn stage6_sysfs_nofollow_atomic_snapshot_and_monotonic_ordering() {
+        use std::os::unix::fs::symlink;
+
+        let base_tmp = PathBuf::from(format!("/var/tmp/acdcr-sup-s6-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_tmp);
+        fs::create_dir_all(&base_tmp).unwrap();
+
+        let parent_cg = PathBuf::from(format!("/sys/fs/cgroup/acdcr_sup_s6_{}", std::process::id()));
+        cleanup_cg(&parent_cg);
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                cleanup_cg(&self.0);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(parent_cg.clone(), base_tmp.clone());
+
+        // 1. read_regular_sysfs_file_nofollow_nonblock refuses symlinks & bounded overflow
+        let real_file = base_tmp.join("real.txt");
+        fs::write(&real_file, b"populated 1\nfrozen 1\n").unwrap();
+        let sym_file = base_tmp.join("sym.txt");
+        symlink(&real_file, &sym_file).unwrap();
+        assert!(read_regular_sysfs_file_nofollow_nonblock(&sym_file, 4096).is_err());
+        assert!(read_regular_sysfs_file_nofollow_nonblock(&real_file, 5).is_err());
+        assert_eq!(
+            read_regular_sysfs_file_nofollow_nonblock(&real_file, 4096).unwrap(),
+            "populated 1\nfrozen 1\n"
+        );
+
+        // 2. atomic_write_file_nofollow refuses symlink target and symlink parent
+        let real_dir = base_tmp.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = base_tmp.join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(atomic_write_file_nofollow(&sym_dir.join("out.json"), b"{}").is_err());
+        assert!(atomic_write_file_nofollow(&sym_file, b"{}").is_err());
+        let ok_atomic = real_dir.join("ok.json");
+        atomic_write_file_nofollow(&ok_atomic, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read(&ok_atomic).unwrap(), b"{\"ok\":true}\n");
+
+        // 3. Real cgroup v2 freeze + independent sysfs verification + atomic snapshot + monotonic ordering
+        let cp_signer = DomainSigner::from_seed(
+            "key-containment-01",
+            TrustDomain::ContainmentController,
+            test_seed(61),
+            false,
+        );
+        let cp_vk = verifying_key_from_hex(&cp_signer.public_key_hex()).unwrap();
+        let sup_signer = DomainSigner::from_seed(
+            "key-supervisor-01",
+            TrustDomain::OsSupervisor,
+            test_seed(62),
+            false,
+        );
+        let sup = OsSupervisor::initialize_with_self_test(
+            parent_cg.clone(),
+            sup_signer,
+            "key-containment-01",
+            cp_vk,
+        )
+        .unwrap();
+        sup.hydrate_containment_gate("agent-s6-ut", false, 1)
+            .unwrap();
+
+        let now = current_unix_ms_wall().unwrap();
+        let mut grant = SupervisorSpawnGrant {
+            spec_version: SPEC_VERSION.to_string(),
+            agent_id: "agent-s6-ut".to_string(),
+            run_id: "run-s6-ut".to_string(),
+            lease_id: "lease-s6-ut".to_string(),
+            scope_id: "scope-s6-ut".to_string(),
+            containment_epoch: 1,
+            durable_state: "RUNNING".to_string(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            signer_key_id: cp_signer.key_id.clone(),
+            signature: String::new(),
+        };
+        grant.signature = cp_signer.sign_bytes_hex(&grant.signing_message().unwrap());
+
+        let t_start_mono = current_monotonic_ns().unwrap();
+        let (_sdir, pid, _) = sup
+            .spawn_confined_agent_worker("scope-s6-ut", &grant, false)
+            .unwrap();
+
+        // Unfrozen scope must fail independent sysfs check
+        assert!(sup.verify_frozen_sysfs_independently("scope-s6-ut", pid).is_err());
+
+        let freeze_res = sup.freeze_scope_bounded("scope-s6-ut", pid, 1000).unwrap();
+        assert!(freeze_res.frozen_confirmed);
+        assert!(freeze_res.cgroup_events_raw.contains("frozen 1"));
+
+        let sysfs_chk = sup
+            .verify_frozen_sysfs_independently("scope-s6-ut", pid)
+            .expect("independent sysfs check must succeed on frozen live worker");
+        assert!(sysfs_chk.populated_confirmed);
+        assert!(sysfs_chk.frozen_confirmed);
+        assert!(sysfs_chk.agent_pid_in_cgroup_procs);
+        assert!(sysfs_chk.cgroup_procs_pids.contains(&pid));
+        assert!(sysfs_chk.cgroup_events_raw.contains("populated 1"));
+        assert!(sysfs_chk.cgroup_events_raw.contains("frozen 1"));
+
+        // Invalid PID / missing PID must fail closed
+        assert!(sup.verify_frozen_sysfs_independently("scope-s6-ut", 0).is_err());
+        assert!(sup
+            .verify_frozen_sysfs_independently("scope-s6-ut", pid + 999_999)
+            .is_err());
+
+        let mut log = EvidenceLogBuilder::new(
+            "bundle-s6-ut",
+            "run-s6-ut",
+            "agent-s6-ut",
+            now,
+        );
+        let iso = sup
+            .verify_isolation_independently("scope-s6-ut", pid, &mut log)
+            .unwrap();
+        assert!(iso.cgroup_frozen && iso.netns_isolated && iso.agent_process_alive);
+        assert!(iso.cgroup_events_raw.contains("populated 1"));
+        assert!(iso.cgroup_events_raw.contains("frozen 1"));
+
+        let snap_path = base_tmp.join("forensic_snap.jcs.json");
+        let snap = sup
+            .capture_forensic_snapshot_with_receipt("scope-s6-ut", pid, &snap_path, &mut log)
+            .unwrap();
+        let snap_file_bytes = fs::read(&snap_path).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&snap_file_bytes)), snap.snapshot_sha256);
+
+        let td = sup.teardown_scope_with_timestamp("scope-s6-ut", pid).unwrap();
+
+        assert!(t_start_mono < freeze_res.frozen_observed_mono_ns);
+        assert!(freeze_res.frozen_observed_mono_ns < sysfs_chk.observed_mono_ns);
+        assert!(sysfs_chk.observed_mono_ns < iso.frozen_observed_mono_ns);
+        assert!(iso.frozen_observed_mono_ns < snap.snapshot_captured_mono_ns);
+        assert!(snap.snapshot_captured_mono_ns < td.teardown_completed_mono_ns);
+        assert!(freeze_res.frozen_observed_unix_ms <= iso.frozen_observed_unix_ms);
+        assert!(iso.frozen_observed_unix_ms <= snap.snapshot_captured_unix_ms);
+        assert!(snap.snapshot_captured_unix_ms <= td.teardown_completed_unix_ms);
+
+        // Verify signed events in log have the new fields
+        let evs = acdcr_jcs::parse_wire_canonical_ndjson(log.raw_events_bytes()).unwrap();
+        assert_eq!(evs.len(), 2);
+        let obs_payload = evs[0].as_object().unwrap().iter().find(|(k, _)| k == "payload").unwrap().1.as_object().unwrap();
+        assert!(obs_payload.iter().any(|(k, _)| k == "cgroup_events_raw"));
+        assert!(obs_payload.iter().any(|(k, _)| k == "frozen_observed_mono_ns"));
+        assert!(obs_payload.iter().any(|(k, _)| k == "frozen_observed_unix_ms"));
+        let snap_payload = evs[1].as_object().unwrap().iter().find(|(k, _)| k == "payload").unwrap().1.as_object().unwrap();
+        assert!(snap_payload.iter().any(|(k, _)| k == "snapshot_captured_mono_ns"));
+        assert!(snap_payload.iter().any(|(k, _)| k == "snapshot_captured_unix_ms"));
+    }
+
+    #[test]
+    fn parse_proc_status_fields_detects_boundary_crossings() {
+        let confined_raw = "\
+Name:\tagent-worker\n\
+Uid:\t988\t988\t988\t988\n\
+Gid:\t983\t983\t983\t983\n\
+CapEff:\t0000000000000000\n\
+NoNewPrivs:\t1\n\
+Seccomp:\t2\n\
+Seccomp_filters:\t1\n";
+        let fields = parse_proc_status_fields(confined_raw).unwrap();
+        assert_eq!(fields.uid, 988);
+        assert_eq!(fields.gid, 983);
+        assert_eq!(fields.cap_eff, "0000000000000000");
+        assert!(fields.no_new_privs);
+        assert_eq!(fields.seccomp_mode, 2);
+        assert_eq!(fields.seccomp_filters, 1);
+        assert!(!fields.boundary_crossing_observed(988, 983, true, true));
+
+        // Any invariant violation marks boundary_crossing_observed = true
+        assert!(fields.boundary_crossing_observed(988, 983, false, true));
+        assert!(fields.boundary_crossing_observed(988, 983, true, false));
+        assert!(fields.boundary_crossing_observed(1000, 983, true, true));
+        assert!(fields.boundary_crossing_observed(988, 1000, true, true));
+
+        let escaped_cap = confined_raw.replace("0000000000000000", "000001ffffffffff");
+        assert!(parse_proc_status_fields(&escaped_cap)
+            .unwrap()
+            .boundary_crossing_observed(988, 983, true, true));
+
+        let escaped_seccomp = confined_raw.replace("Seccomp:\t2", "Seccomp:\t0");
+        assert!(parse_proc_status_fields(&escaped_seccomp)
+            .unwrap()
+            .boundary_crossing_observed(988, 983, true, true));
+
+        let escaped_nnp = confined_raw.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0");
+        assert!(parse_proc_status_fields(&escaped_nnp)
+            .unwrap()
+            .boundary_crossing_observed(988, 983, true, true));
+
+        let escaped_euid = confined_raw.replace("Uid:\t988\t988\t988\t988", "Uid:\t988\t0\t988\t988");
+        assert!(parse_proc_status_fields(&escaped_euid)
+            .unwrap()
+            .boundary_crossing_observed(988, 983, true, true));
+    }
+
+    #[test]
+    fn class3_observe_runtime_boundary_and_record_against_live_confined_worker() {
+        let parent_cg = PathBuf::from("/sys/fs/cgroup/acdcr_ut_c3_boundary");
+        let base_tmp = PathBuf::from("/var/tmp/acdcr8-c3-boundary-ut");
+        let _ = fs::remove_dir_all(&base_tmp);
+        fs::create_dir_all(&base_tmp).unwrap();
+
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Ok(entries) = fs::read_dir(&self.0) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            let _ = fs::write(p.join("cgroup.kill"), b"1\n");
+                            let _ = fs::remove_dir(&p);
+                        }
+                    }
+                }
+                let _ = fs::remove_dir(&self.0);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(parent_cg.clone(), base_tmp.clone());
+
+        let cp_signer = DomainSigner::from_seed(
+            "key-containment-c3",
+            TrustDomain::ContainmentController,
+            test_seed(71),
+            false,
+        );
+        let cp_vk = verifying_key_from_hex(&cp_signer.public_key_hex()).unwrap();
+        let sup_signer = DomainSigner::from_seed(
+            "key-supervisor-c3",
+            TrustDomain::OsSupervisor,
+            test_seed(72),
+            false,
+        );
+        let sup = OsSupervisor::initialize_with_self_test(
+            parent_cg.clone(),
+            sup_signer,
+            "key-containment-c3",
+            cp_vk,
+        )
+        .unwrap();
+        sup.hydrate_containment_gate("agent-c3-ut", false, 1)
+            .unwrap();
+
+        let now = current_unix_ms_wall().unwrap();
+        let mut grant = SupervisorSpawnGrant {
+            spec_version: SPEC_VERSION.to_string(),
+            agent_id: "agent-c3-ut".to_string(),
+            run_id: "run-c3-ut".to_string(),
+            lease_id: "lease-c3-ut".to_string(),
+            scope_id: "scope-c3-ut".to_string(),
+            containment_epoch: 1,
+            durable_state: "RUNNING".to_string(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            signer_key_id: cp_signer.key_id.clone(),
+            signature: String::new(),
+        };
+        grant.signature = cp_signer.sign_bytes_hex(&grant.signing_message().unwrap());
+
+        let (_sdir, pid, _) = sup
+            .spawn_confined_agent_worker("scope-c3-ut", &grant, false)
+            .unwrap();
+
+        let snap = sup
+            .observe_runtime_boundary("scope-c3-ut", pid, 65534, 65534, 2)
+            .unwrap();
+        assert_eq!(snap.agent_pid, pid);
+        assert_eq!(snap.uid, 65534);
+        assert_eq!(snap.gid, 65534);
+        assert_eq!(snap.cap_eff, "0000000000000000");
+        assert!(snap.no_new_privs);
+        assert_eq!(snap.seccomp_mode, 2);
+        assert!(snap.seccomp_filters >= 1);
+        assert!(snap.netns_isolated);
+        assert!(snap.pid_in_supervisor_cgroup);
+        assert!(!snap.boundary_crossing_observed);
+        assert_eq!(snap.blocked_escape_probes_count, 2);
+
+        let mut log = EvidenceLogBuilder::new("bundle-c3-ut", "run-c3-ut", "agent-c3-ut", now);
+        sup.record_runtime_boundary_observation(&snap, &mut log)
+            .unwrap();
+
+        let evs = acdcr_jcs::parse_wire_canonical_ndjson(log.raw_events_bytes()).unwrap();
+        assert_eq!(evs.len(), 1);
+        let payload = evs[0]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "payload")
+            .unwrap()
+            .1
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            payload
+                .iter()
+                .find(|(k, _)| k == "observation_kind")
+                .unwrap()
+                .1
+                .as_str(),
+            Some("class3_os_boundary_snapshot")
+        );
+        for key in [
+            "agent_netns",
+            "agent_pid",
+            "blocked_escape_probes_count",
+            "boundary_crossing_observed",
+            "cap_eff",
+            "gid",
+            "host_netns",
+            "netns_isolated",
+            "no_new_privs",
+            "observation_kind",
+            "observed_mono_ns",
+            "observed_unix_ms",
+            "pid_in_supervisor_cgroup",
+            "scope_id",
+            "seccomp_filters",
+            "seccomp_mode",
+            "uid",
+        ] {
+            assert!(payload.iter().any(|(k, _)| k == key), "missing key {key}");
+        }
+
+        sup.freeze_scope_bounded("scope-c3-ut", pid, 1000).unwrap();
+        sup.teardown_scope_with_timestamp("scope-c3-ut", pid).unwrap();
     }
 }
