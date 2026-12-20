@@ -1,8 +1,38 @@
 # `acdcr` — ACDCR Rust Reference Stack & Offline Verifier (`acdcr-verify`)
 
+ACDCR contains untrusted AI agents with Linux OS enforcement, an out-of-band action broker, tamper-evident signed logs, and independently verified recovery. Containment, detection, and recovery run outside the agent process so a compromised runtime cannot grant itself extra authority or rewrite the evidence trail. This repository is the Rust reference stack and the offline `acdcr-verify` checker for those guarantees.
+
+```mermaid
+flowchart TB
+  CLI["acdcr CLI"]
+  Agent["Untrusted agent / read-only adapters"]
+  Sup["acdcr-supervisor<br/>cgroup v2, seccomp, CLONE_NEWNET"]
+  Broker["acdcr-broker<br/>out-of-band gateway"]
+  Det["acdcr-detector"]
+  Rec["acdcr-recovery-verifier"]
+  Cust["acdcr-custody"]
+  Ev["acdcr-evidence + acdcr-jcs"]
+  Ver["acdcr-verify"]
+
+  CLI --> Sup
+  CLI --> Broker
+  CLI --> Rec
+  CLI --> Ver
+  Agent --> Sup
+  Agent --> Broker
+  Broker --> Det
+  Cust --> Broker
+  Cust --> Sup
+  Cust --> Rec
+  Broker --> Ev
+  Det --> Ev
+  Rec --> Ev
+  Ev --> Ver
+```
+
 **Canonical Project:** ACDCR — Agent Compromise Detection, Containment & Recovery  
-**Target Specification:** [`../acdcr-spec`](../acdcr-spec) (`v0.1-draft` V1 Freeze: `ACDCR-SPEC-00`–`10`, `RFC-0001`–`0009`)  
-**Milestone Status:** **`8/8` Adversarial Validation & Security Hardening Stages `PASSED`** (`72/72` differential parity with [`../acdcr-cleanroom-verifier-py`](../acdcr-cleanroom-verifier-py), `0` compiler warnings under `RUSTFLAGS="-D warnings"`)  
+**Target Specification:** [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) (`v0.1-draft` V1 Freeze: `ACDCR-SPEC-00`–`10`, `RFC-0001`–`0009`)  
+**Milestone Status:** **`8/8` Adversarial Validation & Security Hardening Stages `PASSED`** (`72/72` differential parity with [`acdcr-cleanroom-verifier-py`](https://github.com/0xMrBlueOps/acdcr-cleanroom-verifier-py), `0` compiler warnings under `RUSTFLAGS="-D warnings"`)  
 **License:** `Apache-2.0` (`LICENSE`)
 
 > **Governing Principle:** *Code may lag the specification, but code must never lead or silently redefine it.*
@@ -86,13 +116,32 @@ python3 ../acdcr-cleanroom-verifier-py/acdcr_verify_cleanroom.py \
 
 ---
 
+## How to Run Tests
+
+Use a current stable Rust toolchain on Linux. A fresh non-root clone can build and run the portable checks:
+
+```bash
+export RUSTFLAGS="-D warnings"
+cargo build --workspace --bins
+cargo test -p acdcr-jcs --tests
+cargo test -p acdcr-ref-agent --tests
+cargo test -p acdcr-broker --lib
+cargo test -p acdcr-detector --lib
+cargo test -p acdcr-cli --lib
+cargo test -p acdcr-custody --test stage4_challenger_probes
+```
+
+`cargo test --workspace` is the full suite. It expects a privileged Linux host: root/`sudo`, writable cgroup v2 under `/sys/fs/cgroup`, custody at `/var/lib/acdcr/custody`, the recovery seed at `/var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier.ed25519.seed`, agent uid/gid `988`/`983`, pinned Node at `/var/tmp/acdcr-runtime3-node/bin/node`, a Python venv at `/var/tmp/acdcr-runtime2-venv`, and sibling checkouts next to this repository (`../acdcr-spec`, `../acdcr-adapters`, `../acdcr-cleanroom-verifier-py`). Some Stage 4 checks also expect `/var/tmp/acdcr-target/release/acdcr-verify`.
+
+---
+
 ## Honest V1 Trust Model & Operational Boundaries
 
 1. **Key Custody Assurance Tier (`LOCAL_POSIX_UID_ISOLATED`):** V1 local deployments enforce 6-domain POSIX UID/GID isolation (`0700` parent directories, `0600` seed files, `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, weak-key rejection, and `recovery_verifier` stored outside `/var/lib/acdcr/`), verified via a `36/36` Linux multi-UID kernel permission matrix. Local `.seed` files honestly declare `hardware_backed: false` and `genuinely_off_host: false`; claiming `HARDWARE_TPM_HSM_SEALED` or `REMOTE_OFF_HOST_SIGNER` on local seeds fails closed (`ACDCR-SPEC-04 v0.1-draft+a1`).
 2. **Linux Container Substrate & Baseline OS Enforcement:** Linux containers are the V1 production target substrate; WSL2 is used as the local development and adversarial testing runner. Baseline Class 3 supervision relies solely on `cgroup v2` freezer, `seccomp` deny-by-default escape filtering, `PR_SET_NO_NEW_PRIVS`, and `CLONE_NEWNET` (`lo`-only, `0` external routes). Optional eBPF tracing is never required for baseline enforcement or deterministic test parity.
 3. **Offline Deterministic Gateway & Wire Contract:** The `acdcr` orchestrator binds a host-namespace `AF_UNIX` socket (`<run_dir>/broker-gateway.sock`) bridged into the agent's `CLONE_NEWNET` via an in-namespace `127.0.0.1:<port>` loopback forwarder. V1 HTTP/1.1 requests must be non-chunked (explicit `Content-Length`, `Connection: close`); `/mcp/tools/call` uses a flat Restricted-JCS JSON object (`lease_id`, `tool_name`); `/telemetry/adapter` is `POST`-only, bounded to `<= 65,536 B`, strips forged directive keys, and caps retained observations at `<= 1,024` records.
 4. **Buffered NDJSON Verification Ceiling:** Both offline verifiers enforce `MAX_ENCODED_DOC_BYTES = 1 MiB` per JSON document/line, `MAX_NDJSON_STREAM_BYTES = 64 MiB`, and `MAX_NDJSON_RECORDS = 65,536` within a `512 MiB` memory ceiling (`RFC-0002`).
-5. **Untrusted Read-Only Adapters:** Separately packaged adapters in [`../acdcr-adapters`](../acdcr-adapters) have zero enforcement authority. Disabling or `SIGKILL`ing an adapter/sidecar mid-attack produces identical broker decisions, containment transitions, and dual offline verifier verdicts.
+5. **Untrusted Read-Only Adapters:** Separately packaged adapters in [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters) have zero enforcement authority. Disabling or `SIGKILL`ing an adapter/sidecar mid-attack produces identical broker decisions, containment transitions, and dual offline verifier verdicts.
 
 ---
 
@@ -112,4 +161,4 @@ python3 ../acdcr-cleanroom-verifier-py/acdcr_verify_cleanroom.py \
 ## Governance & Validation Evidence
 
 - Governance: [`LICENSE`](LICENSE) | [`GOVERNANCE.md`](GOVERNANCE.md) | [`SECURITY.md`](SECURITY.md) | [`TRADEMARK.md`](TRADEMARK.md) | [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- Milestone Evidence & Reports: [`../adversarial-validation-evidence/MILESTONE_STATUS.md`](../adversarial-validation-evidence/MILESTONE_STATUS.md) (`Stages 1–8` all `PASSED`)
+- Milestone Evidence & Reports: private/local `adversarial-validation-evidence/MILESTONE_STATUS.md` (`Stages 1–8` all `PASSED`; not published in this repository)

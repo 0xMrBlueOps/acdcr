@@ -18,7 +18,7 @@ members = [
 version = "0.1.0-draft"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/acdcr/acdcr"
+repository = "https://github.com/0xMrBlueOps/acdcr"
 
 [workspace.dependencies]
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
