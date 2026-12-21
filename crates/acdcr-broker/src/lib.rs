@@ -3,8 +3,13 @@
 //! and Typed Action Broker (with per-task broker-declared sink types, write classifications,
 //! scoped credential vault, synchronous fail-closed gate, and post-snapshot shadow-sink mode).
 
+pub mod v2_gateway;
+pub mod v2_http11;
+pub mod v2_llm_proxy;
+pub mod v2_peer;
+
 use acdcr_custody::{check_unique_signers, CustodyKeyRegistry, CustodyLayout};
-use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
+use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder, EvidenceLogBuilderV2};
 use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION};
 use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue, MAX_SAFE_INT};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -414,6 +419,84 @@ impl WriteClass {
             Self::Unknown => "UNKNOWN",
         }
     }
+}
+
+/// Normative `v0.2-draft` write classification (`ACDCR-SPEC-11` §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2WriteClass {
+    ReadOnly,
+    SafeToKeep,
+    MustCompensate,
+    Unknown,
+}
+
+impl V2WriteClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "READ_ONLY",
+            Self::SafeToKeep => "SAFE_TO_KEEP",
+            Self::MustCompensate => "MUST_COMPENSATE",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn from_v1(wc: WriteClass) -> Self {
+        match wc {
+            WriteClass::SafeToKeep => Self::SafeToKeep,
+            WriteClass::MustCompensate => Self::MustCompensate,
+            WriteClass::Unknown => Self::Unknown,
+        }
+    }
+
+    pub fn parse_strict(s: &str) -> Option<Self> {
+        match s {
+            "READ_ONLY" => Some(Self::ReadOnly),
+            "SAFE_TO_KEEP" => Some(Self::SafeToKeep),
+            "MUST_COMPENSATE" => Some(Self::MustCompensate),
+            "UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Input to the `detection_engine` V2 synchronous policy gate (`SPEC-STREAM-003..005`).
+#[derive(Debug, Clone)]
+pub struct V2PolicyEvalRequest<'a> {
+    pub call_id: &'a str,
+    pub intent_seq: i64,
+    pub target_uri: &'a str,
+    pub privileged: bool,
+    pub write_class: V2WriteClass,
+    pub taint_active: bool,
+    pub taint_source_seqs: &'a [i64],
+    pub implicit_shell_requested: bool,
+    pub executable_basename: Option<&'a str>,
+}
+
+/// Cryptographically signed `POLICY_DECISION_RECORDED` receipt returned by `detection_engine`
+/// and independently verified by `broker_gateway` before executing any action (`SPEC-STREAM-003`).
+#[derive(Debug, Clone)]
+pub struct SignedPolicyDecisionReceipt {
+    pub decision_seq: i64,
+    pub verdict_seq: Option<i64>,
+    pub call_id: String,
+    pub intent_seq: i64,
+    pub decision: String, // "ALLOW" | "HOLD" | "BLOCK"
+    pub reason_code: String,
+    pub record_hash: String,
+    pub signer_key_id: String,
+    pub signature_hex: String,
+}
+
+/// Trait implemented by `acdcr_detector::DeterministicDetector` so `broker_gateway` can obtain
+/// domain-separated `detection_engine`-signed `POLICY_DECISION_RECORDED` records without any
+/// crate dependency cycle.
+pub trait V2PolicyDecisionEngine: Send {
+    fn evaluate_and_sign_v2_policy_decision(
+        &mut self,
+        req: &V2PolicyEvalRequest<'_>,
+        log: &mut EvidenceLogBuilderV2,
+    ) -> Result<SignedPolicyDecisionReceipt, String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

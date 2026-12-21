@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod reconciler;
 pub use reconciler::*;
+pub mod v2_policy;
+pub use v2_policy::{evaluate_v2_policy_pure, replay_verify_v2_policy_decision, V2DecisionKind};
 
 pub const DETECTOR_ENGINE_VERSION: &str = "acdcr-detector/0.1.0-draft";
 
@@ -136,6 +138,8 @@ pub struct DeterministicDetector {
     containment_epoch: i64,
     clock_override_unix_ms: Option<i64>,
     last_verdict_receipt: Option<VerdictAuditReceipt>,
+    allowed_shell_interpreters: HashSet<String>,
+    ml_escalated: bool,
 }
 
 impl DeterministicDetector {
@@ -147,6 +151,8 @@ impl DeterministicDetector {
             containment_epoch: 1,
             clock_override_unix_ms: None,
             last_verdict_receipt: None,
+            allowed_shell_interpreters: HashSet::new(),
+            ml_escalated: false,
         }
     }
 
@@ -172,6 +178,8 @@ impl DeterministicDetector {
             containment_epoch: epoch,
             clock_override_unix_ms: None,
             last_verdict_receipt: None,
+            allowed_shell_interpreters: HashSet::new(),
+            ml_escalated: false,
         })
     }
 

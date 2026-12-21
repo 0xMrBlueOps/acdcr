@@ -9,9 +9,12 @@ dependencies = [
  "acdcr-custody",
  "acdcr-evidence",
  "acdcr-jcs",
+ "acdcr-supervisor",
  "ed25519-dalek",
  "hex",
+ "libc",
  "sha2",
+ "unicode-normalization",
 ]
 
 [[package]]
