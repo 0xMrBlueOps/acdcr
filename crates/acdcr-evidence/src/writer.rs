@@ -403,16 +403,5 @@ impl EvidenceLogBuilder {
 }
 
 fn event_type_as_str(et: EventType) -> &'static str {
-    match et {
-        EventType::RunLeaseIssued => "RUN_LEASE_ISSUED",
-        EventType::CapabilityContractBound => "CAPABILITY_CONTRACT_BOUND",
-        EventType::PromptAssemblyRecorded => "PROMPT_ASSEMBLY_RECORDED",
-        EventType::BrokerActionEvaluated => "BROKER_ACTION_EVALUATED",
-        EventType::OsSupervisorObservation => "OS_SUPERVISOR_OBSERVATION",
-        EventType::DetectionVerdict => "DETECTION_VERDICT",
-        EventType::ContainmentStateTransition => "CONTAINMENT_STATE_TRANSITION",
-        EventType::ForensicSnapshotCaptured => "FORENSIC_SNAPSHOT_CAPTURED",
-        EventType::ShadowSinkExchange => "SHADOW_SINK_EXCHANGE",
-        EventType::RecoveryAttestation => "RECOVERY_ATTESTATION",
-    }
+    et.as_str()
 }

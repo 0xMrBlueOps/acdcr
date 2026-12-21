@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `acdcr-verify` — Standalone zero-network offline verifier CLI (`ACDCR-SPEC-03` `v0.1-draft+a2`).
 
-use acdcr_evidence::{verify_bundle_inputs, BundleRawInputs, ExitCode, VerifyError};
+use acdcr_evidence::{
+    verify_bundle_inputs_with_blobs, BundleRawInputs, ExitCode, ObservedBlob, VerifyError,
+    MAX_BLOB_BYTES, MAX_BUNDLE_BLOBS_TOTAL_BYTES,
+};
 use acdcr_jcs::{
     to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES,
 };
+use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -251,8 +255,252 @@ fn read_bounded_regular_file(
     Ok(buf)
 }
 
+const BLOB_STREAM_CHUNK_BYTES: usize = 65_536;
+
+fn is_valid_blob_filename(name: &str) -> Option<&str> {
+    let hex_part = name.strip_suffix(".bin")?;
+    if hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(hex_part)
+    } else {
+        None
+    }
+}
+
+/// Phase A (`SPEC-V2-ENV-004`): Validates `<bundle>/blobs/` and `<bundle>/blobs/sha256/*.bin`
+/// using `symlink_metadata`, strict filename matching (`^[0-9a-f]{64}\.bin$`),
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` open, and `fstat` regular-file checks.
+fn open_and_validate_blobs_phase_a(bundle_dir: &Path) -> Result<Vec<(String, File)>, VerifyError> {
+    let blobs_dir = bundle_dir.join("blobs");
+    let blobs_lmeta = match fs::symlink_metadata(&blobs_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(VerifyError::new(
+                ExitCode::CliUsageError,
+                format!("unreadable blobs directory: {}", blobs_dir.display()),
+            ));
+        }
+    };
+    if blobs_lmeta.file_type().is_symlink() || !blobs_lmeta.file_type().is_dir() {
+        return Err(VerifyError::new(
+            ExitCode::CliUsageError,
+            format!(
+                "blobs path must be a non-symlink directory (SPEC-V2-ENV-004): {}",
+                blobs_dir.display()
+            ),
+        ));
+    }
+
+    let mut has_sha256_dir = false;
+    let dir_iter = fs::read_dir(&blobs_dir).map_err(|_| {
+        VerifyError::new(
+            ExitCode::CliUsageError,
+            format!("failed reading blobs directory: {}", blobs_dir.display()),
+        )
+    })?;
+    for entry_res in dir_iter {
+        let entry = entry_res.map_err(|_| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!("failed enumerating blobs directory: {}", blobs_dir.display()),
+            )
+        })?;
+        if entry.file_name() != "sha256" {
+            return Err(VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "unexpected entry inside blobs/ directory (SPEC-V2-ENV-004): {}",
+                    entry.path().display()
+                ),
+            ));
+        }
+        has_sha256_dir = true;
+    }
+
+    if !has_sha256_dir {
+        return Ok(Vec::new());
+    }
+
+    let sha256_dir = blobs_dir.join("sha256");
+    let sha256_lmeta = fs::symlink_metadata(&sha256_dir).map_err(|_| {
+        VerifyError::new(
+            ExitCode::CliUsageError,
+            format!("unreadable blobs/sha256 directory: {}", sha256_dir.display()),
+        )
+    })?;
+    if sha256_lmeta.file_type().is_symlink() || !sha256_lmeta.file_type().is_dir() {
+        return Err(VerifyError::new(
+            ExitCode::CliUsageError,
+            format!(
+                "blobs/sha256 must be a non-symlink directory (SPEC-V2-ENV-004): {}",
+                sha256_dir.display()
+            ),
+        ));
+    }
+
+    let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+    let sha_iter = fs::read_dir(&sha256_dir).map_err(|_| {
+        VerifyError::new(
+            ExitCode::CliUsageError,
+            format!("failed reading blobs/sha256 directory: {}", sha256_dir.display()),
+        )
+    })?;
+    for entry_res in sha_iter {
+        let entry = entry_res.map_err(|_| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "failed enumerating blobs/sha256 directory: {}",
+                    sha256_dir.display()
+                ),
+            )
+        })?;
+        let fname_os = entry.file_name();
+        let fname = fname_os.to_str().ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                "non-UTF-8 filename inside blobs/sha256/ (SPEC-V2-ENV-004)",
+            )
+        })?;
+        let hex64 = is_valid_blob_filename(fname).ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!("invalid blob filename '{fname}' inside blobs/sha256/ (SPEC-V2-ENV-004)"),
+            )
+        })?;
+        raw_entries.push((hex64.to_string(), entry.path()));
+    }
+
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut opened: Vec<(String, File)> = Vec::with_capacity(raw_entries.len());
+    for (hex64, entry_path) in raw_entries {
+        let lmeta = fs::symlink_metadata(&entry_path).map_err(|_| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!("failed lstat on blob: {}", entry_path.display()),
+            )
+        })?;
+        if lmeta.file_type().is_symlink() {
+            return Err(VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "blob is a symbolic link, prohibited by SPEC-V2-ENV-004: {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+        if !lmeta.file_type().is_file() {
+            return Err(VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "blob is not a regular file (SPEC-V2-ENV-004): {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&entry_path).map_err(|_| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "failed non-blocking regular-file open on blob: {}",
+                    entry_path.display()
+                ),
+            )
+        })?;
+        let fmeta = file.metadata().map_err(|_| {
+            VerifyError::new(
+                ExitCode::CliUsageError,
+                format!("fstat failed on blob: {}", entry_path.display()),
+            )
+        })?;
+        if !fmeta.file_type().is_file() {
+            return Err(VerifyError::new(
+                ExitCode::CliUsageError,
+                format!(
+                    "blob descriptor is not a regular file after open (TOCTOU rejected): {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+        opened.push((hex64, file));
+    }
+
+    Ok(opened)
+}
+
+/// Phase B (`SPEC-V2-ENV-004`): Streams each validated blob descriptor in fixed 64 KiB chunks
+/// (`O(1)` memory), computing incremental SHA-256 and exact byte count while enforcing
+/// `<= 64 MiB` per blob and `<= 256 MiB` aggregate bundle blobs (`Exit 10`).
+fn stream_and_hash_blobs_phase_b(
+    opened_blobs: Vec<(String, File)>,
+) -> Result<Vec<ObservedBlob>, VerifyError> {
+    if opened_blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut chunk = vec![0u8; BLOB_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut observed = Vec::with_capacity(opened_blobs.len());
+
+    for (hex64, mut file) in opened_blobs {
+        let mut hasher = Sha256::new();
+        let mut blob_bytes: u64 = 0;
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    blob_bytes = blob_bytes.saturating_add(n as u64);
+                    if blob_bytes > MAX_BLOB_BYTES {
+                        return Err(VerifyError::new(
+                            ExitCode::JcsCanonicalizationError,
+                            format!(
+                                "blob '{hex64}.bin' exceeds MAX_BLOB_BYTES ({MAX_BLOB_BYTES} B) (SPEC-V2-ENV-004)"
+                            ),
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    if total_bytes > MAX_BUNDLE_BLOBS_TOTAL_BYTES {
+                        return Err(VerifyError::new(
+                            ExitCode::JcsCanonicalizationError,
+                            format!(
+                                "aggregate bundle blobs exceed MAX_BUNDLE_BLOBS_TOTAL_BYTES ({MAX_BUNDLE_BLOBS_TOTAL_BYTES} B) (SPEC-V2-ENV-004)"
+                            ),
+                        ));
+                    }
+                    hasher.update(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    return Err(VerifyError::new(
+                        ExitCode::CliUsageError,
+                        format!("read error on blob '{hex64}.bin'"),
+                    ));
+                }
+            }
+        }
+        observed.push(ObservedBlob {
+            sha256_filename_hex: hex64,
+            size_bytes: blob_bytes,
+            computed_sha256_hex: hex::encode(hasher.finalize()),
+        });
+    }
+
+    Ok(observed)
+}
+
 fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError> {
-    // Phase A: Regular-file, no-symlink & bounded ingestion (`SPEC-CLI-003` + `SPEC-CLI-006` + `SPEC-JCS-017`)
+    // Phase A: Regular-file, no-symlink & bounded ingestion (`SPEC-CLI-003` + `SPEC-CLI-006` + `SPEC-V2-ENV-004`)
     validate_non_symlink_directory(&cli.bundle_dir)?;
 
     let manifest_path = cli.bundle_dir.join("manifest.jcs.json");
@@ -299,6 +547,9 @@ fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError>
         }
     };
 
+    // Phase A (`SPEC-V2-ENV-004`): validate `<bundle>/blobs/` before opening `chain_head.jcs.json`
+    let opened_blobs = open_and_validate_blobs_phase_a(&cli.bundle_dir)?;
+
     let effective_anchor_path = cli
         .anchor_path
         .clone()
@@ -310,13 +561,19 @@ fn run(cli: &CliArgs) -> Result<acdcr_evidence::VerificationReport, VerifyError>
         "chain-head anchor",
     )?;
 
-    verify_bundle_inputs(&BundleRawInputs {
-        trust_store_bytes: &trust_store_bytes,
-        manifest_bytes: &manifest_bytes,
-        events_bytes: &events_bytes,
-        anchor_bytes: &anchor_bytes,
-        attestation_bytes: attestation_bytes.as_deref(),
-    })
+    // Phase B (`SPEC-V2-ENV-004`): streaming fixed-chunk blob size-cap & SHA-256 verification
+    let observed_blobs = stream_and_hash_blobs_phase_b(opened_blobs)?;
+
+    verify_bundle_inputs_with_blobs(
+        &BundleRawInputs {
+            trust_store_bytes: &trust_store_bytes,
+            manifest_bytes: &manifest_bytes,
+            events_bytes: &events_bytes,
+            anchor_bytes: &anchor_bytes,
+            attestation_bytes: attestation_bytes.as_deref(),
+        },
+        &observed_blobs,
+    )
 }
 
 fn main() {

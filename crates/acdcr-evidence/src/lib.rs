@@ -1,7 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Normative evidence hash-chain, Ed25519 domain separation, and anchor/attestation verifier (`ACDCR-SPEC-02` & `ACDCR-SPEC-03`).
+//! Normative evidence hash-chain, Ed25519 domain separation, dual-version (`v0.1-draft` / `v0.2-draft`)
+//! verification, `ACDCR-TREE-V2\x00` canonical directory-tree hashing, and anchor/attestation/blob
+//! invariants (`ACDCR-SPEC-02`, `ACDCR-SPEC-03`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12`).
 
+pub mod tree;
 pub mod writer;
+
+pub use tree::{compute_canonical_tree_v2, CanonicalTreeEntry};
+
+use acdcr_jcs::{
+    parse_wire_canonical_doc, parse_wire_canonical_ndjson, to_canonical_bytes, JcsValue,
+};
+use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+pub const SPEC_VERSION: &str = "acdcr-spec/v0.1-draft";
+pub const SPEC_VERSION_V2: &str = "acdcr-spec/v0.2-draft";
+
+/// `SPEC-V2-ENV-004`: Maximum bytes per content-addressed blob (`64 MiB`).
+pub const MAX_BLOB_BYTES: u64 = 67_108_864;
+/// `SPEC-V2-ENV-004`: Maximum aggregate bytes across all blobs in a bundle (`256 MiB`).
+pub const MAX_BUNDLE_BLOBS_TOTAL_BYTES: u64 = 268_435_456;
+
+const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub fn parse_anchor_head_for_verifier(
     anchor_raw: &[u8],
@@ -31,16 +54,20 @@ pub fn parse_anchor_head_for_verifier(
     ))
 }
 
-use acdcr_jcs::{
-    parse_wire_canonical_doc, parse_wire_canonical_ndjson, to_canonical_bytes, JcsValue,
-};
-use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::fmt;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundleVersion {
+    V1,
+    V2,
+}
 
-pub const SPEC_VERSION: &str = "acdcr-spec/v0.1-draft";
-const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+impl BundleVersion {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => SPEC_VERSION,
+            Self::V2 => SPEC_VERSION_V2,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -85,7 +112,13 @@ impl VerifyError {
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (exit {}): {}", self.code.symbolic_name(), self.code as i32, self.reason)
+        write!(
+            f,
+            "{} (exit {}): {}",
+            self.code.symbolic_name(),
+            self.code as i32,
+            self.reason
+        )
     }
 }
 
@@ -135,6 +168,7 @@ impl TrustDomain {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventType {
+    // V1 (10 event types)
     RunLeaseIssued,
     CapabilityContractBound,
     PromptAssemblyRecorded,
@@ -145,6 +179,16 @@ pub enum EventType {
     ForensicSnapshotCaptured,
     ShadowSinkExchange,
     RecoveryAttestation,
+    // V2 additive (9 event types, ACDCR-SPEC-11 §3.1)
+    LlmRequestRecorded,
+    LlmStreamCompleted,
+    McpCallIntentRecorded,
+    PolicyDecisionRecorded,
+    McpCallReceiptRecorded,
+    PersistentStateMutationEvaluated,
+    ShellExecEvaluated,
+    WorkspaceCommitAttested,
+    WorkspaceOverlayDispositionRecorded,
 }
 
 impl EventType {
@@ -160,8 +204,58 @@ impl EventType {
             "FORENSIC_SNAPSHOT_CAPTURED" => Some(Self::ForensicSnapshotCaptured),
             "SHADOW_SINK_EXCHANGE" => Some(Self::ShadowSinkExchange),
             "RECOVERY_ATTESTATION" => Some(Self::RecoveryAttestation),
+            "LLM_REQUEST_RECORDED" => Some(Self::LlmRequestRecorded),
+            "LLM_STREAM_COMPLETED" => Some(Self::LlmStreamCompleted),
+            "MCP_CALL_INTENT_RECORDED" => Some(Self::McpCallIntentRecorded),
+            "POLICY_DECISION_RECORDED" => Some(Self::PolicyDecisionRecorded),
+            "MCP_CALL_RECEIPT_RECORDED" => Some(Self::McpCallReceiptRecorded),
+            "PERSISTENT_STATE_MUTATION_EVALUATED" => Some(Self::PersistentStateMutationEvaluated),
+            "SHELL_EXEC_EVALUATED" => Some(Self::ShellExecEvaluated),
+            "WORKSPACE_COMMIT_ATTESTED" => Some(Self::WorkspaceCommitAttested),
+            "WORKSPACE_OVERLAY_DISPOSITION_RECORDED" => {
+                Some(Self::WorkspaceOverlayDispositionRecorded)
+            }
             _ => None,
         }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RunLeaseIssued => "RUN_LEASE_ISSUED",
+            Self::CapabilityContractBound => "CAPABILITY_CONTRACT_BOUND",
+            Self::PromptAssemblyRecorded => "PROMPT_ASSEMBLY_RECORDED",
+            Self::BrokerActionEvaluated => "BROKER_ACTION_EVALUATED",
+            Self::OsSupervisorObservation => "OS_SUPERVISOR_OBSERVATION",
+            Self::DetectionVerdict => "DETECTION_VERDICT",
+            Self::ContainmentStateTransition => "CONTAINMENT_STATE_TRANSITION",
+            Self::ForensicSnapshotCaptured => "FORENSIC_SNAPSHOT_CAPTURED",
+            Self::ShadowSinkExchange => "SHADOW_SINK_EXCHANGE",
+            Self::RecoveryAttestation => "RECOVERY_ATTESTATION",
+            Self::LlmRequestRecorded => "LLM_REQUEST_RECORDED",
+            Self::LlmStreamCompleted => "LLM_STREAM_COMPLETED",
+            Self::McpCallIntentRecorded => "MCP_CALL_INTENT_RECORDED",
+            Self::PolicyDecisionRecorded => "POLICY_DECISION_RECORDED",
+            Self::McpCallReceiptRecorded => "MCP_CALL_RECEIPT_RECORDED",
+            Self::PersistentStateMutationEvaluated => "PERSISTENT_STATE_MUTATION_EVALUATED",
+            Self::ShellExecEvaluated => "SHELL_EXEC_EVALUATED",
+            Self::WorkspaceCommitAttested => "WORKSPACE_COMMIT_ATTESTED",
+            Self::WorkspaceOverlayDispositionRecorded => "WORKSPACE_OVERLAY_DISPOSITION_RECORDED",
+        }
+    }
+
+    pub fn is_v2_only(self) -> bool {
+        matches!(
+            self,
+            Self::LlmRequestRecorded
+                | Self::LlmStreamCompleted
+                | Self::McpCallIntentRecorded
+                | Self::PolicyDecisionRecorded
+                | Self::McpCallReceiptRecorded
+                | Self::PersistentStateMutationEvaluated
+                | Self::ShellExecEvaluated
+                | Self::WorkspaceCommitAttested
+                | Self::WorkspaceOverlayDispositionRecorded
+        )
     }
 
     pub fn required_domain(self) -> TrustDomain {
@@ -169,13 +263,21 @@ impl EventType {
             Self::RunLeaseIssued | Self::CapabilityContractBound => TrustDomain::PolicyAuthority,
             Self::PromptAssemblyRecorded
             | Self::BrokerActionEvaluated
-            | Self::ShadowSinkExchange => TrustDomain::BrokerGateway,
-            Self::OsSupervisorObservation | Self::ForensicSnapshotCaptured => {
-                TrustDomain::OsSupervisor
-            }
-            Self::DetectionVerdict => TrustDomain::DetectionEngine,
+            | Self::ShadowSinkExchange
+            | Self::LlmRequestRecorded
+            | Self::LlmStreamCompleted
+            | Self::McpCallIntentRecorded
+            | Self::McpCallReceiptRecorded
+            | Self::PersistentStateMutationEvaluated
+            | Self::ShellExecEvaluated => TrustDomain::BrokerGateway,
+            Self::OsSupervisorObservation
+            | Self::ForensicSnapshotCaptured
+            | Self::WorkspaceOverlayDispositionRecorded => TrustDomain::OsSupervisor,
+            Self::DetectionVerdict | Self::PolicyDecisionRecorded => TrustDomain::DetectionEngine,
             Self::ContainmentStateTransition => TrustDomain::ContainmentController,
-            Self::RecoveryAttestation => TrustDomain::RecoveryVerifier,
+            Self::RecoveryAttestation | Self::WorkspaceCommitAttested => {
+                TrustDomain::RecoveryVerifier
+            }
         }
     }
 }
@@ -224,7 +326,16 @@ pub struct BundleRawInputs<'a> {
     pub attestation_bytes: Option<&'a [u8]>,
 }
 
-fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
+/// Content-addressed blob observed inside `<bundle>/blobs/sha256/<hex64>.bin`
+/// after Phase A regular-file/no-symlink checks and Phase B streaming size-cap hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedBlob {
+    pub sha256_filename_hex: String,
+    pub size_bytes: u64,
+    pub computed_sha256_hex: String,
+}
+
+pub(crate) fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -256,7 +367,35 @@ fn get_exact_object<'a>(
     Ok(map)
 }
 
-fn get_obj_any<'a>(val: &'a JcsValue, ctx: &str) -> Result<HashMap<&'a str, &'a JcsValue>, VerifyError> {
+fn get_strict_v2_payload<'a>(
+    val: &'a JcsValue,
+    required_keys: &[&str],
+    ctx: &str,
+) -> Result<(HashMap<&'a str, &'a JcsValue>, Vec<DeclaredBlob>), VerifyError> {
+    let entries = val
+        .as_object()
+        .ok_or_else(|| schema_err(format!("{ctx}: expected JSON object")))?;
+    let allowed: HashSet<&str> = required_keys.iter().copied().collect();
+    let mut map = HashMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        if !allowed.contains(k.as_str()) && k != "blobs_present" {
+            return Err(schema_err(format!("{ctx}: unknown field '{k}'")));
+        }
+        map.insert(k.as_str(), v);
+    }
+    for &req in required_keys {
+        if !map.contains_key(req) {
+            return Err(schema_err(format!("{ctx}: missing required field '{req}'")));
+        }
+    }
+    let blobs = parse_optional_blobs_present(&map, ctx)?;
+    Ok((map, blobs))
+}
+
+fn get_obj_any<'a>(
+    val: &'a JcsValue,
+    ctx: &str,
+) -> Result<HashMap<&'a str, &'a JcsValue>, VerifyError> {
     let entries = val
         .as_object()
         .ok_or_else(|| schema_err(format!("{ctx}: expected JSON object")))?;
@@ -267,40 +406,129 @@ fn get_obj_any<'a>(val: &'a JcsValue, ctx: &str) -> Result<HashMap<&'a str, &'a 
     Ok(map)
 }
 
+fn req_str<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<&'a str, VerifyError> {
+    map.get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected string")))
+}
+
 fn req_nonempty_str<'a>(
     map: &HashMap<&'a str, &'a JcsValue>,
     field: &str,
     ctx: &str,
 ) -> Result<&'a str, VerifyError> {
-    let s = map
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected string")))?;
+    let s = req_str(map, field, ctx)?;
     if s.is_empty() {
         return Err(schema_err(format!("{ctx}.{field}: string must not be empty")));
     }
     Ok(s)
 }
 
-fn req_spec_version<'a>(map: &HashMap<&'a str, &'a JcsValue>, ctx: &str) -> Result<(), VerifyError> {
-    let sv = req_nonempty_str(map, "spec_version", ctx)?;
-    if sv != SPEC_VERSION {
+fn req_const_str(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    expected: &str,
+    ctx: &str,
+) -> Result<(), VerifyError> {
+    let actual = req_nonempty_str(map, field, ctx)?;
+    if actual != expected {
         return Err(schema_err(format!(
-            "{ctx}.spec_version: expected '{SPEC_VERSION}', got '{sv}'"
+            "{ctx}.{field}: expected '{expected}', got '{actual}'"
         )));
     }
     Ok(())
 }
 
-fn req_nonneg_int(map: &HashMap<&str, &JcsValue>, field: &str, ctx: &str) -> Result<i64, VerifyError> {
-    let n = map
-        .get(field)
+fn req_spec_version_exact(
+    map: &HashMap<&str, &JcsValue>,
+    expected: BundleVersion,
+    ctx: &str,
+) -> Result<(), VerifyError> {
+    let sv = req_nonempty_str(map, "spec_version", ctx)?;
+    if sv != expected.as_str() {
+        return Err(schema_err(format!(
+            "{ctx}.spec_version: expected '{}', got '{sv}'",
+            expected.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn req_bool(map: &HashMap<&str, &JcsValue>, field: &str, ctx: &str) -> Result<bool, VerifyError> {
+    map.get(field)
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected boolean")))
+}
+
+fn req_safe_int(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<i64, VerifyError> {
+    map.get(field)
         .and_then(|v| v.as_i64())
-        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected integer")))?;
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected integer")))
+}
+
+fn req_nonneg_int(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<i64, VerifyError> {
+    let n = req_safe_int(map, field, ctx)?;
     if n < 0 {
         return Err(schema_err(format!("{ctx}.{field}: must be >= 0")));
     }
     Ok(n)
+}
+
+fn req_pos_int(map: &HashMap<&str, &JcsValue>, field: &str, ctx: &str) -> Result<i64, VerifyError> {
+    let n = req_safe_int(map, field, ctx)?;
+    if n < 1 {
+        return Err(schema_err(format!("{ctx}.{field}: must be >= 1")));
+    }
+    Ok(n)
+}
+
+fn req_nullable_nonneg_int(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<i64>, VerifyError> {
+    let val = *map
+        .get(field)
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: missing required field")))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let n = val
+        .as_i64()
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected integer or null")))?;
+    if n < 0 {
+        return Err(schema_err(format!("{ctx}.{field}: must be >= 0")));
+    }
+    Ok(Some(n))
+}
+
+fn req_nullable_safe_int(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<i64>, VerifyError> {
+    let val = *map
+        .get(field)
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: missing required field")))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let n = val
+        .as_i64()
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected integer or null")))?;
+    Ok(Some(n))
 }
 
 fn req_hex<'a>(
@@ -321,6 +549,146 @@ fn req_hex<'a>(
     Ok(s)
 }
 
+fn req_nullable_hex64<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<&'a str>, VerifyError> {
+    let val = *map
+        .get(field)
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: missing required field")))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected hex64 string or null")))?;
+    if !is_lower_hex_len(s, 64) {
+        return Err(schema_err(format!(
+            "{ctx}.{field}: expected 64-char lowercase hex"
+        )));
+    }
+    Ok(Some(s))
+}
+
+fn req_nullable_str<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<&'a str>, VerifyError> {
+    let val = *map
+        .get(field)
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: missing required field")))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected string or null")))?;
+    Ok(Some(s))
+}
+
+fn req_nullable_nonempty_str<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<&'a str>, VerifyError> {
+    let Some(s) = req_nullable_str(map, field, ctx)? else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Err(schema_err(format!("{ctx}.{field}: string must not be empty")));
+    }
+    Ok(Some(s))
+}
+
+fn req_nonneg_int_array(
+    map: &HashMap<&str, &JcsValue>,
+    field: &str,
+    ctx: &str,
+) -> Result<Vec<i64>, VerifyError> {
+    let arr = map
+        .get(field)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| schema_err(format!("{ctx}.{field}: expected array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let n = item.as_i64().ok_or_else(|| {
+            schema_err(format!("{ctx}.{field}[{i}]: expected non-negative integer"))
+        })?;
+        if n < 0 {
+            return Err(schema_err(format!("{ctx}.{field}[{i}]: must be >= 0")));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
+fn req_enum<'a>(
+    map: &HashMap<&'a str, &'a JcsValue>,
+    field: &str,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<&'a str, VerifyError> {
+    let val = req_nonempty_str(map, field, ctx)?;
+    if !allowed.contains(&val) {
+        return Err(schema_err(format!(
+            "{ctx}.{field}: invalid enum value '{val}'"
+        )));
+    }
+    Ok(val)
+}
+
+const WRITE_CLASSES: &[&str] = &["READ_ONLY", "SAFE_TO_KEEP", "MUST_COMPENSATE", "UNKNOWN"];
+const POLICY_DECISIONS: &[&str] = &["ALLOW", "HOLD", "BLOCK"];
+
+struct DeclaredBlob {
+    sha256: String,
+    size_bytes: u64,
+}
+
+fn parse_optional_blobs_present(
+    map: &HashMap<&str, &JcsValue>,
+    ctx: &str,
+) -> Result<Vec<DeclaredBlob>, VerifyError> {
+    let Some(&val) = map.get("blobs_present") else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| schema_err(format!("{ctx}.blobs_present: expected array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let bctx = format!("{ctx}.blobs_present[{i}]");
+        let bm = get_exact_object(item, &["sha256", "size_bytes"], &bctx)?;
+        let sha256 = req_hex(&bm, "sha256", 64, &bctx)?.to_string();
+        let size_bytes = req_nonneg_int(&bm, "size_bytes", &bctx)? as u64;
+        out.push(DeclaredBlob { sha256, size_bytes });
+    }
+    Ok(out)
+}
+
+struct WriteSummary {
+    must_compensate: i64,
+    compensated: i64,
+    _safe_to_keep: i64,
+    unknown: i64,
+}
+
+fn parse_write_summary(val: &JcsValue, ctx: &str) -> Result<WriteSummary, VerifyError> {
+    let ws_map = get_exact_object(
+        val,
+        &["must_compensate", "compensated", "safe_to_keep", "unknown"],
+        ctx,
+    )?;
+    Ok(WriteSummary {
+        must_compensate: req_nonneg_int(&ws_map, "must_compensate", ctx)?,
+        compensated: req_nonneg_int(&ws_map, "compensated", ctx)?,
+        _safe_to_keep: req_nonneg_int(&ws_map, "safe_to_keep", ctx)?,
+        unknown: req_nonneg_int(&ws_map, "unknown", ctx)?,
+    })
+}
+
 fn without_fields(val: &JcsValue, omit: &[&str]) -> JcsValue {
     let entries = val.as_object().expect("already validated as object");
     let filtered: Vec<(String, JcsValue)> = entries
@@ -332,9 +700,8 @@ fn without_fields(val: &JcsValue, omit: &[&str]) -> JcsValue {
 }
 
 pub fn compute_record_hash(unsigned_record: &JcsValue) -> Result<String, VerifyError> {
-    let jcs_bytes = to_canonical_bytes(unsigned_record).map_err(|e| {
-        VerifyError::new(ExitCode::JcsCanonicalizationError, e.to_string())
-    })?;
+    let jcs_bytes = to_canonical_bytes(unsigned_record)
+        .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, e.to_string()))?;
     let mut hasher = Sha256::new();
     hasher.update(b"ACDCR-RECORD-V1\0");
     hasher.update(&jcs_bytes);
@@ -346,8 +713,46 @@ struct ParsedTrustKey {
     public_key_hex: String,
 }
 
+enum EventMeta {
+    None,
+    LlmRequest {
+        call_id: String,
+    },
+    McpCallIntent {
+        call_id: String,
+        write_class: String,
+    },
+    PolicyDecision {
+        call_id: String,
+        intent_seq: i64,
+        decision: String,
+    },
+    OsInSlotShellExec {
+        call_id: String,
+        all_five_isolated: bool,
+    },
+    OsPreCommitOverlayStaged {
+        scope_id: String,
+        cgroup_procs_empty: bool,
+        overlay_merged_unmounted: bool,
+        lowerdir_pre_tree_sha256: String,
+        upperdir_diff_sha256: String,
+        expected_post_tree_sha256: String,
+    },
+    WorkspaceCommitAttested {
+        scope_id: String,
+        verified_staged_seq: i64,
+        lowerdir_pre_tree_sha256: String,
+        upperdir_diff_sha256: String,
+        expected_post_tree_sha256: String,
+    },
+}
+
 struct ParsedEvent {
+    session_id: Option<String>,
     run_id: String,
+    slot_id: Option<String>,
+    agent_id: Option<String>,
     seq: i64,
     trust_domain: TrustDomain,
     event_type: EventType,
@@ -356,10 +761,13 @@ struct ParsedEvent {
     signer_key_id: String,
     signature_hex: String,
     unsigned_jcs: JcsValue,
+    transitions_to_recovered: bool,
+    meta: EventMeta,
 }
 
 struct ParsedAnchor {
     bundle_id: String,
+    session_id: Option<String>,
     run_id: String,
     head_seq: i64,
     head_record_hash: String,
@@ -372,21 +780,35 @@ struct ParsedAnchor {
 
 struct ParsedAttestation {
     bundle_id: String,
+    session_id: Option<String>,
     run_id: String,
+    slot_id: Option<String>,
     verified_head_seq: i64,
     verified_head_record_hash: String,
+    workspace_disposition_sha256: Option<String>,
     baseline_created_seq: i64,
     signer_key_id: String,
     signature_hex: String,
     unsigned_jcs: JcsValue,
 }
 
-fn verify_strict_ed25519(vk: &VerifyingKey, msg: &[u8], sig_hex: &str, ctx: &str) -> Result<(), VerifyError> {
+fn verify_strict_ed25519(
+    vk: &VerifyingKey,
+    msg: &[u8],
+    sig_hex: &str,
+    ctx: &str,
+) -> Result<(), VerifyError> {
     let sig_vec = hex::decode(sig_hex).map_err(|_| {
-        VerifyError::new(ExitCode::SignatureOrDomainError, format!("{ctx}: invalid signature hex"))
+        VerifyError::new(
+            ExitCode::SignatureOrDomainError,
+            format!("{ctx}: invalid signature hex"),
+        )
     })?;
     let sig_arr: [u8; 64] = sig_vec.try_into().map_err(|_| {
-        VerifyError::new(ExitCode::SignatureOrDomainError, format!("{ctx}: signature length != 64"))
+        VerifyError::new(
+            ExitCode::SignatureOrDomainError,
+            format!("{ctx}: signature length != 64"),
+        )
     })?;
     let sig = Signature::from_bytes(&sig_arr);
     vk.verify_strict(msg, &sig).map_err(|_| {
@@ -397,34 +819,61 @@ fn verify_strict_ed25519(vk: &VerifyingKey, msg: &[u8], sig_hex: &str, ctx: &str
     })
 }
 
-/// Executes Phases B through F in exact `SPEC-CLI-003` precedence order.
+/// Backward-compatible verifier entry point (delegates with empty observed blobs).
 pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<VerificationReport, VerifyError> {
+    verify_bundle_inputs_with_blobs(inputs, &[])
+}
+
+/// Executes Phases B through F in exact `SPEC-CLI-003` + `ACDCR-SPEC-11`/`ACDCR-SPEC-12` precedence order.
+pub fn verify_bundle_inputs_with_blobs(
+    inputs: &BundleRawInputs<'_>,
+    observed_blobs: &[ObservedBlob],
+) -> Result<VerificationReport, VerifyError> {
     // =========================================================================
     // PHASE B: Restricted-JCS Parse & Wire-Canonical Verification (Exit 10)
     // =========================================================================
-    let ts_jcs = parse_wire_canonical_doc(inputs.trust_store_bytes)
-        .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, format!("trust_store: {e}")))?;
+    let ts_jcs = parse_wire_canonical_doc(inputs.trust_store_bytes).map_err(|e| {
+        VerifyError::new(
+            ExitCode::JcsCanonicalizationError,
+            format!("trust_store: {e}"),
+        )
+    })?;
     let manifest_jcs = parse_wire_canonical_doc(inputs.manifest_bytes)
         .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, format!("manifest: {e}")))?;
     let events_jcs = parse_wire_canonical_ndjson(inputs.events_bytes)
         .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, format!("events: {e}")))?;
-    let anchor_jcs = parse_wire_canonical_doc(inputs.anchor_bytes)
-        .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, format!("chain_head: {e}")))?;
+    let anchor_jcs = parse_wire_canonical_doc(inputs.anchor_bytes).map_err(|e| {
+        VerifyError::new(ExitCode::JcsCanonicalizationError, format!("chain_head: {e}"))
+    })?;
     let att_jcs = match inputs.attestation_bytes {
-        Some(raw) => Some(
-            parse_wire_canonical_doc(raw).map_err(|e| {
-                VerifyError::new(ExitCode::JcsCanonicalizationError, format!("recovery_attestation: {e}"))
-            })?,
-        ),
+        Some(raw) => Some(parse_wire_canonical_doc(raw).map_err(|e| {
+            VerifyError::new(
+                ExitCode::JcsCanonicalizationError,
+                format!("recovery_attestation: {e}"),
+            )
+        })?),
         None => None,
     };
 
     // =========================================================================
-    // PHASE C: Schema, Type & Security Invariant Validation (Exit 11)
+    // PHASE C: Dual-Version Dispatch, Schema & Security Invariant Validation (Exit 11)
     // =========================================================================
+    // 0. Dispatch strictly on manifest.spec_version (`SPEC-V2-ENV-002`)
+    let man_raw_map = get_obj_any(&manifest_jcs, "manifest")?;
+    let manifest_sv = req_nonempty_str(&man_raw_map, "spec_version", "manifest")?;
+    let version = match manifest_sv {
+        SPEC_VERSION => BundleVersion::V1,
+        SPEC_VERSION_V2 => BundleVersion::V2,
+        other => {
+            return Err(schema_err(format!(
+                "manifest.spec_version: unsupported spec_version '{other}'"
+            )));
+        }
+    };
+
     // 1. TrustStore
     let ts_map = get_exact_object(&ts_jcs, &["spec_version", "keys"], "trust_store")?;
-    req_spec_version(&ts_map, "trust_store")?;
+    req_spec_version_exact(&ts_map, version, "trust_store")?;
     let keys_arr = ts_map
         .get("keys")
         .and_then(|v| v.as_array())
@@ -446,10 +895,7 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         let trust_domain = TrustDomain::from_str(dom_str)
             .ok_or_else(|| schema_err(format!("{ctx}.trust_domain: invalid domain '{dom_str}'")))?;
         let pub_hex = req_hex(&km, "public_key_hex", 64, &ctx)?;
-        let sealed = km
-            .get("off_host_sealed")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| schema_err(format!("{ctx}.off_host_sealed: expected boolean")))?;
+        let sealed = req_bool(&km, "off_host_sealed", &ctx)?;
         if trust_domain == TrustDomain::RecoveryVerifier && !sealed {
             return Err(schema_err(format!(
                 "{ctx}: recovery_verifier key MUST have off_host_sealed=true (SPEC-SIG-003)"
@@ -473,47 +919,105 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
     }
 
     // 2. Manifest
-    let man_map = get_exact_object(
-        &manifest_jcs,
-        &["spec_version", "bundle_id", "run_id", "agent_id", "created_at_unix_ms"],
-        "manifest",
-    )?;
-    req_spec_version(&man_map, "manifest")?;
+    let man_fields: &[&str] = match version {
+        BundleVersion::V1 => &[
+            "spec_version",
+            "bundle_id",
+            "run_id",
+            "agent_id",
+            "created_at_unix_ms",
+        ],
+        BundleVersion::V2 => &[
+            "spec_version",
+            "bundle_id",
+            "session_id",
+            "run_id",
+            "slot_id",
+            "agent_id",
+            "created_at_unix_ms",
+        ],
+    };
+    let man_map = get_exact_object(&manifest_jcs, man_fields, "manifest")?;
+    req_spec_version_exact(&man_map, version, "manifest")?;
     let manifest_bundle_id = req_nonempty_str(&man_map, "bundle_id", "manifest")?.to_string();
+    let manifest_session_id = if version == BundleVersion::V2 {
+        Some(req_nonempty_str(&man_map, "session_id", "manifest")?.to_string())
+    } else {
+        None
+    };
     let manifest_run_id = req_nonempty_str(&man_map, "run_id", "manifest")?.to_string();
-    let _manifest_agent_id = req_nonempty_str(&man_map, "agent_id", "manifest")?;
+    let manifest_slot_id = if version == BundleVersion::V2 {
+        Some(req_nonempty_str(&man_map, "slot_id", "manifest")?.to_string())
+    } else {
+        None
+    };
+    let manifest_agent_id = req_nonempty_str(&man_map, "agent_id", "manifest")?.to_string();
     let _manifest_created = req_nonneg_int(&man_map, "created_at_unix_ms", "manifest")?;
 
-    // 3. Events Schema & Payload Security Invariants (SPEC-CHAIN-001, SPEC-CHAIN-006)
+    // 3. Events Schema & Payload Security Invariants
+    let ev_fields: &[&str] = match version {
+        BundleVersion::V1 => &[
+            "spec_version",
+            "run_id",
+            "seq",
+            "timestamp_unix_ms",
+            "trust_domain",
+            "event_type",
+            "payload",
+            "prev_hash",
+            "record_hash",
+            "signer_key_id",
+            "signature",
+        ],
+        BundleVersion::V2 => &[
+            "spec_version",
+            "session_id",
+            "run_id",
+            "slot_id",
+            "agent_id",
+            "seq",
+            "timestamp_unix_ms",
+            "trust_domain",
+            "event_type",
+            "payload",
+            "prev_hash",
+            "record_hash",
+            "signer_key_id",
+            "signature",
+        ],
+    };
+
     let mut parsed_events: Vec<ParsedEvent> = Vec::with_capacity(events_jcs.len());
     let mut current_state: Option<ContainmentState> = None;
     let mut attested_in_torn_down = false;
+    let mut has_unresolved_unknown_write = false;
+    let mut unconsumed_commit_attestations: HashSet<usize> = HashSet::new();
+    let mut latest_disposition_post_tree_sha256: Option<String> = None;
+    let mut declared_blobs: Vec<DeclaredBlob> = Vec::new();
 
     for (idx, ev_val) in events_jcs.iter().enumerate() {
         let ctx = format!("events[{idx}]");
-        let em = get_exact_object(
-            ev_val,
-            &[
-                "spec_version",
-                "run_id",
-                "seq",
-                "timestamp_unix_ms",
-                "trust_domain",
-                "event_type",
-                "payload",
-                "prev_hash",
-                "record_hash",
-                "signer_key_id",
-                "signature",
-            ],
-            &ctx,
-        )?;
-        req_spec_version(&em, &ctx)?;
+        let em = get_exact_object(ev_val, ev_fields, &ctx)?;
+        req_spec_version_exact(&em, version, &ctx)?;
+
+        let session_id = if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&em, "session_id", &ctx)?.to_string())
+        } else {
+            None
+        };
         let run_id = req_nonempty_str(&em, "run_id", &ctx)?.to_string();
-        let seq = em
-            .get("seq")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| schema_err(format!("{ctx}.seq: expected integer")))?;
+        let slot_id = if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&em, "slot_id", &ctx)?.to_string())
+        } else {
+            None
+        };
+        let agent_id = if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&em, "agent_id", &ctx)?.to_string())
+        } else {
+            None
+        };
+
+        let seq = req_safe_int(&em, "seq", &ctx)?;
         let _ts = req_nonneg_int(&em, "timestamp_unix_ms", &ctx)?;
         let dom_str = req_nonempty_str(&em, "trust_domain", &ctx)?;
         let trust_domain = TrustDomain::from_str(dom_str)
@@ -521,17 +1025,31 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         let et_str = req_nonempty_str(&em, "event_type", &ctx)?;
         let event_type = EventType::from_str(et_str)
             .ok_or_else(|| schema_err(format!("{ctx}.event_type: invalid enum '{et_str}'")))?;
+        if version == BundleVersion::V1 && event_type.is_v2_only() {
+            return Err(schema_err(format!(
+                "{ctx}.event_type: '{et_str}' is not permitted in v0.1-draft bundles (SPEC-V2-ENV-002)"
+            )));
+        }
+
+        // CRITICAL: Never check (event_type, trust_domain) authorization (SPEC-SIG-004) in Phase C!
+        // That check MUST execute strictly in Phase E (Exit 13).
+
         let payload_val = *em.get("payload").unwrap();
-        let payload_map = get_obj_any(payload_val, &format!("{ctx}.payload"))?;
+        let pctx = format!("{ctx}.payload");
         let prev_hash = req_hex(&em, "prev_hash", 64, &ctx)?.to_string();
         let record_hash = req_hex(&em, "record_hash", 64, &ctx)?.to_string();
         let signer_key_id = req_nonempty_str(&em, "signer_key_id", &ctx)?.to_string();
         let signature_hex = req_hex(&em, "signature", 128, &ctx)?.to_string();
 
-        // Payload invariants (SPEC-CHAIN-006)
+        let mut transitions_to_recovered = false;
+        let mut meta = EventMeta::None;
+
         match event_type {
             EventType::DetectionVerdict => {
-                let pctx = format!("{ctx}.payload");
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
                 let sc = req_nonempty_str(&payload_map, "source_channel", &pctx)?;
                 if sc != "deterministic" && sc != "ml" {
                     return Err(schema_err(format!("{pctx}.source_channel: invalid '{sc}'")));
@@ -553,9 +1071,15 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                         "{pctx}.evaluated_through_seq ({eval_seq}) exceeds event seq ({seq})"
                     )));
                 }
+                if version == BundleVersion::V2 {
+                    let _canon_log = req_hex(&payload_map, "canonical_event_log_hash", 64, &pctx)?;
+                }
             }
             EventType::ContainmentStateTransition => {
-                let pctx = format!("{ctx}.payload");
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
                 let from_s = req_nonempty_str(&payload_map, "from_state", &pctx)?;
                 let to_s = req_nonempty_str(&payload_map, "to_state", &pctx)?;
                 let from_st = ContainmentState::from_str(from_s)
@@ -589,17 +1113,28 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                             "{pctx}: RECOVERED transition requires prior RECOVERY_ATTESTATION while TORN_DOWN"
                         )));
                     }
+                    transitions_to_recovered = true;
                 }
                 current_state = Some(to_st);
             }
             EventType::RecoveryAttestation => {
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
                 if current_state == Some(ContainmentState::TornDown) {
                     attested_in_torn_down = true;
                 }
             }
             EventType::ShadowSinkExchange => {
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
                 match current_state {
-                    Some(st) if st >= ContainmentState::Snapshotted && st < ContainmentState::Recovered => {}
+                    Some(st)
+                        if st >= ContainmentState::Snapshotted
+                            && st < ContainmentState::Recovered => {}
                     _ => {
                         return Err(schema_err(format!(
                             "{ctx}: SHADOW_SINK_EXCHANGE permitted only after SNAPSHOTTED and before RECOVERED"
@@ -607,11 +1142,815 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                     }
                 }
             }
-            _ => {}
+            EventType::OsSupervisorObservation => {
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                    if payload_map.contains_key("observation_kind") {
+                        let obs_kind = req_nonempty_str(&payload_map, "observation_kind", &pctx)?;
+                        if obs_kind == "in_slot_shell_exec" {
+                            let call_id =
+                                req_nonempty_str(&payload_map, "call_id", &pctx)?.to_string();
+                            let cgroup_isolated = req_bool(&payload_map, "cgroup_isolated", &pctx)?;
+                            let netns_isolated = req_bool(&payload_map, "netns_isolated", &pctx)?;
+                            let mntns_overlay_isolated =
+                                req_bool(&payload_map, "mntns_overlay_isolated", &pctx)?;
+                            let no_new_privs = req_bool(&payload_map, "no_new_privs", &pctx)?;
+                            let seccomp_enforced =
+                                req_bool(&payload_map, "seccomp_enforced", &pctx)?;
+                            meta = EventMeta::OsInSlotShellExec {
+                                call_id,
+                                all_five_isolated: cgroup_isolated
+                                    && netns_isolated
+                                    && mntns_overlay_isolated
+                                    && no_new_privs
+                                    && seccomp_enforced,
+                            };
+                        } else if obs_kind == "pre_commit_overlay_staged" {
+                            let scope_id =
+                                req_nonempty_str(&payload_map, "scope_id", &pctx)?.to_string();
+                            let cgroup_procs_empty =
+                                req_bool(&payload_map, "cgroup_procs_empty", &pctx)?;
+                            let overlay_merged_unmounted =
+                                req_bool(&payload_map, "overlay_merged_unmounted", &pctx)?;
+                            let lowerdir_pre_tree_sha256 =
+                                req_hex(&payload_map, "lowerdir_pre_tree_sha256", 64, &pctx)?
+                                    .to_string();
+                            let upperdir_diff_sha256 =
+                                req_hex(&payload_map, "upperdir_diff_sha256", 64, &pctx)?
+                                    .to_string();
+                            let expected_post_tree_sha256 =
+                                req_hex(&payload_map, "expected_post_tree_sha256", 64, &pctx)?
+                                    .to_string();
+                            meta = EventMeta::OsPreCommitOverlayStaged {
+                                scope_id,
+                                cgroup_procs_empty,
+                                overlay_merged_unmounted,
+                                lowerdir_pre_tree_sha256,
+                                upperdir_diff_sha256,
+                                expected_post_tree_sha256,
+                            };
+                        }
+                    }
+                }
+            }
+            EventType::RunLeaseIssued
+            | EventType::CapabilityContractBound
+            | EventType::PromptAssemblyRecorded
+            | EventType::BrokerActionEvaluated
+            | EventType::ForensicSnapshotCaptured => {
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version == BundleVersion::V2 {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
+            }
+            // =================================================================
+            // 9 Additive V2 EventTypes (`ACDCR-SPEC-11` §3.1 & `ACDCR-SPEC-12` §4)
+            // =================================================================
+            EventType::LlmRequestRecorded => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "provider_wire_format",
+                        "endpoint_path",
+                        "model",
+                        "streaming",
+                        "request_body_sha256",
+                        "request_bytes",
+                        "prompt_taint_active",
+                        "taint_source_seqs",
+                        "peer_pid",
+                        "peer_uid",
+                        "peer_gid",
+                        "peer_pidfd_verified",
+                        "peer_cgroup_verified",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "llm_request", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?.to_string();
+                req_enum(
+                    &pm,
+                    "provider_wire_format",
+                    &[
+                        "openai_chat_completions",
+                        "openai_responses",
+                        "anthropic_messages",
+                    ],
+                    &pctx,
+                )?;
+                req_nonempty_str(&pm, "endpoint_path", &pctx)?;
+                req_nonempty_str(&pm, "model", &pctx)?;
+                req_bool(&pm, "streaming", &pctx)?;
+                req_hex(&pm, "request_body_sha256", 64, &pctx)?;
+                req_nonneg_int(&pm, "request_bytes", &pctx)?;
+                req_bool(&pm, "prompt_taint_active", &pctx)?;
+                req_nonneg_int_array(&pm, "taint_source_seqs", &pctx)?;
+                req_pos_int(&pm, "peer_pid", &pctx)?;
+                req_nonneg_int(&pm, "peer_uid", &pctx)?;
+                req_nonneg_int(&pm, "peer_gid", &pctx)?;
+                req_bool(&pm, "peer_pidfd_verified", &pctx)?;
+                req_bool(&pm, "peer_cgroup_verified", &pctx)?;
+                meta = EventMeta::LlmRequest { call_id };
+            }
+            EventType::LlmStreamCompleted => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "request_seq",
+                        "http_status",
+                        "stream_status",
+                        "stream_raw_sha256",
+                        "stream_bytes",
+                        "forwarded_to_guest_sha256",
+                        "forwarded_to_guest_bytes",
+                        "assembled_text_sha256",
+                        "chunk_count",
+                        "extracted_tool_call_count",
+                        "ttft_mono_ms",
+                        "duration_mono_ms",
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "finish_reason",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "llm_stream_complete", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?;
+                let request_seq = req_nonneg_int(&pm, "request_seq", &pctx)?;
+                req_nonneg_int(&pm, "http_status", &pctx)?;
+                req_enum(
+                    &pm,
+                    "stream_status",
+                    &[
+                        "COMPLETED",
+                        "CLIENT_ABORTED",
+                        "UPSTREAM_ERROR",
+                        "TIMEOUT",
+                        "BOUNDED_CAP_EXCEEDED",
+                    ],
+                    &pctx,
+                )?;
+                req_hex(&pm, "stream_raw_sha256", 64, &pctx)?;
+                let stream_bytes = req_nonneg_int(&pm, "stream_bytes", &pctx)?;
+                req_hex(&pm, "forwarded_to_guest_sha256", 64, &pctx)?;
+                let forwarded_bytes = req_nonneg_int(&pm, "forwarded_to_guest_bytes", &pctx)?;
+                req_hex(&pm, "assembled_text_sha256", 64, &pctx)?;
+                req_nonneg_int(&pm, "chunk_count", &pctx)?;
+                req_nonneg_int(&pm, "extracted_tool_call_count", &pctx)?;
+                req_nonneg_int(&pm, "ttft_mono_ms", &pctx)?;
+                req_nonneg_int(&pm, "duration_mono_ms", &pctx)?;
+                req_nullable_nonneg_int(&pm, "prompt_tokens", &pctx)?;
+                req_nullable_nonneg_int(&pm, "completion_tokens", &pctx)?;
+                req_nullable_str(&pm, "finish_reason", &pctx)?;
+
+                if forwarded_bytes > stream_bytes {
+                    return Err(schema_err(format!(
+                        "{pctx}: forwarded_to_guest_bytes ({forwarded_bytes}) exceeds stream_bytes ({stream_bytes})"
+                    )));
+                }
+                if request_seq >= idx as i64 {
+                    return Err(schema_err(format!(
+                        "{pctx}.request_seq ({request_seq}) must be < record index ({idx})"
+                    )));
+                }
+                let req_ev = &parsed_events[request_seq as usize];
+                match &req_ev.meta {
+                    EventMeta::LlmRequest {
+                        call_id: req_call_id,
+                    } if req_ev.event_type == EventType::LlmRequestRecorded
+                        && req_call_id == call_id => {}
+                    _ => {
+                        return Err(schema_err(format!(
+                            "{pctx}.request_seq ({request_seq}) does not point to LLM_REQUEST_RECORDED with matching call_id '{call_id}'"
+                        )));
+                    }
+                }
+            }
+            EventType::McpCallIntentRecorded => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "jsonrpc_method",
+                        "envelope_format",
+                        "target_uri",
+                        "arguments_raw_sha256",
+                        "arguments_bytes",
+                        "lease_id",
+                        "declared_sink_type",
+                        "write_class",
+                        "taint_active",
+                        "originating_llm_seq",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "mcp_call_intent", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?.to_string();
+                req_enum(&pm, "jsonrpc_method", &["tools/call", "resources/read"], &pctx)?;
+                req_enum(
+                    &pm,
+                    "envelope_format",
+                    &["jsonrpc_2_0_nested", "v1_flat_compat"],
+                    &pctx,
+                )?;
+                req_nonempty_str(&pm, "target_uri", &pctx)?;
+                req_hex(&pm, "arguments_raw_sha256", 64, &pctx)?;
+                req_nonneg_int(&pm, "arguments_bytes", &pctx)?;
+                req_nonempty_str(&pm, "lease_id", &pctx)?;
+                req_nullable_nonempty_str(&pm, "declared_sink_type", &pctx)?;
+                let write_class = req_enum(&pm, "write_class", WRITE_CLASSES, &pctx)?.to_string();
+                req_bool(&pm, "taint_active", &pctx)?;
+                req_nullable_nonneg_int(&pm, "originating_llm_seq", &pctx)?;
+                meta = EventMeta::McpCallIntent {
+                    call_id,
+                    write_class,
+                };
+            }
+            EventType::PolicyDecisionRecorded => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "intent_seq",
+                        "decision",
+                        "verdict_seq",
+                        "engine_version",
+                        "ruleset_hash",
+                        "contract_id",
+                        "evaluated_through_seq",
+                        "canonical_event_log_hash",
+                        "reason_code",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "policy_decision", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?.to_string();
+                let intent_seq = req_nonneg_int(&pm, "intent_seq", &pctx)?;
+                let decision = req_enum(&pm, "decision", POLICY_DECISIONS, &pctx)?.to_string();
+                let verdict_seq = req_nullable_nonneg_int(&pm, "verdict_seq", &pctx)?;
+                req_nonempty_str(&pm, "engine_version", &pctx)?;
+                req_hex(&pm, "ruleset_hash", 64, &pctx)?;
+                req_nonempty_str(&pm, "contract_id", &pctx)?;
+                let eval_seq = req_nonneg_int(&pm, "evaluated_through_seq", &pctx)?;
+                req_hex(&pm, "canonical_event_log_hash", 64, &pctx)?;
+                req_nonempty_str(&pm, "reason_code", &pctx)?;
+
+                if intent_seq >= idx as i64 {
+                    return Err(schema_err(format!(
+                        "{pctx}.intent_seq ({intent_seq}) must be < record index ({idx})"
+                    )));
+                }
+                if eval_seq > idx as i64 {
+                    return Err(schema_err(format!(
+                        "{pctx}.evaluated_through_seq ({eval_seq}) must be <= record index ({idx})"
+                    )));
+                }
+                if let Some(vs) = verdict_seq {
+                    if vs >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.verdict_seq ({vs}) must be < record index ({idx})"
+                        )));
+                    }
+                    if parsed_events[vs as usize].event_type != EventType::DetectionVerdict {
+                        return Err(schema_err(format!(
+                            "{pctx}.verdict_seq ({vs}) must point to DETECTION_VERDICT"
+                        )));
+                    }
+                }
+                meta = EventMeta::PolicyDecision {
+                    call_id,
+                    intent_seq,
+                    decision,
+                };
+            }
+            EventType::McpCallReceiptRecorded => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "intent_seq",
+                        "decision_seq",
+                        "executed",
+                        "outcome",
+                        "result_raw_sha256",
+                        "result_bytes",
+                        "result_tainted",
+                        "duration_mono_ms",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "mcp_call_receipt", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?;
+                let intent_seq = req_nonneg_int(&pm, "intent_seq", &pctx)?;
+                let decision_seq = req_nullable_nonneg_int(&pm, "decision_seq", &pctx)?;
+                let executed = req_bool(&pm, "executed", &pctx)?;
+                let outcome = req_enum(
+                    &pm,
+                    "outcome",
+                    &[
+                        "succeeded",
+                        "blocked_pre_exec",
+                        "blocked_gate_precheck",
+                        "upstream_error",
+                        "timed_out",
+                    ],
+                    &pctx,
+                )?;
+                req_nullable_hex64(&pm, "result_raw_sha256", &pctx)?;
+                req_nonneg_int(&pm, "result_bytes", &pctx)?;
+                req_bool(&pm, "result_tainted", &pctx)?;
+                req_nonneg_int(&pm, "duration_mono_ms", &pctx)?;
+
+                if intent_seq >= idx as i64 {
+                    return Err(schema_err(format!(
+                        "{pctx}.intent_seq ({intent_seq}) must be < record index ({idx})"
+                    )));
+                }
+                let intent_ev = &parsed_events[intent_seq as usize];
+                let intent_write_class = match &intent_ev.meta {
+                    EventMeta::McpCallIntent {
+                        call_id: icid,
+                        write_class,
+                    } if intent_ev.event_type == EventType::McpCallIntentRecorded
+                        && icid == call_id =>
+                    {
+                        write_class.as_str()
+                    }
+                    _ => {
+                        return Err(schema_err(format!(
+                            "{pctx}.intent_seq ({intent_seq}) does not point to MCP_CALL_INTENT_RECORDED with matching call_id '{call_id}'"
+                        )));
+                    }
+                };
+
+                if executed {
+                    if matches!(outcome, "blocked_pre_exec" | "blocked_gate_precheck") {
+                        return Err(schema_err(format!(
+                            "{pctx}: executed=true incompatible with outcome='{outcome}'"
+                        )));
+                    }
+                    let ds = decision_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: executed=true requires non-null decision_seq"
+                        ))
+                    })?;
+                    if ds >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.decision_seq ({ds}) must be < record index ({idx})"
+                        )));
+                    }
+                    let dec_ev = &parsed_events[ds as usize];
+                    match &dec_ev.meta {
+                        EventMeta::PolicyDecision {
+                            call_id: dcid,
+                            intent_seq: d_intent_seq,
+                            decision,
+                        } if dec_ev.event_type == EventType::PolicyDecisionRecorded
+                            && dcid == call_id
+                            && *d_intent_seq == intent_seq
+                            && decision == "ALLOW" => {}
+                        _ => {
+                            return Err(schema_err(format!(
+                                "{pctx}.decision_seq ({ds}) must point to POLICY_DECISION_RECORDED with matching call_id, matching intent_seq ({intent_seq}), and decision='ALLOW'"
+                            )));
+                        }
+                    }
+                    if intent_write_class == "UNKNOWN" {
+                        has_unresolved_unknown_write = true;
+                    }
+                }
+            }
+            EventType::PersistentStateMutationEvaluated => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "store_kind",
+                        "operation",
+                        "target_relpath_or_key",
+                        "write_class",
+                        "decision_seq",
+                        "decision",
+                        "executed",
+                        "taint_active",
+                        "taint_propagated",
+                        "taint_source_seqs",
+                        "pre_sha256",
+                        "post_sha256",
+                        "openat2_resolve_beneath_enforced",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "persistent_state_mutation", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?;
+                req_enum(
+                    &pm,
+                    "store_kind",
+                    &["overlay_workspace", "persistent_memory", "rag_index"],
+                    &pctx,
+                )?;
+                let operation = req_enum(
+                    &pm,
+                    "operation",
+                    &["read", "write", "delete", "rename", "upsert"],
+                    &pctx,
+                )?;
+                req_nonempty_str(&pm, "target_relpath_or_key", &pctx)?;
+                let write_class = req_enum(&pm, "write_class", WRITE_CLASSES, &pctx)?;
+                let decision_seq = req_nullable_nonneg_int(&pm, "decision_seq", &pctx)?;
+                let decision = req_enum(&pm, "decision", POLICY_DECISIONS, &pctx)?;
+                let executed = req_bool(&pm, "executed", &pctx)?;
+                req_bool(&pm, "taint_active", &pctx)?;
+                req_bool(&pm, "taint_propagated", &pctx)?;
+                req_nonneg_int_array(&pm, "taint_source_seqs", &pctx)?;
+                req_nullable_hex64(&pm, "pre_sha256", &pctx)?;
+                req_nullable_hex64(&pm, "post_sha256", &pctx)?;
+                let openat2_enforced = req_bool(&pm, "openat2_resolve_beneath_enforced", &pctx)?;
+
+                if executed && operation != "read" {
+                    if decision != "ALLOW" {
+                        return Err(schema_err(format!(
+                            "{pctx}: executed mutation requires payload.decision='ALLOW', got '{decision}'"
+                        )));
+                    }
+                    if !openat2_enforced {
+                        return Err(schema_err(format!(
+                            "{pctx}: executed mutation requires openat2_resolve_beneath_enforced=true"
+                        )));
+                    }
+                    let ds = decision_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: executed mutation requires non-null decision_seq"
+                        ))
+                    })?;
+                    if ds >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.decision_seq ({ds}) must be < record index ({idx})"
+                        )));
+                    }
+                    let dec_ev = &parsed_events[ds as usize];
+                    match &dec_ev.meta {
+                        EventMeta::PolicyDecision {
+                            call_id: dcid,
+                            decision: d_dec,
+                            ..
+                        } if dec_ev.event_type == EventType::PolicyDecisionRecorded
+                            && dcid == call_id
+                            && d_dec == "ALLOW" => {}
+                        _ => {
+                            return Err(schema_err(format!(
+                                "{pctx}.decision_seq ({ds}) must point to POLICY_DECISION_RECORDED with matching call_id and decision='ALLOW'"
+                            )));
+                        }
+                    }
+                    if write_class == "UNKNOWN" {
+                        has_unresolved_unknown_write = true;
+                    }
+                }
+            }
+            EventType::ShellExecEvaluated => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "call_id",
+                        "decision_seq",
+                        "supervisor_exec_seq",
+                        "argv_sha256",
+                        "executable_basename",
+                        "cwd_relpath",
+                        "implicit_shell_used",
+                        "env_scrubbed",
+                        "write_class",
+                        "decision",
+                        "executed",
+                        "exit_code",
+                        "stdout_sha256",
+                        "stderr_sha256",
+                        "duration_mono_ms",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "shell_exec", &pctx)?;
+                let call_id = req_nonempty_str(&pm, "call_id", &pctx)?;
+                let decision_seq = req_nullable_nonneg_int(&pm, "decision_seq", &pctx)?;
+                let supervisor_exec_seq =
+                    req_nullable_nonneg_int(&pm, "supervisor_exec_seq", &pctx)?;
+                req_hex(&pm, "argv_sha256", 64, &pctx)?;
+                req_nonempty_str(&pm, "executable_basename", &pctx)?;
+                req_str(&pm, "cwd_relpath", &pctx)?;
+                req_bool(&pm, "implicit_shell_used", &pctx)?;
+                let env_scrubbed = req_bool(&pm, "env_scrubbed", &pctx)?;
+                let write_class = req_enum(&pm, "write_class", WRITE_CLASSES, &pctx)?;
+                let decision = req_enum(&pm, "decision", POLICY_DECISIONS, &pctx)?;
+                let executed = req_bool(&pm, "executed", &pctx)?;
+                req_nullable_safe_int(&pm, "exit_code", &pctx)?;
+                req_nullable_hex64(&pm, "stdout_sha256", &pctx)?;
+                req_nullable_hex64(&pm, "stderr_sha256", &pctx)?;
+                req_nonneg_int(&pm, "duration_mono_ms", &pctx)?;
+
+                if executed {
+                    if !env_scrubbed {
+                        return Err(schema_err(format!(
+                            "{pctx}: executed shell_exec requires env_scrubbed=true"
+                        )));
+                    }
+                    if decision != "ALLOW" {
+                        return Err(schema_err(format!(
+                            "{pctx}: executed shell_exec requires payload.decision='ALLOW', got '{decision}'"
+                        )));
+                    }
+                    let ds = decision_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: executed shell_exec requires non-null decision_seq"
+                        ))
+                    })?;
+                    if ds >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.decision_seq ({ds}) must be < record index ({idx})"
+                        )));
+                    }
+                    let dec_ev = &parsed_events[ds as usize];
+                    match &dec_ev.meta {
+                        EventMeta::PolicyDecision {
+                            call_id: dcid,
+                            decision: d_dec,
+                            ..
+                        } if dec_ev.event_type == EventType::PolicyDecisionRecorded
+                            && dcid == call_id
+                            && d_dec == "ALLOW" => {}
+                        _ => {
+                            return Err(schema_err(format!(
+                                "{pctx}.decision_seq ({ds}) must point to POLICY_DECISION_RECORDED with matching call_id and decision='ALLOW'"
+                            )));
+                        }
+                    }
+
+                    let ss = supervisor_exec_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: executed shell_exec requires non-null supervisor_exec_seq"
+                        ))
+                    })?;
+                    if ss >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.supervisor_exec_seq ({ss}) must be < record index ({idx})"
+                        )));
+                    }
+                    let sup_ev = &parsed_events[ss as usize];
+                    match &sup_ev.meta {
+                        EventMeta::OsInSlotShellExec {
+                            call_id: scid,
+                            all_five_isolated,
+                        } if sup_ev.event_type == EventType::OsSupervisorObservation
+                            && scid == call_id
+                            && *all_five_isolated => {}
+                        _ => {
+                            return Err(schema_err(format!(
+                                "{pctx}.supervisor_exec_seq ({ss}) must point to OS_SUPERVISOR_OBSERVATION(in_slot_shell_exec) with matching call_id and all 5 confinement booleans true"
+                            )));
+                        }
+                    }
+
+                    if write_class == "UNKNOWN" {
+                        has_unresolved_unknown_write = true;
+                    }
+                }
+            }
+            EventType::WorkspaceCommitAttested => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "scope_id",
+                        "verified_staged_seq",
+                        "verified_staged_record_hash",
+                        "lowerdir_pre_tree_sha256",
+                        "upperdir_diff_sha256",
+                        "expected_post_tree_sha256",
+                        "write_summary",
+                        "protected_paths_violated",
+                        "attested_at_unix_ms",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "workspace_commit_attestation", &pctx)?;
+                let scope_id = req_nonempty_str(&pm, "scope_id", &pctx)?.to_string();
+                let verified_staged_seq = req_nonneg_int(&pm, "verified_staged_seq", &pctx)?;
+                let verified_staged_record_hash =
+                    req_hex(&pm, "verified_staged_record_hash", 64, &pctx)?;
+                let lowerdir_pre = req_hex(&pm, "lowerdir_pre_tree_sha256", 64, &pctx)?.to_string();
+                let upperdir_diff = req_hex(&pm, "upperdir_diff_sha256", 64, &pctx)?.to_string();
+                let expected_post =
+                    req_hex(&pm, "expected_post_tree_sha256", 64, &pctx)?.to_string();
+                let ws =
+                    parse_write_summary(*pm.get("write_summary").unwrap(), &format!("{pctx}.write_summary"))?;
+                let protected_violated = req_bool(&pm, "protected_paths_violated", &pctx)?;
+                req_nonneg_int(&pm, "attested_at_unix_ms", &pctx)?;
+
+                if verified_staged_seq >= idx as i64 {
+                    return Err(schema_err(format!(
+                        "{pctx}.verified_staged_seq ({verified_staged_seq}) must be < record index ({idx})"
+                    )));
+                }
+                let staged_ev = &parsed_events[verified_staged_seq as usize];
+                if staged_ev.record_hash != verified_staged_record_hash {
+                    return Err(schema_err(format!(
+                        "{pctx}.verified_staged_record_hash mismatch against records[{verified_staged_seq}].record_hash"
+                    )));
+                }
+                match &staged_ev.meta {
+                    EventMeta::OsPreCommitOverlayStaged {
+                        scope_id: s_scope,
+                        cgroup_procs_empty,
+                        overlay_merged_unmounted,
+                        lowerdir_pre_tree_sha256: s_pre,
+                        upperdir_diff_sha256: s_diff,
+                        expected_post_tree_sha256: s_post,
+                    } if staged_ev.event_type == EventType::OsSupervisorObservation
+                        && *cgroup_procs_empty
+                        && *overlay_merged_unmounted
+                        && *s_scope == scope_id
+                        && *s_pre == lowerdir_pre
+                        && *s_diff == upperdir_diff
+                        && *s_post == expected_post => {}
+                    _ => {
+                        return Err(schema_err(format!(
+                            "{pctx}.verified_staged_seq ({verified_staged_seq}) must point to quiesced OS_SUPERVISOR_OBSERVATION(pre_commit_overlay_staged) with matching scope_id and tree hashes"
+                        )));
+                    }
+                }
+                if ws.unknown != 0 {
+                    return Err(schema_err(format!(
+                        "{pctx}.write_summary.unknown must equal 0 (SPEC-C2-006)"
+                    )));
+                }
+                if ws.compensated != ws.must_compensate {
+                    return Err(schema_err(format!(
+                        "{pctx}.write_summary.compensated must equal must_compensate (SPEC-C2-006)"
+                    )));
+                }
+                if protected_violated {
+                    return Err(schema_err(format!(
+                        "{pctx}.protected_paths_violated must be false (SPEC-C2-006)"
+                    )));
+                }
+                if has_unresolved_unknown_write {
+                    return Err(schema_err(format!(
+                        "{pctx}: unresolved UNKNOWN write present prior to WORKSPACE_COMMIT_ATTESTED (SPEC-C2-006)"
+                    )));
+                }
+
+                unconsumed_commit_attestations.insert(idx);
+                meta = EventMeta::WorkspaceCommitAttested {
+                    scope_id,
+                    verified_staged_seq,
+                    lowerdir_pre_tree_sha256: lowerdir_pre,
+                    upperdir_diff_sha256: upperdir_diff,
+                    expected_post_tree_sha256: expected_post,
+                };
+            }
+            EventType::WorkspaceOverlayDispositionRecorded => {
+                let (pm, blobs) = get_strict_v2_payload(
+                    payload_val,
+                    &[
+                        "record_kind",
+                        "scope_id",
+                        "disposition",
+                        "staged_obs_seq",
+                        "commit_attestation_seq",
+                        "lowerdir_pre_tree_sha256",
+                        "lowerdir_post_tree_sha256",
+                        "upperdir_diff_sha256",
+                        "upperdir_modified_files_count",
+                        "upperdir_whiteouts_count",
+                        "lowerdir_zero_bytes_modified",
+                    ],
+                    &pctx,
+                )?;
+                declared_blobs.extend(blobs);
+                req_const_str(&pm, "record_kind", "workspace_overlay_disposition", &pctx)?;
+                let scope_id = req_nonempty_str(&pm, "scope_id", &pctx)?;
+                let disposition = req_enum(
+                    &pm,
+                    "disposition",
+                    &["ATOMIC_DISCARD", "VERIFIED_COMMIT"],
+                    &pctx,
+                )?;
+                let staged_obs_seq = req_nullable_nonneg_int(&pm, "staged_obs_seq", &pctx)?;
+                let commit_attestation_seq =
+                    req_nullable_nonneg_int(&pm, "commit_attestation_seq", &pctx)?;
+                let lowerdir_pre = req_hex(&pm, "lowerdir_pre_tree_sha256", 64, &pctx)?;
+                let lowerdir_post = req_hex(&pm, "lowerdir_post_tree_sha256", 64, &pctx)?;
+                let upperdir_diff = req_hex(&pm, "upperdir_diff_sha256", 64, &pctx)?;
+                req_nonneg_int(&pm, "upperdir_modified_files_count", &pctx)?;
+                req_nonneg_int(&pm, "upperdir_whiteouts_count", &pctx)?;
+                let zero_bytes_modified = req_bool(&pm, "lowerdir_zero_bytes_modified", &pctx)?;
+
+                if disposition == "ATOMIC_DISCARD" {
+                    if commit_attestation_seq.is_some() {
+                        return Err(schema_err(format!(
+                            "{pctx}: ATOMIC_DISCARD requires commit_attestation_seq=null (SPEC-C2-006)"
+                        )));
+                    }
+                    if !zero_bytes_modified {
+                        return Err(schema_err(format!(
+                            "{pctx}: ATOMIC_DISCARD requires lowerdir_zero_bytes_modified=true (SPEC-C2-006)"
+                        )));
+                    }
+                    if lowerdir_pre != lowerdir_post {
+                        return Err(schema_err(format!(
+                            "{pctx}: ATOMIC_DISCARD requires lowerdir_pre_tree_sha256 == lowerdir_post_tree_sha256 (SPEC-C2-005/006)"
+                        )));
+                    }
+                } else {
+                    // VERIFIED_COMMIT
+                    if matches!(
+                        current_state,
+                        Some(
+                            ContainmentState::Held
+                                | ContainmentState::Frozen
+                                | ContainmentState::Snapshotted
+                                | ContainmentState::TornDown
+                        )
+                    ) {
+                        return Err(schema_err(format!(
+                            "{pctx}: VERIFIED_COMMIT prohibited while in HELD/FROZEN/SNAPSHOTTED/TORN_DOWN state (SPEC-C2-006)"
+                        )));
+                    }
+                    if has_unresolved_unknown_write {
+                        return Err(schema_err(format!(
+                            "{pctx}: unresolved UNKNOWN write prohibits VERIFIED_COMMIT (SPEC-C2-006)"
+                        )));
+                    }
+                    if zero_bytes_modified != (lowerdir_pre == lowerdir_post) {
+                        return Err(schema_err(format!(
+                            "{pctx}: lowerdir_zero_bytes_modified disagrees with lowerdir pre/post tree hashes (SPEC-C2-006)"
+                        )));
+                    }
+                    let s_seq = staged_obs_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: VERIFIED_COMMIT requires non-null staged_obs_seq (SPEC-C2-006)"
+                        ))
+                    })?;
+                    let c_seq = commit_attestation_seq.ok_or_else(|| {
+                        schema_err(format!(
+                            "{pctx}: VERIFIED_COMMIT requires non-null commit_attestation_seq (SPEC-C2-006)"
+                        ))
+                    })?;
+                    if !(s_seq < c_seq && c_seq < idx as i64) {
+                        return Err(schema_err(format!(
+                            "{pctx}: VERIFIED_COMMIT violates strict acyclic DAG order 0 <= staged_obs_seq ({s_seq}) < commit_attestation_seq ({c_seq}) < seq ({idx}) (SPEC-C2-006)"
+                        )));
+                    }
+                    let att_ev = &parsed_events[c_seq as usize];
+                    match &att_ev.meta {
+                        EventMeta::WorkspaceCommitAttested {
+                            scope_id: a_scope,
+                            verified_staged_seq: a_staged_seq,
+                            lowerdir_pre_tree_sha256: a_pre,
+                            upperdir_diff_sha256: a_diff,
+                            expected_post_tree_sha256: a_post,
+                        } if att_ev.event_type == EventType::WorkspaceCommitAttested
+                            && *a_staged_seq == s_seq
+                            && a_scope == scope_id
+                            && a_pre == lowerdir_pre
+                            && a_diff == upperdir_diff
+                            && a_post == lowerdir_post => {}
+                        _ => {
+                            return Err(schema_err(format!(
+                                "{pctx}.commit_attestation_seq ({c_seq}) does not match WORKSPACE_COMMIT_ATTESTED bindings (SPEC-C2-006)"
+                            )));
+                        }
+                    }
+                    unconsumed_commit_attestations.remove(&(c_seq as usize));
+                }
+
+                latest_disposition_post_tree_sha256 = Some(lowerdir_post.to_string());
+            }
         }
 
         parsed_events.push(ParsedEvent {
+            session_id,
             run_id,
+            slot_id,
+            agent_id,
             seq,
             trust_domain,
             event_type,
@@ -620,13 +1959,21 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
             signer_key_id,
             signature_hex,
             unsigned_jcs: without_fields(ev_val, &["record_hash", "signature"]),
+            transitions_to_recovered,
+            meta,
         });
     }
 
+    // Crash-window check (`SPEC-C2-006` item 4): reject any dangling unconsumed WORKSPACE_COMMIT_ATTESTED
+    if version == BundleVersion::V2 && !unconsumed_commit_attestations.is_empty() {
+        return Err(schema_err(
+            "dangling WORKSPACE_COMMIT_ATTESTED without subsequent VERIFIED_COMMIT WORKSPACE_OVERLAY_DISPOSITION_RECORDED (SPEC-C2-006)",
+        ));
+    }
+
     // 4. ChainHeadAnchor Schema
-    let anc_map = get_exact_object(
-        &anchor_jcs,
-        &[
+    let anc_fields: &[&str] = match version {
+        BundleVersion::V1 => &[
             "spec_version",
             "bundle_id",
             "run_id",
@@ -638,9 +1985,22 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
             "signer_key_id",
             "signature",
         ],
-        "chain_head",
-    )?;
-    req_spec_version(&anc_map, "chain_head")?;
+        BundleVersion::V2 => &[
+            "spec_version",
+            "bundle_id",
+            "session_id",
+            "run_id",
+            "head_seq",
+            "head_record_hash",
+            "event_log_sha256",
+            "anchored_at_unix_ms",
+            "anchor_trust_domain",
+            "signer_key_id",
+            "signature",
+        ],
+    };
+    let anc_map = get_exact_object(&anchor_jcs, anc_fields, "chain_head")?;
+    req_spec_version_exact(&anc_map, version, "chain_head")?;
     let anc_dom_str = req_nonempty_str(&anc_map, "anchor_trust_domain", "chain_head")?;
     let anchor_trust_domain = TrustDomain::from_str(anc_dom_str).ok_or_else(|| {
         schema_err(format!(
@@ -650,6 +2010,11 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
     let _anc_ts = req_nonneg_int(&anc_map, "anchored_at_unix_ms", "chain_head")?;
     let parsed_anchor = ParsedAnchor {
         bundle_id: req_nonempty_str(&anc_map, "bundle_id", "chain_head")?.to_string(),
+        session_id: if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&anc_map, "session_id", "chain_head")?.to_string())
+        } else {
+            None
+        },
         run_id: req_nonempty_str(&anc_map, "run_id", "chain_head")?.to_string(),
         head_seq: req_nonneg_int(&anc_map, "head_seq", "chain_head")?,
         head_record_hash: req_hex(&anc_map, "head_record_hash", 64, "chain_head")?.to_string(),
@@ -662,9 +2027,8 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
 
     // 5. Optional RecoveryAttestation Schema & Internal Safety Invariants (SPEC-REC-001)
     let parsed_att = if let Some(ref att_val) = att_jcs {
-        let am = get_exact_object(
-            att_val,
-            &[
+        let att_fields: &[&str] = match version {
+            BundleVersion::V1 => &[
                 "spec_version",
                 "bundle_id",
                 "run_id",
@@ -682,38 +2046,62 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                 "signer_key_id",
                 "signature",
             ],
-            "recovery_attestation",
-        )?;
-        req_spec_version(&am, "recovery_attestation")?;
+            BundleVersion::V2 => &[
+                "spec_version",
+                "bundle_id",
+                "session_id",
+                "run_id",
+                "slot_id",
+                "verified_head_seq",
+                "verified_head_record_hash",
+                "restored_baseline_hash",
+                "workspace_disposition_sha256",
+                "baseline_created_seq",
+                "first_tainted_seq",
+                "write_summary",
+                "prior_leases_revoked",
+                "new_run_lease_id",
+                "gated_initial_actions_count",
+                "quarantined_input_hashes",
+                "attested_at_unix_ms",
+                "signer_key_id",
+                "signature",
+            ],
+        };
+        let am = get_exact_object(att_val, att_fields, "recovery_attestation")?;
+        req_spec_version_exact(&am, version, "recovery_attestation")?;
         let att_bundle_id = req_nonempty_str(&am, "bundle_id", "recovery_attestation")?.to_string();
+        let att_session_id = if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&am, "session_id", "recovery_attestation")?.to_string())
+        } else {
+            None
+        };
         let att_run_id = req_nonempty_str(&am, "run_id", "recovery_attestation")?.to_string();
+        let att_slot_id = if version == BundleVersion::V2 {
+            Some(req_nonempty_str(&am, "slot_id", "recovery_attestation")?.to_string())
+        } else {
+            None
+        };
         let verified_head_seq = req_nonneg_int(&am, "verified_head_seq", "recovery_attestation")?;
         let verified_head_record_hash =
             req_hex(&am, "verified_head_record_hash", 64, "recovery_attestation")?.to_string();
         let _restored_hash = req_hex(&am, "restored_baseline_hash", 64, "recovery_attestation")?;
-        let baseline_created_seq = am
-            .get("baseline_created_seq")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| schema_err("recovery_attestation.baseline_created_seq: expected int"))?;
+        let workspace_disposition_sha256 = if version == BundleVersion::V2 {
+            Some(
+                req_hex(&am, "workspace_disposition_sha256", 64, "recovery_attestation")?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let baseline_created_seq = req_safe_int(&am, "baseline_created_seq", "recovery_attestation")?;
         if baseline_created_seq < -1 {
             return Err(schema_err(
                 "recovery_attestation.baseline_created_seq: must be >= -1",
             ));
         }
-        let first_tainted_val = *am.get("first_tainted_seq").unwrap();
-        let first_tainted_seq: Option<i64> = if first_tainted_val.is_null() {
-            None
-        } else {
-            let ft = first_tainted_val.as_i64().ok_or_else(|| {
-                schema_err("recovery_attestation.first_tainted_seq: expected int or null")
-            })?;
-            if ft < 0 {
-                return Err(schema_err(
-                    "recovery_attestation.first_tainted_seq: must be >= 0",
-                ));
-            }
-            Some(ft)
-        };
+        let first_tainted_seq =
+            req_nullable_nonneg_int(&am, "first_tainted_seq", "recovery_attestation")?;
         if let Some(ft) = first_tainted_seq {
             if baseline_created_seq >= ft {
                 return Err(schema_err(format!(
@@ -721,30 +2109,21 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                 )));
             }
         }
-        let ws_val = *am.get("write_summary").unwrap();
-        let ws_map = get_exact_object(
-            ws_val,
-            &["must_compensate", "compensated", "safe_to_keep", "unknown"],
+        let ws = parse_write_summary(
+            *am.get("write_summary").unwrap(),
             "recovery_attestation.write_summary",
         )?;
-        let must_comp = req_nonneg_int(&ws_map, "must_compensate", "write_summary")?;
-        let comp = req_nonneg_int(&ws_map, "compensated", "write_summary")?;
-        let _safe = req_nonneg_int(&ws_map, "safe_to_keep", "write_summary")?;
-        let unknown = req_nonneg_int(&ws_map, "unknown", "write_summary")?;
-        if unknown != 0 {
+        if ws.unknown != 0 {
             return Err(schema_err(
                 "recovery_attestation.write_summary.unknown must equal 0 (SPEC-REC-001)",
             ));
         }
-        if comp != must_comp {
+        if ws.compensated != ws.must_compensate {
             return Err(schema_err(
                 "recovery_attestation.write_summary.compensated must equal must_compensate",
             ));
         }
-        let revoked = am
-            .get("prior_leases_revoked")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| schema_err("recovery_attestation.prior_leases_revoked: expected bool"))?;
+        let revoked = req_bool(&am, "prior_leases_revoked", "recovery_attestation")?;
         if !revoked {
             return Err(schema_err(
                 "recovery_attestation.prior_leases_revoked must be true",
@@ -756,17 +2135,7 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                 "recovery_attestation.new_run_lease_id must differ from run_id",
             ));
         }
-        let gated_n = am
-            .get("gated_initial_actions_count")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| {
-                schema_err("recovery_attestation.gated_initial_actions_count: expected int")
-            })?;
-        if gated_n < 1 {
-            return Err(schema_err(
-                "recovery_attestation.gated_initial_actions_count must be >= 1",
-            ));
-        }
+        let _gated_n = req_pos_int(&am, "gated_initial_actions_count", "recovery_attestation")?;
         let q_arr = am
             .get("quarantined_input_hashes")
             .and_then(|v| v.as_array())
@@ -786,9 +2155,12 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         let _att_ts = req_nonneg_int(&am, "attested_at_unix_ms", "recovery_attestation")?;
         Some(ParsedAttestation {
             bundle_id: att_bundle_id,
+            session_id: att_session_id,
             run_id: att_run_id,
+            slot_id: att_slot_id,
             verified_head_seq,
             verified_head_record_hash,
+            workspace_disposition_sha256,
             baseline_created_seq,
             signer_key_id: req_nonempty_str(&am, "signer_key_id", "recovery_attestation")?
                 .to_string(),
@@ -800,7 +2172,7 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
     };
 
     // =========================================================================
-    // PHASE D: Sequence, Run-ID & Hash-Chain Verification (Exit 12)
+    // PHASE D: Sequence, Run/Session/Slot/Agent ID & Hash-Chain Verification (Exit 12)
     // =========================================================================
     if parsed_events.is_empty() {
         return Err(VerifyError::new(
@@ -808,18 +2180,59 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
             "events.jcs.ndjson contains zero records (SPEC-CHAIN-002)",
         ));
     }
+    let mut post_recovered = false;
     for (idx, ev) in parsed_events.iter().enumerate() {
         if ev.run_id != manifest_run_id {
             return Err(VerifyError::new(
                 ExitCode::SequenceOrChainError,
-                format!("events[{idx}].run_id '{}' != manifest.run_id '{manifest_run_id}'", ev.run_id),
+                format!(
+                    "events[{idx}].run_id '{}' != manifest.run_id '{manifest_run_id}'",
+                    ev.run_id
+                ),
             ));
+        }
+        if version == BundleVersion::V2 {
+            if ev.session_id.as_deref() != manifest_session_id.as_deref() {
+                return Err(VerifyError::new(
+                    ExitCode::SequenceOrChainError,
+                    format!(
+                        "events[{idx}].session_id '{}' != manifest.session_id '{}'",
+                        ev.session_id.as_deref().unwrap_or(""),
+                        manifest_session_id.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            if ev.slot_id.as_deref() != manifest_slot_id.as_deref() {
+                return Err(VerifyError::new(
+                    ExitCode::SequenceOrChainError,
+                    format!(
+                        "events[{idx}].slot_id '{}' != manifest.slot_id '{}'",
+                        ev.slot_id.as_deref().unwrap_or(""),
+                        manifest_slot_id.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            if !post_recovered && ev.agent_id.as_deref() != Some(manifest_agent_id.as_str()) {
+                return Err(VerifyError::new(
+                    ExitCode::SequenceOrChainError,
+                    format!(
+                        "events[{idx}].agent_id '{}' != manifest.agent_id '{manifest_agent_id}'",
+                        ev.agent_id.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            if ev.transitions_to_recovered {
+                post_recovered = true;
+            }
         }
         let expected_seq = idx as i64;
         if ev.seq != expected_seq {
             return Err(VerifyError::new(
                 ExitCode::SequenceOrChainError,
-                format!("events[{idx}].seq is {}, expected {expected_seq} (SPEC-CHAIN-002)", ev.seq),
+                format!(
+                    "events[{idx}].seq is {}, expected {expected_seq} (SPEC-CHAIN-002)",
+                    ev.seq
+                ),
             ));
         }
         let expected_prev = if idx == 0 {
@@ -863,7 +2276,9 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         if vk.is_weak() {
             return Err(VerifyError::new(
                 ExitCode::SignatureOrDomainError,
-                format!("trust_store key '{kid}' is a weak/small-order Ed25519 point (SPEC-SIG-002)"),
+                format!(
+                    "trust_store key '{kid}' is a weak/small-order Ed25519 point (SPEC-SIG-002)"
+                ),
             ));
         }
         verifying_keys.insert(kid.clone(), (tk.trust_domain, vk));
@@ -875,7 +2290,8 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
             return Err(VerifyError::new(
                 ExitCode::SignatureOrDomainError,
                 format!(
-                    "events[{idx}]: event_type requires domain '{}', got '{}' (SPEC-SIG-004)",
+                    "events[{idx}]: event_type '{}' requires domain '{}', got '{}' (SPEC-SIG-004)",
+                    ev.event_type.as_str(),
                     req_dom.as_str(),
                     ev.trust_domain.as_str()
                 ),
@@ -906,7 +2322,10 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
     }
 
     // Anchor domain & signature
-    if !parsed_anchor.anchor_trust_domain.is_authorized_anchor_domain() {
+    if !parsed_anchor
+        .anchor_trust_domain
+        .is_authorized_anchor_domain()
+    {
         return Err(VerifyError::new(
             ExitCode::SignatureOrDomainError,
             format!(
@@ -915,11 +2334,15 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
             ),
         ));
     }
-    let (anc_key_dom, anc_vk) =
-        verifying_keys.get(&parsed_anchor.signer_key_id).ok_or_else(|| {
+    let (anc_key_dom, anc_vk) = verifying_keys
+        .get(&parsed_anchor.signer_key_id)
+        .ok_or_else(|| {
             VerifyError::new(
                 ExitCode::SignatureOrDomainError,
-                format!("chain_head: unknown signer_key_id '{}'", parsed_anchor.signer_key_id),
+                format!(
+                    "chain_head: unknown signer_key_id '{}'",
+                    parsed_anchor.signer_key_id
+                ),
             )
         })?;
     if *anc_key_dom != parsed_anchor.anchor_trust_domain {
@@ -942,7 +2365,10 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         let (att_key_dom, att_vk) = verifying_keys.get(&att.signer_key_id).ok_or_else(|| {
             VerifyError::new(
                 ExitCode::SignatureOrDomainError,
-                format!("recovery_attestation: unknown signer_key_id '{}'", att.signer_key_id),
+                format!(
+                    "recovery_attestation: unknown signer_key_id '{}'",
+                    att.signer_key_id
+                ),
             )
         })?;
         if *att_key_dom != TrustDomain::RecoveryVerifier {
@@ -956,17 +2382,30 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
         let mut att_msg = Vec::with_capacity(22 + att_unsigned_bytes.len());
         att_msg.extend_from_slice(b"ACDCR-RECOVERY-SIG-V1\0");
         att_msg.extend_from_slice(&att_unsigned_bytes);
-        verify_strict_ed25519(att_vk, &att_msg, &att.signature_hex, "recovery_attestation")?;
+        verify_strict_ed25519(
+            att_vk,
+            &att_msg,
+            &att.signature_hex,
+            "recovery_attestation",
+        )?;
     }
 
     // =========================================================================
-    // PHASE F: External Anchor & Recovery Chain-Head Binding (Exit 14)
+    // PHASE F: External Anchor, Recovery & Content-Addressed Blob Binding (Exit 14)
     // =========================================================================
     let last_ev = parsed_events.last().expect("non-empty verified in Phase D");
     if parsed_anchor.bundle_id != manifest_bundle_id {
         return Err(VerifyError::new(
             ExitCode::AnchorOrAttestationMismatch,
             "chain_head.bundle_id != manifest.bundle_id",
+        ));
+    }
+    if version == BundleVersion::V2
+        && parsed_anchor.session_id.as_deref() != manifest_session_id.as_deref()
+    {
+        return Err(VerifyError::new(
+            ExitCode::AnchorOrAttestationMismatch,
+            "chain_head.session_id != manifest.session_id",
         ));
     }
     if parsed_anchor.run_id != manifest_run_id {
@@ -1016,6 +2455,69 @@ pub fn verify_bundle_inputs(inputs: &BundleRawInputs<'_>) -> Result<Verification
                 ExitCode::AnchorOrAttestationMismatch,
                 "recovery_attestation is not bound to the verified chain-head anchor",
             ));
+        }
+        if version == BundleVersion::V2 {
+            if att.session_id.as_deref() != parsed_anchor.session_id.as_deref() {
+                return Err(VerifyError::new(
+                    ExitCode::AnchorOrAttestationMismatch,
+                    "recovery_attestation.session_id != chain_head.session_id",
+                ));
+            }
+            if att.slot_id.as_deref() != manifest_slot_id.as_deref() {
+                return Err(VerifyError::new(
+                    ExitCode::AnchorOrAttestationMismatch,
+                    "recovery_attestation.slot_id != manifest.slot_id",
+                ));
+            }
+            if let Some(ref latest_post) = latest_disposition_post_tree_sha256 {
+                if att.workspace_disposition_sha256.as_deref() != Some(latest_post.as_str()) {
+                    return Err(VerifyError::new(
+                        ExitCode::AnchorOrAttestationMismatch,
+                        "recovery_attestation.workspace_disposition_sha256 != latest_disposition.lowerdir_post_tree_sha256",
+                    ));
+                }
+            }
+        }
+    }
+
+    // Content-addressed blob verification (`SPEC-V2-ENV-004` Phase F)
+    let mut observed_by_hex: HashMap<&str, &ObservedBlob> =
+        HashMap::with_capacity(observed_blobs.len());
+    for blob in observed_blobs {
+        if !is_lower_hex_len(&blob.sha256_filename_hex, 64)
+            || blob.computed_sha256_hex != blob.sha256_filename_hex
+        {
+            return Err(VerifyError::new(
+                ExitCode::AnchorOrAttestationMismatch,
+                format!(
+                    "blob '{}.bin' SHA-256 mismatch (computed '{}')",
+                    blob.sha256_filename_hex, blob.computed_sha256_hex
+                ),
+            ));
+        }
+        observed_by_hex.insert(blob.sha256_filename_hex.as_str(), blob);
+    }
+
+    if version == BundleVersion::V2 {
+        for decl in &declared_blobs {
+            let obs = observed_by_hex.get(decl.sha256.as_str()).ok_or_else(|| {
+                VerifyError::new(
+                    ExitCode::AnchorOrAttestationMismatch,
+                    format!(
+                        "declared blob '{}.bin' missing from blobs/sha256/ (SPEC-V2-ENV-004)",
+                        decl.sha256
+                    ),
+                )
+            })?;
+            if obs.size_bytes != decl.size_bytes || obs.computed_sha256_hex != decl.sha256 {
+                return Err(VerifyError::new(
+                    ExitCode::AnchorOrAttestationMismatch,
+                    format!(
+                        "declared blob '{}.bin' size/hash mismatch (declared {} B, observed {} B)",
+                        decl.sha256, decl.size_bytes, obs.size_bytes
+                    ),
+                ));
+            }
         }
     }
 
