@@ -11,15 +11,21 @@ use acdcr_custody::{
     CustodyRegistryVerifier,
 };
 use acdcr_evidence::writer::DomainSigner;
-use acdcr_evidence::TrustDomain;
+use acdcr_evidence::{ObservedBlob, TrustDomain, MAX_BLOB_BYTES, MAX_BUNDLE_BLOBS_TOTAL_BYTES};
 use acdcr_jcs::{MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES, MAX_SAFE_INT};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use acdcr_recovery_verifier::{
     acquire_exclusive_registry_lock, append_recovery_op_durable, atomic_write_file,
-    attest_verified_bundle, attest_verified_bundle_with_registry, authorize_recovery_bundle,
-    authorize_recovery_bundle_with_registry, check_regular_file_existence,
-    load_sealed_recovery_signer, read_bounded_regular_file_strict, validate_non_symlink_dir,
-    ContentAddressedBaselineStore,
+    attest_verified_bundle, attest_verified_bundle_with_registry, attest_workspace_commit_v2,
+    authorize_recovery_bundle, authorize_recovery_bundle_with_registry,
+    check_regular_file_existence, load_sealed_recovery_signer, read_bounded_regular_file_strict,
+    validate_non_symlink_dir, ContentAddressedBaselineStore,
 };
+use acdcr_supervisor::WorkspaceCommitPolicy;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -465,6 +471,170 @@ fn main() {
 
             // Step 6: Atomic 4-step write to --out ONLY after all verification succeeds
             atomic_write_file(&out_path, &att_bytes).unwrap_or_else(|e| {
+                eprintln!("ATOMIC_OUT_WRITE_ERR: {e}");
+                process::exit(2);
+            });
+        }
+        "--attest-workspace-commit" => {
+            let flags = parse_flag_map(
+                &args[1..],
+                &[
+                    "--bundle",
+                    "--sealed-seed",
+                    "--key-id",
+                    "--scope-id",
+                    "--out",
+                    "--trust-store",
+                    "--now-unix-ms",
+                ],
+            );
+            let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
+            let seed_path = PathBuf::from(req_flag(&flags, "--sealed-seed"));
+            let key_id = req_flag(&flags, "--key-id");
+            let scope_id = req_flag(&flags, "--scope-id");
+            let out_path = PathBuf::from(req_flag(&flags, "--out"));
+            let trust_store_path = flags
+                .get("--trust-store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
+            let attested_at_unix_ms = match flags.get("--now-unix-ms") {
+                Some(raw) => {
+                    let ts: i64 = raw.parse().unwrap_or_else(|_| {
+                        usage_exit(&format!("invalid '--now-unix-ms' integer '{raw}'"))
+                    });
+                    if !(0..=MAX_SAFE_INT).contains(&ts) {
+                        usage_exit(&format!(
+                            "'--now-unix-ms' ({ts}) out of range [0, {MAX_SAFE_INT}]"
+                        ));
+                    }
+                    ts
+                }
+                None => wall_unix_ms(),
+            };
+
+            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
+                eprintln!("BUNDLE_DIR_ERR: {e}");
+                process::exit(2);
+            });
+
+            let trust_store_bytes =
+                read_input_strict(&trust_store_path, MAX_ENCODED_DOC_BYTES, "trust_store");
+            let manifest_bytes = read_input_strict(
+                &bundle_dir.join("manifest.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "manifest",
+            );
+            let events_bytes = read_input_strict(
+                &bundle_dir.join("events.jcs.ndjson"),
+                MAX_ENCODED_NDJSON_BYTES,
+                "events",
+            );
+            let chain_head_bytes = read_input_strict(
+                &bundle_dir.join("chain_head.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "chain_head",
+            );
+
+            let mut observed_blobs: Vec<ObservedBlob> = Vec::new();
+            let blobs_root = bundle_dir.join("blobs");
+            if fs::symlink_metadata(&blobs_root).is_ok() {
+                validate_non_symlink_dir(&blobs_root).unwrap_or_else(|e| {
+                    eprintln!("BLOBS_DIR_ERR: {e}");
+                    process::exit(2);
+                });
+                let sha_dir = blobs_root.join("sha256");
+                if fs::symlink_metadata(&sha_dir).is_ok() {
+                    validate_non_symlink_dir(&sha_dir).unwrap_or_else(|e| {
+                        eprintln!("BLOBS_SHA256_DIR_ERR: {e}");
+                        process::exit(2);
+                    });
+                    let mut total_blob_bytes: u64 = 0;
+                    let rd = fs::read_dir(&sha_dir).unwrap_or_else(|e| {
+                        eprintln!("BLOBS_READDIR_ERR: {e}");
+                        process::exit(2);
+                    });
+                    for entry in rd {
+                        let entry = entry.unwrap_or_else(|e| {
+                            eprintln!("BLOBS_ENTRY_ERR: {e}");
+                            process::exit(2);
+                        });
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if !fname.ends_with(".bin") || fname.len() != 68 {
+                            eprintln!("BLOBS_NAME_ERR: invalid blob filename '{fname}'");
+                            process::exit(2);
+                        }
+                        let hex_part = &fname[..64];
+                        if !hex_part
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        {
+                            eprintln!("BLOBS_NAME_ERR: non-hex64 blob filename '{fname}'");
+                            process::exit(2);
+                        }
+                        let p = entry.path();
+                        let lmeta = fs::symlink_metadata(&p).unwrap_or_else(|e| {
+                            eprintln!("BLOBS_LSTAT_ERR: {e}");
+                            process::exit(2);
+                        });
+                        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                            eprintln!("BLOBS_TYPE_ERR: non-regular or symlink blob '{fname}'");
+                            process::exit(2);
+                        }
+                        let mut opts = OpenOptions::new();
+                        opts.read(true);
+                        #[cfg(unix)]
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                        let mut f = opts.open(&p).unwrap_or_else(|e| {
+                            eprintln!("BLOBS_OPEN_ERR: {e}");
+                            process::exit(2);
+                        });
+                        let mut hasher = Sha256::new();
+                        let mut sz: u64 = 0;
+                        let mut buf = [0u8; 65536];
+                        loop {
+                            let n = f.read(&mut buf).unwrap_or_else(|e| {
+                                eprintln!("BLOBS_READ_ERR: {e}");
+                                process::exit(2);
+                            });
+                            if n == 0 {
+                                break;
+                            }
+                            sz += n as u64;
+                            total_blob_bytes += n as u64;
+                            if sz > MAX_BLOB_BYTES || total_blob_bytes > MAX_BUNDLE_BLOBS_TOTAL_BYTES
+                            {
+                                eprintln!("BLOBS_SIZE_CAP_EXCEEDED");
+                                process::exit(10);
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        observed_blobs.push(ObservedBlob {
+                            sha256_filename_hex: hex_part.to_string(),
+                            size_bytes: sz,
+                            computed_sha256_hex: hex::encode(hasher.finalize()),
+                        });
+                    }
+                }
+            }
+
+            let res = attest_workspace_commit_v2(
+                &signer,
+                &trust_store_bytes,
+                &manifest_bytes,
+                &events_bytes,
+                &chain_head_bytes,
+                &observed_blobs,
+                &scope_id,
+                &WorkspaceCommitPolicy::default(),
+                attested_at_unix_ms,
+            )
+            .unwrap_or_else(|rej| {
+                eprintln!("{rej}");
+                process::exit(rej.code);
+            });
+
+            atomic_write_file(&out_path, &res.record_line_bytes).unwrap_or_else(|e| {
                 eprintln!("ATOMIC_OUT_WRITE_ERR: {e}");
                 process::exit(2);
             });

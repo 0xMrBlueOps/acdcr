@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Monotonic Out-of-Band Containment State Machine (`ACDCR-SPEC-00`, `ACDCR-SPEC-05`,
-//! & `SPEC-CHAIN-006`) and Content-Addressed Pre-Taint Recovery Primitives (`SPEC-REC-001`).
+//! `ACDCR-SPEC-12`, & `SPEC-CHAIN-006`) and Content-Addressed Pre-Taint Recovery Primitives (`SPEC-REC-001`).
+
+pub mod v2_workspace;
+pub use v2_workspace::{
+    append_v2_containment_transition, attest_workspace_commit_v2,
+    inspect_and_enforce_v2_commit_crash_window, CrashWindowLowerdirMatch,
+    CrashWindowReconciliationDiagnostics, WorkspaceCommitAttestationResult,
+};
 
 use acdcr_broker::{AcdcrBroker, HydratedContainmentState};
 use acdcr_custody::{
     validate_local_seed_assurance, CustodyKeyRegistry, CustodyRegistryHwm,
 };
-use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
+use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder, EvidenceLogBuilderV2};
 use acdcr_evidence::{
     compute_record_hash, parse_anchor_head_for_verifier, verify_bundle_inputs, BundleRawInputs,
     EventType, ExitCode, TrustDomain, SPEC_VERSION,
@@ -1663,11 +1670,47 @@ impl ContainmentController {
         self.commit_state_transition(next, log)
     }
 
+    pub fn advance_state_v2(
+        &mut self,
+        next: MonotonicState,
+        log: &mut EvidenceLogBuilderV2,
+    ) -> Result<(), String> {
+        if next == MonotonicState::Recovered {
+            return Err(
+                "DIRECT_RECOVERY_FORBIDDEN: TORN_DOWN -> RECOVERED must execute exclusively through ContainmentController::complete_verified_recovery"
+                    .to_string(),
+            );
+        }
+        let raw_events = log.raw_events_bytes().to_vec();
+        self.commit_state_transition_with(next, &raw_events, |signer, event_type, payload| {
+            log.append_signed_event(signer, event_type, payload)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn commit_state_transition(
         &mut self,
         next: MonotonicState,
         log: &mut EvidenceLogBuilder,
     ) -> Result<(), String> {
+        let raw_events = log.raw_events_bytes().to_vec();
+        self.commit_state_transition_with(next, &raw_events, |signer, event_type, payload| {
+            log.append_signed_event(signer, event_type, payload)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn commit_state_transition_with<F>(
+        &mut self,
+        next: MonotonicState,
+        raw_events_bytes: &[u8],
+        append_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&DomainSigner, EventType, Vec<(String, JcsValue)>) -> Result<(), String>,
+    {
         if self.integrity_compromised || !self.registered {
             return Err(
                 "INTEGRITY_COMPROMISED: cannot advance state on unregistered or integrity-compromised containment ledger"
@@ -1681,7 +1724,7 @@ impl ContainmentController {
         }
 
         let (bundle_prev_state, attested_in_torn_down) =
-            inspect_bundle_containment_log(log.raw_events_bytes())?;
+            inspect_bundle_containment_log(raw_events_bytes)?;
 
         if next == MonotonicState::Recovered {
             if self.state != MonotonicState::TornDown
@@ -1856,8 +1899,8 @@ impl ContainmentController {
         // 2. Atomic 4-step head replacement (`write-temp -> fsync -> rename -> fsync(parent_dir)`)
         atomic_write_file(&self.state_dir.join(CONTAINMENT_HEAD_FILE), &head_bytes)?;
 
-        // 3. Only AFTER all durable disk writes & fsyncs succeed, append to EvidenceLogBuilder and update memory!
-        log.append_signed_event(
+        // 3. Only AFTER all durable disk writes & fsyncs succeed, append to evidence log and update memory!
+        append_event(
             &self.containment_signer,
             EventType::ContainmentStateTransition,
             vec![
@@ -1870,8 +1913,7 @@ impl ContainmentController {
                     JcsValue::String(next.as_str().to_string()),
                 ),
             ],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         self.state = next;
         self.persisted_ledger_state = Some(next);

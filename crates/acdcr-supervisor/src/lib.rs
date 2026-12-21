@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Linux OS Execution Supervisor (`ACDCR-SPEC-05`):
+//! Linux OS Execution Supervisor (`ACDCR-SPEC-05`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12`):
 //! - Supervisor-owned parent `cgroup v2` hierarchy outside the agent's modifiable scope
 //! - Mandatory fail-closed startup self-test verifying `cgroup v2`, `cgroup.freeze`,
-//!   `CLONE_NEWNET`, and `seccomp` deny-by-default (`DEFAULT EPERM` allowlist)
+//!   `CLONE_NEWNET`, `seccomp` deny-by-default (`DEFAULT EPERM` allowlist), plus V2
+//!   `openat2` (`RESOLVE_BENEATH`), `SO_PEERPIDFD`, and OverlayFS full semantic lifecycle probes
 //! - Freeze-first orphan child-cgroup sweep (`SPEC-SUP-003`)
 //! - Cryptographically signed `SupervisorSpawnGrant` (`SPEC-SUP-005`) & containment gate (`SPEC-CONT-003`)
 //! - Bounded-timeout `cgroup.freeze` (escalating to `SIGKILL` on timeout without opening gates)
 //! - Exited-PID-safe independent `frozen 1` & `netns` verification, forensic snapshot, and teardown.
+
+pub mod v2_overlay;
+pub use v2_overlay::{
+    check_protected_subtree_wipe, check_protected_workspace_path, compute_expected_post_tree_v2,
+    detect_linux_kernel_version, inspect_upperdir_for_commit,
+    inspect_upperdir_for_commit_with_lowerdir, match_workspace_pattern,
+    promote_validated_upperdir_to_lowerdir, statfs_magic, sys_openat2,
+    validate_scratch_root_filesystem, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
+    InSlotShellExecConfig, InSlotShellExecReceipt, OpenHow, OverlayDispositionReceipt,
+    OverlaySlotConfig, PinnedWorkspaceRoot, PreCommitStageReceipt, QuiescenceReceipt,
+    UpperdirInspectionReport, UpperdirViolation, V2SelfTestAttestation, V2SelfTestFaultInjection,
+    WorkspaceCommitPolicy, EXT4_SUPER_MAGIC, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS,
+    RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, SO_PEERPIDFD, STRICT_RESOLVE_FLAGS, SYS_OPENAT2,
+    TMPFS_MAGIC, V9FS_MAGIC,
+};
 
 use acdcr_custody::{CustodyKeyRegistry, CustodyLayout};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilder};
