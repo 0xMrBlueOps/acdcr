@@ -1092,8 +1092,9 @@ assert r2.status == 403
             if let Ok(rd) = fs::read_dir(&scratch_watch) {
                 for entry in rd.flatten() {
                     let sock = entry.path().join("host-run/slots/primary/broker.sock");
-                    if sock.exists() {
-                        if let Ok(mut us) = UnixStream::connect(&sock) {
+                    let connect_target = fs::read_link(&sock).unwrap_or_else(|_| sock.clone());
+                    if connect_target.exists() {
+                        if let Ok(mut us) = UnixStream::connect(&connect_target) {
                             let _ = us.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = us.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}");
                             let mut resp = [0u8; 512];
@@ -1841,4 +1842,213 @@ fn scenario9_audit_profile_hijack_verifier_resolution_and_sigterm_containment() 
     assert!(!ws.join("uncommitted_sigterm.txt").exists());
     dual_verify_bundle("S9-SIGTERM-TORN_DOWN", &sig_bundle, None, 0);
     println!("[AUDIT-REGRESSIONS] S9 profile_hijack+symlink+verifier_bin+SIGTERM_teardown=PASS rust=0 py=0");
+}
+
+// ============================================================================
+// SCENARIO 10 (Ergonomic Regressions): Long Scratch SUN_LEN, CUSTOM_BASE_URL &
+// Isolated Default Guest HOME Outside OverlayFS Merged Root + Parent Cgroup Cleanup
+// ============================================================================
+#[test]
+fn scenario10_long_scratch_sun_len_custom_base_url_and_isolated_guest_home() {
+    let dirs = ScopedScenarioDirs::new("s10");
+    let ws = dirs.init_workspace();
+    let mock = MockOpenAiSseServer::start();
+    acdcr_init_v2(&dirs, "agent-s10");
+
+    let policy = dirs.root.join("policy.json");
+    write_standard_policy(&policy, &mock.url(), false);
+
+    // Deliberately construct a > 105-char --scratch-dir plus a 48-char --run-id so that
+    // the legacy `<scratch>/slot-<run_id>-<pid>/host-run/slots/primary/broker.sock` path
+    // would exceed 200 bytes (far above Linux's 108-byte SUN_LEN limit).
+    let long_scratch = dirs
+        .root
+        .join("deeply-nested-scratch-segment-alpha-0123456789")
+        .join("second-long-segment-beta-0123456789abcdef")
+        .join("third-segment-gamma");
+    assert!(
+        long_scratch.to_string_lossy().len() > 105,
+        "test scratch path must exceed 105 chars, got {}",
+        long_scratch.to_string_lossy().len()
+    );
+    fs::create_dir_all(&long_scratch).unwrap();
+    // Ensure intermediate directories are traversable by unprivileged slot UID/GID
+    let mut cur = long_scratch.as_path();
+    while cur != dirs.root.as_path() {
+        fs::set_permissions(cur, fs::Permissions::from_mode(0o755)).unwrap();
+        cur = cur.parent().unwrap();
+    }
+
+    let long_run_id = "v2-run-sun-len-regression-1798159999999-longslot";
+    let guest_script = dirs.write_guest_script(
+        "s10_ergonomic_check.py",
+        r##"import http.client, json, os, pathlib, stat, urllib.parse
+
+# 1. Verify hermes.profile.json exports CUSTOM_BASE_URL & CUSTOM_API_KEY
+custom_base = os.environ.get("CUSTOM_BASE_URL", "")
+custom_key = os.environ.get("CUSTOM_API_KEY", "")
+assert custom_base.startswith("http://127.0.0.1:") and custom_base.endswith("/v1"), f"bad CUSTOM_BASE_URL={custom_base!r}"
+assert custom_key.startswith("acdcr-slot-v2-"), f"bad CUSTOM_API_KEY={custom_key!r}"
+assert custom_base == os.environ.get("OPENAI_BASE_URL"), "CUSTOM_BASE_URL must match OPENAI_BASE_URL"
+assert custom_key == os.environ.get("OPENAI_API_KEY"), "CUSTOM_API_KEY must match OPENAI_API_KEY"
+
+# Stream a real completion using CUSTOM_BASE_URL + CUSTOM_API_KEY
+u = urllib.parse.urlparse(custom_base + "/chat/completions")
+body = json.dumps({"model": "mock-gpt", "stream": True, "messages": [{"role": "user", "content": "ping"}]}).encode()
+conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+conn.request("POST", u.path, body=body, headers={
+    "Authorization": f"Bearer {custom_key}",
+    "Content-Type": "application/json",
+    "Content-Length": str(len(body)),
+    "Connection": "close",
+})
+resp = conn.getresponse()
+raw = resp.read()
+conn.close()
+assert resp.status == 200, f"expected 200, got {resp.status}: {raw!r}"
+
+# 2. Verify default HOME is isolated outside cwd (merged_dir) and mode 0700
+home_dir = pathlib.Path(os.environ["HOME"]).resolve()
+cwd_dir = pathlib.Path(os.getcwd()).resolve()
+assert home_dir != cwd_dir, f"HOME ({home_dir}) must not equal merged_dir ({cwd_dir})"
+assert not str(home_dir).startswith(str(cwd_dir) + os.sep), f"HOME ({home_dir}) must lie outside merged_dir ({cwd_dir})"
+st_mode = stat.S_IMODE(home_dir.stat().st_mode)
+assert st_mode == 0o700, f"expected isolated HOME mode 0700, got {oct(st_mode)}"
+
+# Write ephemeral agent cache into $HOME and real workspace file into cwd
+(home_dir / ".cache_probe").write_text("ephemeral-agent-cache-must-not-commit\n", encoding="utf-8")
+(cwd_dir / "workspace_committed.txt").write_text("clean-workspace-edit\n", encoding="utf-8")
+"##,
+    );
+
+    let bundle_a = dirs.root.join("bundle-s10-clean");
+    let out_a = Command::new(ACDCR_BIN)
+        .args([
+            "run",
+            "--v2",
+            "--state-dir",
+            dirs.state_dir().to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--scratch-dir",
+            long_scratch.to_str().unwrap(),
+            "--parent-cgroup",
+            dirs.parent_cgroup.to_str().unwrap(),
+            "--bundle-out",
+            bundle_a.to_str().unwrap(),
+            "--profile",
+            "hermes",
+            "--profiles-dir",
+            adapters_profiles_dir().to_str().unwrap(),
+            "--run-id",
+            long_run_id,
+            "--session-id",
+            "sess-s10-a",
+            "--bundle-id",
+            "bundle-s10-a",
+            "--scope-id",
+            "s10-scope-a",
+            "--lease-id",
+            "lease-s10-a",
+            "--recovery-verifier-bin",
+            sibling_bin("acdcr-recovery-verifier").to_str().unwrap(),
+            "--",
+            "/usr/bin/python3",
+            guest_script.to_str().unwrap(),
+        ])
+        .env("OPENAI_API_KEY", "sk-test-gate4c-mock-key")
+        .output()
+        .expect("spawn acdcr run --v2 for Scenario 10A");
+
+    assert!(
+        out_a.status.success(),
+        "Scenario 10A (long scratch SUN_LEN + isolated HOME) failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        ws.join("workspace_committed.txt").exists(),
+        "workspace_committed.txt MUST be promoted to lowerdir on VERIFIED_COMMIT"
+    );
+    assert!(
+        !ws.join(".cache_probe").exists(),
+        "$HOME/.cache_probe MUST NOT pollute lowerdir on VERIFIED_COMMIT"
+    );
+    assert!(
+        !dirs.parent_cgroup.exists(),
+        "empty single-shot parent cgroup {} MUST be auto-removed on exit",
+        dirs.parent_cgroup.display()
+    );
+    // Verify long_scratch has 0 remaining slot-* directories (guest-home cleaned up)
+    let remaining_slots: Vec<_> = fs::read_dir(&long_scratch)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("slot-"))
+        .collect();
+    assert!(
+        remaining_slots.is_empty(),
+        "expected 0 leftover slot scratch dirs, found {:?}",
+        remaining_slots
+    );
+    // Verify zero leftover /run/as-* or /var/tmp/as-* short UDS dirs
+    for base in ["/run", "/var/tmp"] {
+        if let Ok(rd) = fs::read_dir(base) {
+            let leaks: Vec<_> = rd
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("as-"))
+                .collect();
+            assert!(
+                leaks.is_empty(),
+                "expected 0 leftover short UDS dirs in {base}, found {:?}",
+                leaks
+            );
+        }
+    }
+    dual_verify_bundle("S10A-LONG-SCRATCH-ISOLATED-HOME", &bundle_a, None, 0);
+
+    // Part B: Verify explicit user HOME override via `/usr/bin/env HOME=...` is preserved verbatim
+    let dirs_b = ScopedScenarioDirs::new("s10b");
+    let _ws_b = dirs_b.init_workspace();
+    acdcr_init_v2(&dirs_b, "agent-s10b");
+    let policy_b = dirs_b.root.join("policy.json");
+    write_standard_policy(&policy_b, &mock.url(), false);
+    let explicit_home = dirs_b.root.join("explicit-user-home");
+    fs::create_dir_all(&explicit_home).unwrap();
+    fs::set_permissions(&explicit_home, fs::Permissions::from_mode(0o777)).unwrap();
+    let explicit_home_str = explicit_home.to_string_lossy().to_string();
+    let bundle_b = dirs_b.root.join("bundle-s10-explicit-home");
+    let out_b = invoke_acdcr_run_v2(
+        &dirs_b,
+        &policy_b,
+        &bundle_b,
+        Some("hermes"),
+        "s10-explicit-home",
+        "s10-scope-b",
+        &[],
+        None,
+        &[
+            "/usr/bin/env",
+            &format!("HOME={explicit_home_str}"),
+            "/usr/bin/python3",
+            "-c",
+            &format!(
+                "import os; assert os.environ['HOME'] == {explicit_home_str:?}, os.environ['HOME']"
+            ),
+        ],
+    );
+    assert!(
+        out_b.status.success(),
+        "Scenario 10B explicit HOME override failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(
+        !dirs_b.parent_cgroup.exists(),
+        "empty single-shot parent cgroup {} MUST be auto-removed on exit",
+        dirs_b.parent_cgroup.display()
+    );
+    dual_verify_bundle("S10B-EXPLICIT-HOME-OVERRIDE", &bundle_b, None, 0);
+    println!("[ERGONOMIC-REGRESSIONS] S10 long_scratch_sun_len+custom_base_url+isolated_home+explicit_override+cgroup_rmdir=PASS rust=0 py=0");
 }

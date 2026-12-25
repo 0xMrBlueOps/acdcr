@@ -48,10 +48,12 @@ use acdcr_supervisor::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -63,6 +65,72 @@ const PROFILE_SCHEMA_V2: &str = "acdcr-runtime-profile/v0.2-draft";
 const DEFAULT_V2_AGENT_ID: &str = "acdcr-v2-runtime-slot";
 const DEFAULT_SLOT_ID: &str = "primary";
 const MAX_PROFILE_DOC_BYTES: usize = 65_536;
+const MAX_SAFE_UDS_PATH_BYTES: usize = 100;
+
+/// RAII cleanup guard ensuring the short host UDS directory, per-slot scratch directory
+/// (including `guest-home`), and empty single-shot supervisor parent cgroup are unconditionally
+/// removed on every return, error, signal, or panic path.
+struct V2SlotScratchGuard {
+    short_uds_dir: PathBuf,
+    run_scratch: PathBuf,
+    parent_cgroup: PathBuf,
+}
+
+impl Drop for V2SlotScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.short_uds_dir);
+        let _ = fs::remove_dir_all(&self.run_scratch);
+        // Best-effort single-shot empty parent cgroup cleanup (silently ignores ENOTEMPTY/EBUSY/ENOENT)
+        let _ = fs::remove_dir(&self.parent_cgroup);
+    }
+}
+
+/// Allocates a short, host-owned `0700` runtime directory for the slot broker UDS so Linux's
+/// 108-byte `SUN_LEN` limit can never be exceeded by long `--scratch-dir` or `--run-id` values.
+/// Tries `/run/as-<12hex>/b.sock` first and falls back to `/var/tmp/as-<12hex>/b.sock`.
+fn allocate_short_slot_uds_path() -> Result<(PathBuf, PathBuf), String> {
+    let seed = generate_csprng_seed_32()?;
+    let hex12 = hex::encode(&seed[..6]);
+    let candidates = [
+        PathBuf::from(format!("/run/as-{hex12}")),
+        PathBuf::from(format!("/var/tmp/as-{hex12}")),
+    ];
+
+    let mut last_err = String::new();
+    for dir in candidates {
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir)
+                    .map_err(|e| format!("lstat short UDS dir {}: {e}", dir.display()))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "short UDS dir {} is not a real directory",
+                        dir.display()
+                    ));
+                }
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+                let sock_path = dir.join("b.sock");
+                let sock_len = sock_path.as_os_str().as_bytes().len();
+                if sock_len >= MAX_SAFE_UDS_PATH_BYTES {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "UDS path '{}' length {sock_len} exceeds safe limit {MAX_SAFE_UDS_PATH_BYTES}",
+                        sock_path.display()
+                    ));
+                }
+                return Ok((dir, sock_path));
+            }
+            Err(e) => {
+                last_err = format!("create {}: {e}", dir.display());
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate short host UDS directory under /run or /var/tmp: {last_err}"
+    ))
+}
 
 /// RAII wrapper guaranteeing volatile zeroization of transient host upstream API keys on EVERY
 /// return/error/panic path (`SPEC-WRAP-004`).
@@ -442,16 +510,23 @@ impl DeclarativeRuntimeProfile {
         &self,
         dummy_bearer_token: &str,
         merged_dir: &Path,
+        guest_home_dir: &Path,
         session_id: &str,
         slot_id: &str,
     ) -> Result<Vec<(String, String)>, String> {
         let mut env_map: BTreeMap<String, String> = BTreeMap::new();
-        // Safe non-secret baseline defaults
+        // Safe non-secret baseline defaults: HOME points to an isolated per-slot ephemeral
+        // directory outside merged_dir and lowerdir so runtime caches/SQLite state never
+        // pollute VERIFIED_COMMIT diffs. Explicit overrides (via profile guest_env or
+        // `/usr/bin/env HOME=...`) remain respected.
         env_map.insert(
             "PATH".to_string(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         );
-        env_map.insert("HOME".to_string(), merged_dir.to_string_lossy().to_string());
+        env_map.insert(
+            "HOME".to_string(),
+            guest_home_dir.to_string_lossy().to_string(),
+        );
         env_map.insert("TMPDIR".to_string(), "/tmp".to_string());
 
         for key in &self.passthrough_host_env {
@@ -478,6 +553,10 @@ impl DeclarativeRuntimeProfile {
                     "${ACDCR_WORKSPACE_MERGED}",
                     &merged_dir.to_string_lossy(),
                 )
+                .replace(
+                    "${ACDCR_GUEST_HOME}",
+                    &guest_home_dir.to_string_lossy(),
+                )
                 .replace("${ACDCR_SESSION_ID}", session_id)
                 .replace("${ACDCR_SLOT_ID}", slot_id);
             env_map.insert(k.clone(), rendered);
@@ -500,6 +579,7 @@ fn validate_profile_template_placeholders(val: &str) -> Result<(), String> {
             "ACDCR_LOOPBACK_PORT"
                 | "ACDCR_SLOT_DUMMY_TOKEN"
                 | "ACDCR_WORKSPACE_MERGED"
+                | "ACDCR_GUEST_HOME"
                 | "ACDCR_SESSION_ID"
                 | "ACDCR_SLOT_ID"
         ) {
@@ -1561,22 +1641,55 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     let dummy_token = gateway.dummy_bearer_token.clone();
     let containment_triggered = Arc::clone(&gateway.containment_triggered);
 
-    // 6. Prepare per-run scratch directories (siblings: host_run masked in guest, merged visible)
+    // 6. Prepare per-run scratch directories (siblings: host_run masked in guest, merged and
+    //    isolated per-slot guest_home visible outside lowerdir) + short host-owned 0700 UDS dir
     let run_scratch = scratch_root.join(format!("slot-{}-{}", spec.run_id, std::process::id()));
     let host_run_dir = run_scratch.join("host-run");
     let merged_dir = run_scratch.join("merged");
+    let guest_home_dir = run_scratch.join("guest-home");
     let _ = fs::remove_dir_all(&run_scratch);
     fs::create_dir_all(&host_run_dir).map_err(|e| (2, format!("create host_run_dir: {e}")))?;
     fs::create_dir_all(&merged_dir).map_err(|e| (2, format!("create merged_dir: {e}")))?;
+    fs::create_dir_all(&guest_home_dir)
+        .map_err(|e| (2, format!("create guest_home_dir: {e}")))?;
     fs::set_permissions(&run_scratch, fs::Permissions::from_mode(0o755))
         .map_err(|e| (2, format!("chmod 0755 run_scratch: {e}")))?;
     fs::set_permissions(&merged_dir, fs::Permissions::from_mode(0o755))
         .map_err(|e| (2, format!("chmod 0755 merged_dir: {e}")))?;
+    fs::set_permissions(&guest_home_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (2, format!("chmod 0700 guest_home_dir: {e}")))?;
+    if unsafe { libc::geteuid() == 0 } {
+        let c_guest_home = CString::new(guest_home_dir.as_os_str().as_bytes())
+            .map_err(|_| (2, "guest_home_dir path contains NUL".to_string()))?;
+        if unsafe { libc::lchown(c_guest_home.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) }
+            != 0
+        {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((
+                2,
+                format!("lchown guest_home_dir {}: {err}", guest_home_dir.display()),
+            ));
+        }
+    }
 
-    let sock_path = host_run_dir
-        .join("slots")
-        .join(&spec.slot_id)
-        .join("broker.sock");
+    let (short_uds_dir, sock_path) = allocate_short_slot_uds_path().map_err(|e| {
+        let _ = fs::remove_dir_all(&run_scratch);
+        (2, e)
+    })?;
+    let _scratch_guard = V2SlotScratchGuard {
+        short_uds_dir: short_uds_dir.clone(),
+        run_scratch: run_scratch.clone(),
+        parent_cgroup: parent_cgroup.clone(),
+    };
+
+    // Convenience host-only symlink inside masked host_run_dir (never constrained by SUN_LEN)
+    let legacy_slot_dir = host_run_dir.join("slots").join(&spec.slot_id);
+    if fs::create_dir_all(&legacy_slot_dir).is_ok() {
+        let _ = fs::set_permissions(&legacy_slot_dir, fs::Permissions::from_mode(0o700));
+        let _ = std::os::unix::fs::symlink(&sock_path, legacy_slot_dir.join("broker.sock"));
+    }
+
     let expected_scope_dir = parent_cgroup.join(&spec.scope_id);
 
     let peer_cfg = SlotPeerBindingConfig {
@@ -1596,10 +1709,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         gateway,
         Box::new(detector),
     )
-    .map_err(|e| {
-        let _ = fs::remove_dir_all(&run_scratch);
-        (2, e)
-    })?;
+    .map_err(|e| (2, e))?;
 
     // 7. Install async-signal-safe SIGINT/SIGTERM trap, render scrubbed guest env, and spawn slot
     let _signal_guard = HostSignalTrapGuard::install();
@@ -1607,13 +1717,13 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     let scrubbed_env = match profile.render_scrubbed_guest_env(
         &dummy_token,
         &merged_dir,
+        &guest_home_dir,
         &spec.session_id,
         &spec.slot_id,
     ) {
         Ok(env_vec) => env_vec,
         Err(e) => {
             stop_gateway_server_zeroized(server);
-            let _ = fs::remove_dir_all(&run_scratch);
             return Err((2, e));
         }
     };
