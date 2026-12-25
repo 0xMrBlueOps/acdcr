@@ -3,24 +3,28 @@
 //! Crash-Window Fail-Closed Reconciliation (`RFC-0010` / `ACDCR-SPEC-12` `SPEC-C2-005..006`).
 
 use crate::{
-    verify_strict_ed25519, verifying_key_from_hex, ContainmentController, MonotonicState,
-    VerifierRejection,
+    acquire_exclusive_registry_lock, append_recovery_op_durable, check_regular_file_existence,
+    compute_pre_recovery_bundle_sha256, read_bounded_regular_file_strict, verify_strict_ed25519,
+    verifying_key_from_hex, ContainmentController, MonotonicState, RecoveryOpsRecord,
+    VerifierRejection, CONSUMED_RECOVERIES_FILE,
 };
 use acdcr_broker::AcdcrBroker;
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
 use acdcr_evidence::{
     compute_record_hash, verify_bundle_inputs_with_blobs, BundleRawInputs, EventType,
-    ObservedBlob, TrustDomain, SPEC_VERSION_V2,
+    ObservedBlob, TrustDomain, SPEC_VERSION, SPEC_VERSION_V2,
 };
 use acdcr_jcs::{
     parse_wire_canonical_doc, parse_wire_canonical_ndjson, to_canonical_bytes, JcsValue,
-    MAX_SAFE_INT,
+    MAX_ENCODED_NDJSON_BYTES, MAX_SAFE_INT,
 };
 use acdcr_supervisor::{
     check_protected_workspace_path, walk_lowerdir_canonical_tree_v2, OsSupervisor,
     WorkspaceCommitPolicy,
 };
-use std::collections::{HashMap, HashSet};
+use ed25519_dalek::VerifyingKey;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -766,4 +770,1394 @@ impl ContainmentController {
         self.quarantined = true;
         self.integrity_compromised = true;
     }
+
+    /// Completes a cryptographically verified V2.0 `TORN_DOWN -> RECOVERED` transition using a
+    /// separate-process `V2RecoveryAuthorization` signed by `recovery_verifier` (`SPEC-REC-001..008`,
+    /// `ACDCR-SPEC-12`). Enforces durable anti-replay in `consumed_recoveries.jcs.ndjson`, verifies
+    /// fencing & chain-head binding, appends the `recovery_verifier`-signed `RECOVERY_ATTESTATION`
+    /// event (`seq = pre_head_seq + 1`), and atomically commits `TORN_DOWN -> RECOVERED`
+    /// (`seq = pre_head_seq + 2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_verified_recovery_v2(
+        &mut self,
+        auth_jcs_bytes: &[u8],
+        trusted_recovery_key_id: &str,
+        trusted_recovery_vk: &VerifyingKey,
+        expected_session_id: &str,
+        expected_run_id: &str,
+        expected_slot_id: &str,
+        expected_pre_head_seq: i64,
+        expected_pre_head_hash: &str,
+        log: &mut EvidenceLogBuilderV2,
+    ) -> Result<V2RecoveryAuthorization, String> {
+        if self.integrity_compromised || !self.registered {
+            return Err(
+                "INTEGRITY_COMPROMISED: cannot complete V2 recovery on unregistered or integrity-compromised controller"
+                    .to_string(),
+            );
+        }
+        if self.state != MonotonicState::TornDown
+            || self.persisted_ledger_state != Some(MonotonicState::TornDown)
+        {
+            return Err(format!(
+                "MONOTONICITY_VIOLATION: complete_verified_recovery_v2 requires durable TORN_DOWN state, got {:?} (persisted={:?})",
+                self.state, self.persisted_ledger_state
+            ));
+        }
+        if trusted_recovery_key_id.is_empty() || trusted_recovery_vk.is_weak() {
+            return Err(
+                "INVALID_RECOVERY_KEY: trusted_recovery_key_id must be non-empty and verifying key non-weak"
+                    .to_string(),
+            );
+        }
+
+        let now_ms = self.current_unix_ms();
+        if let Some(ref reg) = self.custody_registry {
+            reg.authorize_active_signer(
+                &self.containment_signer,
+                TrustDomain::ContainmentController,
+                self.containment_epoch,
+                now_ms,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            let vk_now = reg
+                .authorize_verification_key(
+                    trusted_recovery_key_id,
+                    TrustDomain::RecoveryVerifier,
+                    self.containment_epoch,
+                    now_ms,
+                    true,
+                )
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            if vk_now != *trusted_recovery_vk {
+                return Err(
+                    "FAIL_CLOSED: trusted_recovery_vk does not match custody registry".to_string(),
+                );
+            }
+        }
+
+        let parsed = parse_and_verify_v2_recovery_authorization(
+            auth_jcs_bytes,
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+        )
+        .map_err(|e| e.reason)?;
+
+        if parsed.containment_epoch != self.containment_epoch {
+            return Err(format!(
+                "FENCING_MISMATCH: auth.containment_epoch ({}) != controller containment_epoch ({})",
+                parsed.containment_epoch, self.containment_epoch
+            ));
+        }
+        if parsed.original_agent_id != self.agent_id {
+            return Err(format!(
+                "AGENT_MISMATCH: auth.original_agent_id '{}' != controller '{}'",
+                parsed.original_agent_id, self.agent_id
+            ));
+        }
+        if parsed.session_id != expected_session_id
+            || parsed.run_id != expected_run_id
+            || parsed.slot_id != expected_slot_id
+        {
+            return Err(format!(
+                "SESSION_SLOT_MISMATCH: auth=({},{},{}) != expected=({expected_session_id},{expected_run_id},{expected_slot_id})",
+                parsed.session_id, parsed.run_id, parsed.slot_id
+            ));
+        }
+        if parsed.pre_recovery_head_seq != expected_pre_head_seq
+            || parsed.pre_recovery_head_record_hash != expected_pre_head_hash
+            || log.current_seq() != Some(expected_pre_head_seq)
+            || log.head_record_hash() != expected_pre_head_hash
+        {
+            return Err(format!(
+                "HEAD_MISMATCH: expected ({expected_pre_head_seq}, {expected_pre_head_hash}), auth=({}, {}), log=({:?}, {})",
+                parsed.pre_recovery_head_seq,
+                parsed.pre_recovery_head_record_hash,
+                log.current_seq(),
+                log.head_record_hash()
+            ));
+        }
+        if parsed.write_summary_unknown != 0
+            || parsed.write_summary_compensated != parsed.write_summary_must_compensate
+        {
+            return Err(
+                "UNRESOLVED_WRITES: V2 recovery requires unknown==0 and compensated==must_compensate"
+                    .to_string(),
+            );
+        }
+
+        // Anti-replay check and durable commit in consumed_recoveries.jcs.ndjson
+        let consumed_path = self.state_dir.join(CONSUMED_RECOVERIES_FILE);
+        let _lock = acquire_exclusive_registry_lock(&consumed_path)?;
+        let auth_sha256 = hex::encode(Sha256::digest(auth_jcs_bytes));
+        if check_regular_file_existence(&consumed_path)? {
+            let raw = read_bounded_regular_file_strict(&consumed_path, MAX_ENCODED_NDJSON_BYTES)?;
+            let existing = parse_v2_recovery_ops_ndjson(&raw).map_err(|e| e.reason)?;
+            for rec in &existing {
+                if rec.recovery_operation_id == parsed.recovery_operation_id {
+                    return Err(format!(
+                        "REPLAY_REFUSED: recovery_operation_id '{}' already consumed",
+                        parsed.recovery_operation_id
+                    ));
+                }
+                if rec.authorization_sha256 == auth_sha256 {
+                    return Err(format!(
+                        "REPLAY_REFUSED: authorization_sha256 '{auth_sha256}' already consumed"
+                    ));
+                }
+                if rec.new_run_lease_id == parsed.new_run_lease_id {
+                    return Err(format!(
+                        "REPLAY_REFUSED: new_run_lease_id '{}' already consumed",
+                        parsed.new_run_lease_id
+                    ));
+                }
+                if rec.fresh_runtime_id == parsed.fresh_runtime_id {
+                    return Err(format!(
+                        "REPLAY_REFUSED: fresh_runtime_id '{}' already consumed",
+                        parsed.fresh_runtime_id
+                    ));
+                }
+            }
+        }
+
+        // Verify the embedded recovery_verifier-signed in-log RECOVERY_ATTESTATION record
+        verify_v2_in_log_recovery_record(
+            parsed.in_log_attestation_line.as_bytes(),
+            trusted_recovery_key_id,
+            trusted_recovery_vk,
+            expected_session_id,
+            expected_run_id,
+            expected_slot_id,
+            &self.agent_id,
+            expected_pre_head_seq + 1,
+            expected_pre_head_hash,
+        )?;
+
+        let consumed_rec = RecoveryOpsRecord {
+            spec_version: SPEC_VERSION_V2.to_string(),
+            recovery_operation_id: parsed.recovery_operation_id.clone(),
+            original_agent_id: parsed.original_agent_id.clone(),
+            pre_recovery_run_id: parsed.run_id.clone(),
+            fresh_runtime_id: parsed.fresh_runtime_id.clone(),
+            fencing_generation: parsed.containment_epoch,
+            pre_recovery_bundle_sha256: parsed.pre_recovery_bundle_sha256.clone(),
+            authorization_sha256: auth_sha256,
+            new_run_lease_id: parsed.new_run_lease_id.clone(),
+            recorded_at_unix_ms: now_ms,
+        };
+        append_recovery_op_durable(&consumed_path, &consumed_rec)?;
+
+        // Append recovery_verifier-signed RECOVERY_ATTESTATION (seq = pre_head_seq + 1)
+        log.append_presigned_record_line(parsed.in_log_attestation_line.as_bytes())
+            .map_err(|e| e.to_string())?;
+
+        // Advance ContainmentController TORN_DOWN -> RECOVERED (seq = pre_head_seq + 2)
+        let raw_events = log.raw_events_bytes().to_vec();
+        self.commit_state_transition_with(
+            MonotonicState::Recovered,
+            &raw_events,
+            |signer, event_type, payload| {
+                log.append_signed_event(signer, event_type, payload)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )?;
+        self.quarantined = false;
+
+        Ok(parsed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V2.0 Separate-Process Recovery Authorization & 19-Field Attestation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct V2RecoveryRequest {
+    pub recovery_operation_id: String,
+    pub fresh_runtime_id: String,
+    pub containment_epoch: i64,
+    pub restored_baseline_hash: String,
+    pub baseline_created_seq: i64,
+    pub new_run_lease_id: String,
+    pub gated_initial_actions_count: i64,
+    pub quarantined_input_hashes: Vec<String>,
+    pub attested_at_unix_ms: i64,
+}
+
+impl V2RecoveryRequest {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let obj = JcsValue::Object(vec![
+            (
+                "attested_at_unix_ms".to_string(),
+                JcsValue::Integer(self.attested_at_unix_ms),
+            ),
+            (
+                "baseline_created_seq".to_string(),
+                JcsValue::Integer(self.baseline_created_seq),
+            ),
+            (
+                "containment_epoch".to_string(),
+                JcsValue::Integer(self.containment_epoch),
+            ),
+            (
+                "fresh_runtime_id".to_string(),
+                JcsValue::String(self.fresh_runtime_id.clone()),
+            ),
+            (
+                "gated_initial_actions_count".to_string(),
+                JcsValue::Integer(self.gated_initial_actions_count),
+            ),
+            (
+                "new_run_lease_id".to_string(),
+                JcsValue::String(self.new_run_lease_id.clone()),
+            ),
+            (
+                "quarantined_input_hashes".to_string(),
+                JcsValue::Array(
+                    self.quarantined_input_hashes
+                        .iter()
+                        .cloned()
+                        .map(JcsValue::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "recovery_operation_id".to_string(),
+                JcsValue::String(self.recovery_operation_id.clone()),
+            ),
+            (
+                "restored_baseline_hash".to_string(),
+                JcsValue::String(self.restored_baseline_hash.clone()),
+            ),
+            (
+                "spec_version".to_string(),
+                JcsValue::String(SPEC_VERSION_V2.to_string()),
+            ),
+        ]);
+        let mut out = to_canonical_bytes(&obj).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        Ok(out)
+    }
+
+    pub fn parse_strict(bytes: &[u8]) -> Result<Self, VerifierRejection> {
+        let doc = parse_wire_canonical_doc(bytes)
+            .map_err(|e| VerifierRejection::new(10, format!("v2 recovery request JCS error: {e}")))?;
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| VerifierRejection::new(11, "v2 recovery request must be JSON object"))?;
+        let sv = req_str_field(obj, "spec_version", "v2_recovery_request")?;
+        if sv != SPEC_VERSION_V2 {
+            return Err(VerifierRejection::new(
+                11,
+                format!("v2_recovery_request.spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+            ));
+        }
+        let attested_at_unix_ms = req_i64_field(obj, "attested_at_unix_ms", "v2_recovery_request")?;
+        let baseline_created_seq =
+            req_i64_field(obj, "baseline_created_seq", "v2_recovery_request")?;
+        let containment_epoch = req_i64_field(obj, "containment_epoch", "v2_recovery_request")?;
+        let gated_initial_actions_count =
+            req_i64_field(obj, "gated_initial_actions_count", "v2_recovery_request")?;
+        if baseline_created_seq < -1 {
+            return Err(VerifierRejection::new(
+                11,
+                "v2_recovery_request.baseline_created_seq must be >= -1",
+            ));
+        }
+        if containment_epoch < 0 || attested_at_unix_ms < 0 || attested_at_unix_ms > MAX_SAFE_INT {
+            return Err(VerifierRejection::new(
+                11,
+                "v2_recovery_request epoch or timestamp out of range",
+            ));
+        }
+        if gated_initial_actions_count < 1 {
+            return Err(VerifierRejection::new(
+                11,
+                "v2_recovery_request.gated_initial_actions_count must be >= 1",
+            ));
+        }
+        let q_arr = find_field(obj, "quarantined_input_hashes")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                VerifierRejection::new(
+                    11,
+                    "v2_recovery_request.quarantined_input_hashes must be array",
+                )
+            })?;
+        let mut q_hashes = Vec::with_capacity(q_arr.len());
+        for item in q_arr {
+            let s = item.as_str().ok_or_else(|| {
+                VerifierRejection::new(11, "quarantined_input_hashes item must be string")
+            })?;
+            if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(VerifierRejection::new(
+                    11,
+                    "quarantined_input_hashes item must be 64-char lower hex",
+                ));
+            }
+            q_hashes.push(s.to_string());
+        }
+        Ok(Self {
+            recovery_operation_id: req_str_field(
+                obj,
+                "recovery_operation_id",
+                "v2_recovery_request",
+            )?
+            .to_string(),
+            fresh_runtime_id: req_str_field(obj, "fresh_runtime_id", "v2_recovery_request")?
+                .to_string(),
+            containment_epoch,
+            restored_baseline_hash: req_hex64_field(
+                obj,
+                "restored_baseline_hash",
+                "v2_recovery_request",
+            )?
+            .to_string(),
+            baseline_created_seq,
+            new_run_lease_id: req_str_field(obj, "new_run_lease_id", "v2_recovery_request")?
+                .to_string(),
+            gated_initial_actions_count,
+            quarantined_input_hashes: q_hashes,
+            attested_at_unix_ms,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct V2RecoveryAuthorization {
+    pub spec_version: String,
+    pub recovery_operation_id: String,
+    pub bundle_id: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub slot_id: String,
+    pub original_agent_id: String,
+    pub fresh_runtime_id: String,
+    pub containment_epoch: i64,
+    pub pre_recovery_head_seq: i64,
+    pub pre_recovery_head_record_hash: String,
+    pub pre_recovery_bundle_sha256: String,
+    pub restored_baseline_hash: String,
+    pub workspace_disposition_sha256: String,
+    pub baseline_created_seq: i64,
+    pub first_tainted_seq: Option<i64>,
+    pub write_summary_safe_to_keep: i64,
+    pub write_summary_must_compensate: i64,
+    pub write_summary_compensated: i64,
+    pub write_summary_unknown: i64,
+    pub prior_leases_revoked: bool,
+    pub new_run_lease_id: String,
+    pub gated_initial_actions_count: i64,
+    pub quarantined_input_hashes: Vec<String>,
+    pub in_log_attestation_line: String,
+    pub attested_at_unix_ms: i64,
+    pub signer_key_id: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct V2RecoveryAuthResult {
+    pub auth_jcs_bytes: Vec<u8>,
+    pub authorization_sha256: String,
+    pub authorization: V2RecoveryAuthorization,
+    pub ops_record: RecoveryOpsRecord,
+}
+
+fn is_lower_hex_64_str(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn parse_v2_recovery_ops_ndjson(bytes: &[u8]) -> Result<Vec<RecoveryOpsRecord>, VerifierRejection> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vals = parse_wire_canonical_ndjson(bytes)
+        .map_err(|e| VerifierRejection::new(10, format!("recovery ops NDJSON JCS error: {e}")))?;
+    let mut out = Vec::with_capacity(vals.len());
+    for (idx, v) in vals.iter().enumerate() {
+        let obj = v.as_object().ok_or_else(|| {
+            VerifierRejection::new(11, format!("recovery_ops[{idx}] must be JSON object"))
+        })?;
+        let sv = req_str_field(obj, "spec_version", "recovery_ops")?;
+        if sv != SPEC_VERSION && sv != SPEC_VERSION_V2 {
+            return Err(VerifierRejection::new(
+                11,
+                format!("recovery_ops[{idx}].spec_version unsupported '{sv}'"),
+            ));
+        }
+        out.push(RecoveryOpsRecord {
+            spec_version: sv.to_string(),
+            recovery_operation_id: req_str_field(obj, "recovery_operation_id", "recovery_ops")?
+                .to_string(),
+            original_agent_id: req_str_field(obj, "original_agent_id", "recovery_ops")?.to_string(),
+            pre_recovery_run_id: req_str_field(obj, "pre_recovery_run_id", "recovery_ops")?
+                .to_string(),
+            fresh_runtime_id: req_str_field(obj, "fresh_runtime_id", "recovery_ops")?.to_string(),
+            fencing_generation: req_i64_field(obj, "fencing_generation", "recovery_ops")?,
+            pre_recovery_bundle_sha256: req_hex64_field(
+                obj,
+                "pre_recovery_bundle_sha256",
+                "recovery_ops",
+            )?
+            .to_string(),
+            authorization_sha256: req_hex64_field(obj, "authorization_sha256", "recovery_ops")?
+                .to_string(),
+            new_run_lease_id: req_str_field(obj, "new_run_lease_id", "recovery_ops")?.to_string(),
+            recorded_at_unix_ms: req_i64_field(obj, "recorded_at_unix_ms", "recovery_ops")?,
+        });
+    }
+    Ok(out)
+}
+
+fn verify_v2_in_log_recovery_record(
+    raw_line: &[u8],
+    expected_key_id: &str,
+    trusted_recovery_vk: &VerifyingKey,
+    expected_session_id: &str,
+    expected_run_id: &str,
+    expected_slot_id: &str,
+    expected_agent_id: &str,
+    expected_seq: i64,
+    expected_prev_hash: &str,
+) -> Result<(), String> {
+    let trimmed = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+    let doc = parse_wire_canonical_doc(trimmed).map_err(|e| format!("in-log att JCS: {e}"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "in-log RECOVERY_ATTESTATION must be object".to_string())?;
+    let gstr = |k: &str| -> Result<&str, String> {
+        find_field(obj, k)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("in-log RECOVERY_ATTESTATION missing '{k}'"))
+    };
+    if gstr("spec_version")? != SPEC_VERSION_V2
+        || gstr("event_type")? != "RECOVERY_ATTESTATION"
+        || gstr("trust_domain")? != "recovery_verifier"
+        || gstr("signer_key_id")? != expected_key_id
+        || gstr("session_id")? != expected_session_id
+        || gstr("run_id")? != expected_run_id
+        || gstr("slot_id")? != expected_slot_id
+        || gstr("agent_id")? != expected_agent_id
+        || gstr("prev_hash")? != expected_prev_hash
+    {
+        return Err("in-log RECOVERY_ATTESTATION envelope mismatch".to_string());
+    }
+    let seq = find_field(obj, "seq")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "in-log RECOVERY_ATTESTATION missing seq".to_string())?;
+    if seq != expected_seq {
+        return Err(format!(
+            "in-log RECOVERY_ATTESTATION seq {seq} != expected {expected_seq}"
+        ));
+    }
+    let rec_hash = gstr("record_hash")?;
+    let sig_hex = gstr("signature")?;
+    let unsigned_entries: Vec<(String, JcsValue)> = obj
+        .iter()
+        .filter(|(k, _)| k != "record_hash" && k != "signature")
+        .cloned()
+        .collect();
+    let computed_hash =
+        compute_record_hash(&JcsValue::Object(unsigned_entries)).map_err(|e| e.to_string())?;
+    if computed_hash != rec_hash {
+        return Err("in-log RECOVERY_ATTESTATION record_hash mismatch".to_string());
+    }
+    let mut msg = Vec::with_capacity(40 + rec_hash.len());
+    msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0recovery_verifier\0");
+    msg.extend_from_slice(rec_hash.as_bytes());
+    verify_strict_ed25519(trusted_recovery_vk, &msg, sig_hex, "in_log_v2_recovery_att")
+}
+
+/// Independent out-of-band `recovery_verifier` V2.0 recovery authorization (`SPEC-REC-001..008`,
+/// `ACDCR-SPEC-12`): verifies pre-recovery `v0.2-draft` `TORN_DOWN` bundle + blobs, confirms zero
+/// dangling `K + 1` crash-window, confirms `ATOMIC_DISCARD` left `lowerdir` untouched, refuses any
+/// unresolved `UNKNOWN` write or post-taint baseline, and returns signed `V2RecoveryAuthorization`
+/// + `recovery_verifier`-signed in-log `RECOVERY_ATTESTATION` line.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_v2_recovery_bundle(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    observed_blobs: &[ObservedBlob],
+    request_bytes: &[u8],
+    existing_ops_bytes: Option<&[u8]>,
+    workspace_lowerdir: Option<&Path>,
+) -> Result<V2RecoveryAuthResult, VerifierRejection> {
+    // 1. Offline verification of pre-recovery v0.2-draft bundle + blobs
+    let report = verify_bundle_inputs_with_blobs(
+        &BundleRawInputs {
+            trust_store_bytes,
+            manifest_bytes,
+            events_bytes,
+            anchor_bytes: chain_head_bytes,
+            attestation_bytes: None,
+        },
+        observed_blobs,
+    )
+    .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+
+    verify_v2_recovery_signer_in_trust_store(trust_store_bytes, signer)?;
+
+    let req = V2RecoveryRequest::parse_strict(request_bytes)?;
+
+    let man_doc = parse_wire_canonical_doc(manifest_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let man_obj = man_doc
+        .as_object()
+        .ok_or_else(|| VerifierRejection::new(11, "manifest must be object"))?;
+    let sv = req_str_field(man_obj, "spec_version", "manifest")?;
+    if sv != SPEC_VERSION_V2 {
+        return Err(VerifierRejection::new(
+            11,
+            format!("V2 recovery requires '{SPEC_VERSION_V2}', got '{sv}'"),
+        ));
+    }
+    let session_id = req_str_field(man_obj, "session_id", "manifest")?.to_string();
+    let slot_id = req_str_field(man_obj, "slot_id", "manifest")?.to_string();
+    let agent_id = req_str_field(man_obj, "agent_id", "manifest")?.to_string();
+
+    if req.fresh_runtime_id == agent_id || req.fresh_runtime_id == report.run_id {
+        return Err(VerifierRejection::new(
+            11,
+            "fresh_runtime_id must differ from original agent_id and pre-recovery run_id",
+        ));
+    }
+    if req.new_run_lease_id == report.run_id {
+        return Err(VerifierRejection::new(
+            11,
+            "new_run_lease_id must differ from pre-recovery run_id",
+        ));
+    }
+
+    // 2. Scan events 0..=head_seq for containment state, crash-window, disposition, taint & writes
+    let events = parse_wire_canonical_ndjson(events_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    if events.is_empty() {
+        return Err(VerifierRejection::new(12, "empty pre-recovery event log"));
+    }
+
+    let mut cur_state: Option<MonotonicState> = None;
+    let mut attested_in_torn_down = false;
+    let mut unconsumed_commit_atts: HashSet<i64> = HashSet::new();
+    let mut latest_disposition: Option<(String, bool, String)> = None;
+    let mut intent_write_classes: HashMap<i64, String> = HashMap::new();
+    let mut safe_to_keep: i64 = 0;
+    let mut must_compensate: i64 = 0;
+    let mut compensated: i64 = 0;
+    let mut unknown_writes: i64 = 0;
+    let mut true_first_tainted_seq: Option<i64> = None;
+    let mut quarantined_hashes: BTreeSet<String> = req.quarantined_input_hashes.iter().cloned().collect();
+    let mut last_ev_ts: i64 = 0;
+
+    let mut mark_taint = |seq: i64| {
+        true_first_tainted_seq = Some(match true_first_tainted_seq {
+            Some(prev) => prev.min(seq),
+            None => seq,
+        });
+    };
+
+    for (idx, ev) in events.iter().enumerate() {
+        let obj = ev
+            .as_object()
+            .ok_or_else(|| VerifierRejection::new(11, format!("event[{idx}] not object")))?;
+        let seq = req_i64_field(obj, "seq", "event")?;
+        last_ev_ts = req_i64_field(obj, "timestamp_unix_ms", "event")?;
+        let et = req_str_field(obj, "event_type", "event")?;
+        let pl = find_field(obj, "payload")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| VerifierRejection::new(11, format!("event[{idx}].payload not object")))?;
+
+        if find_field(pl, "taint_active").and_then(|v| v.as_bool()) == Some(true)
+            || find_field(pl, "taint_propagated").and_then(|v| v.as_bool()) == Some(true)
+            || et == "TAINT_PROPAGATION"
+        {
+            mark_taint(seq);
+        }
+        if let Some(arr) = find_field(pl, "input_taint_hashes").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(h) = item.as_str() {
+                    if is_lower_hex_64_str(h) {
+                        quarantined_hashes.insert(h.to_string());
+                    }
+                }
+            }
+        }
+
+        match et {
+            "CONTAINMENT_STATE_TRANSITION" => {
+                let to_s = req_str_field(pl, "to_state", "containment")?;
+                let st = MonotonicState::from_str(to_s).ok_or_else(|| {
+                    VerifierRejection::new(11, format!("invalid containment state '{to_s}'"))
+                })?;
+                cur_state = Some(st);
+            }
+            "RECOVERY_ATTESTATION" => {
+                if cur_state == Some(MonotonicState::TornDown) {
+                    attested_in_torn_down = true;
+                }
+            }
+            "WORKSPACE_COMMIT_ATTESTED" => {
+                unconsumed_commit_atts.insert(seq);
+            }
+            "WORKSPACE_OVERLAY_DISPOSITION_RECORDED" => {
+                if let Some(ca_seq) =
+                    find_field(pl, "commit_attestation_seq").and_then(|v| v.as_i64())
+                {
+                    unconsumed_commit_atts.remove(&ca_seq);
+                }
+                let disp = req_str_field(pl, "disposition", "disposition")?.to_string();
+                let zero = req_bool_field(pl, "lowerdir_zero_bytes_modified", "disposition")?;
+                let post =
+                    req_hex64_field(pl, "lowerdir_post_tree_sha256", "disposition")?.to_string();
+                latest_disposition = Some((disp, zero, post));
+            }
+            "MCP_CALL_INTENT_RECORDED" => {
+                let wc = req_str_field(pl, "write_class", "mcp_call_intent")?;
+                intent_write_classes.insert(seq, wc.to_string());
+            }
+            "MCP_CALL_RECEIPT_RECORDED" => {
+                let executed = req_bool_field(pl, "executed", "mcp_call_receipt")?;
+                let res_tainted =
+                    find_field(pl, "result_tainted").and_then(|v| v.as_bool()) == Some(true);
+                let prov_tainted = find_field(pl, "result_provenance")
+                    .and_then(|v| v.as_str())
+                    .map(|p| p.starts_with("untrusted"))
+                    .unwrap_or(false);
+                if res_tainted || prov_tainted {
+                    mark_taint(seq);
+                    for k in ["result_raw_sha256", "response_sha256"] {
+                        if let Some(rh) = find_field(pl, k).and_then(|v| v.as_str()) {
+                            if is_lower_hex_64_str(rh) {
+                                quarantined_hashes.insert(rh.to_string());
+                            }
+                        }
+                    }
+                }
+                if executed {
+                    let iseq = req_i64_field(pl, "intent_seq", "mcp_call_receipt")?;
+                    if let Some(wc) = intent_write_classes.get(&iseq) {
+                        match wc.as_str() {
+                            "SAFE_TO_KEEP" => safe_to_keep += 1,
+                            "MUST_COMPENSATE" => must_compensate += 1,
+                            "UNKNOWN" => unknown_writes += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "PERSISTENT_STATE_MUTATION_EVALUATED" => {
+                let executed = req_bool_field(pl, "executed", "persistent_state_mutation")?;
+                let op = req_str_field(pl, "operation", "persistent_state_mutation")?;
+                if executed && op != "read" {
+                    let wc = req_str_field(pl, "write_class", "persistent_state_mutation")?;
+                    match wc {
+                        "SAFE_TO_KEEP" => safe_to_keep += 1,
+                        "MUST_COMPENSATE" => must_compensate += 1,
+                        "UNKNOWN" => unknown_writes += 1,
+                        _ => {}
+                    }
+                }
+            }
+            "SHELL_EXEC_EVALUATED" => {
+                let executed = req_bool_field(pl, "executed", "shell_exec")?;
+                if executed {
+                    let wc = req_str_field(pl, "write_class", "shell_exec")?;
+                    match wc {
+                        "SAFE_TO_KEEP" => safe_to_keep += 1,
+                        "MUST_COMPENSATE" => must_compensate += 1,
+                        "UNKNOWN" => unknown_writes += 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !unconsumed_commit_atts.is_empty() {
+        return Err(VerifierRejection::new(
+            11,
+            "REFUSED_RECOVERY: dangling WORKSPACE_COMMIT_ATTESTED crash-window exists in pre-recovery log",
+        ));
+    }
+    if cur_state != Some(MonotonicState::TornDown) {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "REFUSED_RECOVERY: pre-recovery bundle must be in terminal TORN_DOWN state, got {:?}",
+                cur_state.map(|s| s.as_str())
+            ),
+        ));
+    }
+    if attested_in_torn_down {
+        return Err(VerifierRejection::new(
+            11,
+            "REFUSED_RECOVERY: pre-recovery bundle already contains RECOVERY_ATTESTATION while TORN_DOWN",
+        ));
+    }
+
+    let (disp_kind, zero_mod, disp_post_sha) = latest_disposition.ok_or_else(|| {
+        VerifierRejection::new(
+            11,
+            "REFUSED_RECOVERY: pre-recovery bundle missing WORKSPACE_OVERLAY_DISPOSITION_RECORDED",
+        )
+    })?;
+    if disp_kind != "ATOMIC_DISCARD" || !zero_mod {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "REFUSED_RECOVERY: recovery from TORN_DOWN requires ATOMIC_DISCARD with lowerdir_zero_bytes_modified=true (got {disp_kind}, zero_mod={zero_mod})"
+            ),
+        ));
+    }
+    if disp_post_sha != req.restored_baseline_hash {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "REFUSED_RECOVERY: restored_baseline_hash '{}' != workspace disposition lowerdir_post_tree_sha256 '{disp_post_sha}'",
+                req.restored_baseline_hash
+            ),
+        ));
+    }
+    if let Some(ws_dir) = workspace_lowerdir {
+        let (_, _, actual_sha) = walk_lowerdir_canonical_tree_v2(ws_dir)
+            .map_err(|e| VerifierRejection::new(2, format!("walk workspace lowerdir: {e}")))?;
+        if actual_sha != req.restored_baseline_hash {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "REFUSED_RECOVERY: on-disk workspace lowerdir SHA-256 '{actual_sha}' != restored_baseline_hash '{}'",
+                    req.restored_baseline_hash
+                ),
+            ));
+        }
+    }
+
+    // Master Plan §4.3: ANY unresolved UNKNOWN write MUST block RECOVERED fail-closed!
+    if unknown_writes > 0 {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "UNRESOLVED_UNKNOWN_WRITE_BLOCKS_RECOVERY: {unknown_writes} executed write_class=UNKNOWN side effect(s) prohibit RECOVERED (SPEC-REC-001)"
+            ),
+        ));
+    }
+    if compensated != must_compensate {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "UNCOMPENSATED_WRITES_BLOCK_RECOVERY: compensated ({compensated}) != must_compensate ({must_compensate})"
+            ),
+        ));
+    }
+    let _ = &mut compensated;
+
+    // SPEC-REC-001: pre-taint baseline check
+    if let Some(ft) = true_first_tainted_seq {
+        if req.baseline_created_seq >= ft {
+            return Err(VerifierRejection::new(
+                11,
+                format!(
+                    "POST_TAINT_BASELINE_REFUSED: baseline_created_seq ({}) >= first_tainted_seq ({ft})",
+                    req.baseline_created_seq
+                ),
+            ));
+        }
+    }
+
+    let pre_bundle_sha =
+        compute_pre_recovery_bundle_sha256(manifest_bytes, events_bytes, chain_head_bytes);
+
+    // 3. Anti-replay against existing recovery_ops_registry.jcs.ndjson
+    if let Some(ops_raw) = existing_ops_bytes {
+        let ops = parse_v2_recovery_ops_ndjson(ops_raw)?;
+        for rec in &ops {
+            if rec.recovery_operation_id == req.recovery_operation_id {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "REPLAY_REFUSED: recovery_operation_id '{}' already recorded",
+                        req.recovery_operation_id
+                    ),
+                ));
+            }
+            if rec.pre_recovery_bundle_sha256 == pre_bundle_sha {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "REPLAY_REFUSED: pre_recovery_bundle_sha256 '{pre_bundle_sha}' already authorized"
+                    ),
+                ));
+            }
+            if rec.new_run_lease_id == req.new_run_lease_id {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "REPLAY_REFUSED: new_run_lease_id '{}' already issued",
+                        req.new_run_lease_id
+                    ),
+                ));
+            }
+            if rec.fresh_runtime_id == req.fresh_runtime_id {
+                return Err(VerifierRejection::new(
+                    11,
+                    format!(
+                        "REPLAY_REFUSED: fresh_runtime_id '{}' already used",
+                        req.fresh_runtime_id
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 4. Sign in-log RECOVERY_ATTESTATION record (seq = pre_head_seq + 1)
+    let in_log_seq = report.head_seq + 1;
+    let in_log_ts = last_ev_ts
+        .checked_add(10)
+        .ok_or_else(|| VerifierRejection::new(11, "in-log attestation timestamp overflow"))?;
+    let in_log_payload = JcsValue::Object(vec![
+        (
+            "fencing_generation".to_string(),
+            JcsValue::Integer(req.containment_epoch),
+        ),
+        (
+            "fresh_runtime_id".to_string(),
+            JcsValue::String(req.fresh_runtime_id.clone()),
+        ),
+        (
+            "original_agent_id".to_string(),
+            JcsValue::String(agent_id.clone()),
+        ),
+        (
+            "pre_recovery_bundle_sha256".to_string(),
+            JcsValue::String(pre_bundle_sha.clone()),
+        ),
+        (
+            "recovery_operation_id".to_string(),
+            JcsValue::String(req.recovery_operation_id.clone()),
+        ),
+        (
+            "restored_baseline_hash".to_string(),
+            JcsValue::String(req.restored_baseline_hash.clone()),
+        ),
+        (
+            "workspace_disposition_sha256".to_string(),
+            JcsValue::String(disp_post_sha.clone()),
+        ),
+    ]);
+    let in_log_unsigned = JcsValue::Object(vec![
+        ("agent_id".to_string(), JcsValue::String(agent_id.clone())),
+        (
+            "event_type".to_string(),
+            JcsValue::String(EventType::RecoveryAttestation.as_str().to_string()),
+        ),
+        ("payload".to_string(), in_log_payload),
+        (
+            "prev_hash".to_string(),
+            JcsValue::String(report.head_record_hash.clone()),
+        ),
+        ("run_id".to_string(), JcsValue::String(report.run_id.clone())),
+        ("seq".to_string(), JcsValue::Integer(in_log_seq)),
+        ("session_id".to_string(), JcsValue::String(session_id.clone())),
+        (
+            "signer_key_id".to_string(),
+            JcsValue::String(signer.key_id.clone()),
+        ),
+        ("slot_id".to_string(), JcsValue::String(slot_id.clone())),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION_V2.to_string()),
+        ),
+        ("timestamp_unix_ms".to_string(), JcsValue::Integer(in_log_ts)),
+        (
+            "trust_domain".to_string(),
+            JcsValue::String("recovery_verifier".to_string()),
+        ),
+    ]);
+    let in_log_hash = compute_record_hash(&in_log_unsigned)
+        .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+    let mut ev_sig_msg = Vec::with_capacity(40 + in_log_hash.len());
+    ev_sig_msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0recovery_verifier\0");
+    ev_sig_msg.extend_from_slice(in_log_hash.as_bytes());
+    let in_log_sig = signer.sign_bytes_hex(&ev_sig_msg);
+    let mut in_log_full = in_log_unsigned.as_object().unwrap().to_vec();
+    in_log_full.push(("record_hash".to_string(), JcsValue::String(in_log_hash)));
+    in_log_full.push(("signature".to_string(), JcsValue::String(in_log_sig)));
+    let in_log_bytes = to_canonical_bytes(&JcsValue::Object(in_log_full))
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let in_log_attestation_line =
+        String::from_utf8(in_log_bytes).map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+
+    // 5. Build and sign V2RecoveryAuthorization
+    let q_vec: Vec<String> = quarantined_hashes.into_iter().collect();
+    let ws_val = JcsValue::Object(vec![
+        ("compensated".to_string(), JcsValue::Integer(compensated)),
+        (
+            "must_compensate".to_string(),
+            JcsValue::Integer(must_compensate),
+        ),
+        ("safe_to_keep".to_string(), JcsValue::Integer(safe_to_keep)),
+        ("unknown".to_string(), JcsValue::Integer(unknown_writes)),
+    ]);
+    let unsigned_auth = JcsValue::Object(vec![
+        (
+            "attested_at_unix_ms".to_string(),
+            JcsValue::Integer(req.attested_at_unix_ms),
+        ),
+        (
+            "baseline_created_seq".to_string(),
+            JcsValue::Integer(req.baseline_created_seq),
+        ),
+        (
+            "bundle_id".to_string(),
+            JcsValue::String(report.bundle_id.clone()),
+        ),
+        (
+            "containment_epoch".to_string(),
+            JcsValue::Integer(req.containment_epoch),
+        ),
+        (
+            "first_tainted_seq".to_string(),
+            match true_first_tainted_seq {
+                Some(s) => JcsValue::Integer(s),
+                None => JcsValue::Null,
+            },
+        ),
+        (
+            "fresh_runtime_id".to_string(),
+            JcsValue::String(req.fresh_runtime_id.clone()),
+        ),
+        (
+            "gated_initial_actions_count".to_string(),
+            JcsValue::Integer(req.gated_initial_actions_count),
+        ),
+        (
+            "in_log_attestation_line".to_string(),
+            JcsValue::String(in_log_attestation_line.clone()),
+        ),
+        (
+            "new_run_lease_id".to_string(),
+            JcsValue::String(req.new_run_lease_id.clone()),
+        ),
+        (
+            "original_agent_id".to_string(),
+            JcsValue::String(agent_id.clone()),
+        ),
+        (
+            "pre_recovery_bundle_sha256".to_string(),
+            JcsValue::String(pre_bundle_sha.clone()),
+        ),
+        (
+            "pre_recovery_head_record_hash".to_string(),
+            JcsValue::String(report.head_record_hash.clone()),
+        ),
+        (
+            "pre_recovery_head_seq".to_string(),
+            JcsValue::Integer(report.head_seq),
+        ),
+        ("prior_leases_revoked".to_string(), JcsValue::Bool(true)),
+        (
+            "quarantined_input_hashes".to_string(),
+            JcsValue::Array(q_vec.iter().cloned().map(JcsValue::String).collect()),
+        ),
+        (
+            "recovery_operation_id".to_string(),
+            JcsValue::String(req.recovery_operation_id.clone()),
+        ),
+        (
+            "restored_baseline_hash".to_string(),
+            JcsValue::String(req.restored_baseline_hash.clone()),
+        ),
+        ("run_id".to_string(), JcsValue::String(report.run_id.clone())),
+        ("session_id".to_string(), JcsValue::String(session_id.clone())),
+        (
+            "signer_key_id".to_string(),
+            JcsValue::String(signer.key_id.clone()),
+        ),
+        ("slot_id".to_string(), JcsValue::String(slot_id.clone())),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION_V2.to_string()),
+        ),
+        (
+            "workspace_disposition_sha256".to_string(),
+            JcsValue::String(disp_post_sha.clone()),
+        ),
+        ("write_summary".to_string(), ws_val),
+    ]);
+    let unsigned_bytes = to_canonical_bytes(&unsigned_auth)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let mut auth_msg = Vec::with_capacity(48 + unsigned_bytes.len());
+    auth_msg.extend_from_slice(b"ACDCR-RECOVERY-AUTH-V2\0recovery_verifier\0");
+    auth_msg.extend_from_slice(&unsigned_bytes);
+    let sig_hex = signer.sign_bytes_hex(&auth_msg);
+
+    let vk = verifying_key_from_hex(&signer.public_key_hex())
+        .map_err(|e| VerifierRejection::new(13, e))?;
+    verify_strict_ed25519(&vk, &auth_msg, &sig_hex, "self_verify_v2_recovery_auth")
+        .map_err(|e| VerifierRejection::new(13, e))?;
+
+    let mut full_auth = unsigned_auth.as_object().unwrap().to_vec();
+    full_auth.push(("signature".to_string(), JcsValue::String(sig_hex.clone())));
+    let mut auth_jcs_bytes = to_canonical_bytes(&JcsValue::Object(full_auth))
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    auth_jcs_bytes.push(b'\n');
+    let authorization_sha256 = hex::encode(Sha256::digest(&auth_jcs_bytes));
+
+    let authorization = V2RecoveryAuthorization {
+        spec_version: SPEC_VERSION_V2.to_string(),
+        recovery_operation_id: req.recovery_operation_id.clone(),
+        bundle_id: report.bundle_id,
+        session_id,
+        run_id: report.run_id.clone(),
+        slot_id,
+        original_agent_id: agent_id.clone(),
+        fresh_runtime_id: req.fresh_runtime_id.clone(),
+        containment_epoch: req.containment_epoch,
+        pre_recovery_head_seq: report.head_seq,
+        pre_recovery_head_record_hash: report.head_record_hash,
+        pre_recovery_bundle_sha256: pre_bundle_sha.clone(),
+        restored_baseline_hash: req.restored_baseline_hash,
+        workspace_disposition_sha256: disp_post_sha,
+        baseline_created_seq: req.baseline_created_seq,
+        first_tainted_seq: true_first_tainted_seq,
+        write_summary_safe_to_keep: safe_to_keep,
+        write_summary_must_compensate: must_compensate,
+        write_summary_compensated: compensated,
+        write_summary_unknown: unknown_writes,
+        prior_leases_revoked: true,
+        new_run_lease_id: req.new_run_lease_id.clone(),
+        gated_initial_actions_count: req.gated_initial_actions_count,
+        quarantined_input_hashes: q_vec,
+        in_log_attestation_line,
+        attested_at_unix_ms: req.attested_at_unix_ms,
+        signer_key_id: signer.key_id.clone(),
+        signature: sig_hex,
+    };
+
+    let ops_record = RecoveryOpsRecord {
+        spec_version: SPEC_VERSION_V2.to_string(),
+        recovery_operation_id: req.recovery_operation_id,
+        original_agent_id: agent_id,
+        pre_recovery_run_id: report.run_id,
+        fresh_runtime_id: req.fresh_runtime_id,
+        fencing_generation: req.containment_epoch,
+        pre_recovery_bundle_sha256: pre_bundle_sha,
+        authorization_sha256: authorization_sha256.clone(),
+        new_run_lease_id: req.new_run_lease_id,
+        recorded_at_unix_ms: req.attested_at_unix_ms,
+    };
+
+    Ok(V2RecoveryAuthResult {
+        auth_jcs_bytes,
+        authorization_sha256,
+        authorization,
+        ops_record,
+    })
+}
+
+pub fn parse_and_verify_v2_recovery_authorization(
+    auth_jcs_bytes: &[u8],
+    expected_key_id: &str,
+    trusted_recovery_vk: &VerifyingKey,
+) -> Result<V2RecoveryAuthorization, VerifierRejection> {
+    let doc = parse_wire_canonical_doc(auth_jcs_bytes)
+        .map_err(|e| VerifierRejection::new(10, format!("v2 recovery auth JCS: {e}")))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| VerifierRejection::new(11, "v2 recovery auth must be object"))?;
+    let sv = req_str_field(obj, "spec_version", "v2_recovery_auth")?;
+    if sv != SPEC_VERSION_V2 {
+        return Err(VerifierRejection::new(
+            11,
+            format!("v2_recovery_auth.spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+        ));
+    }
+    let signer_key_id = req_str_field(obj, "signer_key_id", "v2_recovery_auth")?.to_string();
+    if signer_key_id != expected_key_id {
+        return Err(VerifierRejection::new(
+            13,
+            format!("v2_recovery_auth.signer_key_id '{signer_key_id}' != '{expected_key_id}'"),
+        ));
+    }
+    let signature = req_str_field(obj, "signature", "v2_recovery_auth")?.to_string();
+    let unsigned_entries: Vec<(String, JcsValue)> = obj
+        .iter()
+        .filter(|(k, _)| k != "signature")
+        .cloned()
+        .collect();
+    let unsigned_bytes = to_canonical_bytes(&JcsValue::Object(unsigned_entries))
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let mut auth_msg = Vec::with_capacity(48 + unsigned_bytes.len());
+    auth_msg.extend_from_slice(b"ACDCR-RECOVERY-AUTH-V2\0recovery_verifier\0");
+    auth_msg.extend_from_slice(&unsigned_bytes);
+    verify_strict_ed25519(
+        trusted_recovery_vk,
+        &auth_msg,
+        &signature,
+        "v2_recovery_auth",
+    )
+    .map_err(|e| VerifierRejection::new(13, e))?;
+
+    let ws_obj = find_field(obj, "write_summary")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| VerifierRejection::new(11, "v2_recovery_auth.write_summary not object"))?;
+    let first_tainted_seq = match find_field(obj, "first_tainted_seq") {
+        Some(JcsValue::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| VerifierRejection::new(11, "first_tainted_seq must be int/null"))?,
+        ),
+        None => {
+            return Err(VerifierRejection::new(
+                11,
+                "v2_recovery_auth missing first_tainted_seq",
+            ))
+        }
+    };
+    let q_arr = find_field(obj, "quarantined_input_hashes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            VerifierRejection::new(11, "v2_recovery_auth.quarantined_input_hashes must be array")
+        })?;
+    let mut quarantined_input_hashes = Vec::with_capacity(q_arr.len());
+    for item in q_arr {
+        let s = item.as_str().ok_or_else(|| {
+            VerifierRejection::new(11, "quarantined_input_hashes entry must be string")
+        })?;
+        if !is_lower_hex_64_str(s) {
+            return Err(VerifierRejection::new(
+                11,
+                "quarantined_input_hashes entry must be 64-char hex",
+            ));
+        }
+        quarantined_input_hashes.push(s.to_string());
+    }
+
+    Ok(V2RecoveryAuthorization {
+        spec_version: sv.to_string(),
+        recovery_operation_id: req_str_field(obj, "recovery_operation_id", "v2_recovery_auth")?
+            .to_string(),
+        bundle_id: req_str_field(obj, "bundle_id", "v2_recovery_auth")?.to_string(),
+        session_id: req_str_field(obj, "session_id", "v2_recovery_auth")?.to_string(),
+        run_id: req_str_field(obj, "run_id", "v2_recovery_auth")?.to_string(),
+        slot_id: req_str_field(obj, "slot_id", "v2_recovery_auth")?.to_string(),
+        original_agent_id: req_str_field(obj, "original_agent_id", "v2_recovery_auth")?.to_string(),
+        fresh_runtime_id: req_str_field(obj, "fresh_runtime_id", "v2_recovery_auth")?.to_string(),
+        containment_epoch: req_i64_field(obj, "containment_epoch", "v2_recovery_auth")?,
+        pre_recovery_head_seq: req_i64_field(obj, "pre_recovery_head_seq", "v2_recovery_auth")?,
+        pre_recovery_head_record_hash: req_hex64_field(
+            obj,
+            "pre_recovery_head_record_hash",
+            "v2_recovery_auth",
+        )?
+        .to_string(),
+        pre_recovery_bundle_sha256: req_hex64_field(
+            obj,
+            "pre_recovery_bundle_sha256",
+            "v2_recovery_auth",
+        )?
+        .to_string(),
+        restored_baseline_hash: req_hex64_field(
+            obj,
+            "restored_baseline_hash",
+            "v2_recovery_auth",
+        )?
+        .to_string(),
+        workspace_disposition_sha256: req_hex64_field(
+            obj,
+            "workspace_disposition_sha256",
+            "v2_recovery_auth",
+        )?
+        .to_string(),
+        baseline_created_seq: req_i64_field(obj, "baseline_created_seq", "v2_recovery_auth")?,
+        first_tainted_seq,
+        write_summary_safe_to_keep: req_i64_field(ws_obj, "safe_to_keep", "write_summary")?,
+        write_summary_must_compensate: req_i64_field(ws_obj, "must_compensate", "write_summary")?,
+        write_summary_compensated: req_i64_field(ws_obj, "compensated", "write_summary")?,
+        write_summary_unknown: req_i64_field(ws_obj, "unknown", "write_summary")?,
+        prior_leases_revoked: req_bool_field(obj, "prior_leases_revoked", "v2_recovery_auth")?,
+        new_run_lease_id: req_str_field(obj, "new_run_lease_id", "v2_recovery_auth")?.to_string(),
+        gated_initial_actions_count: req_i64_field(
+            obj,
+            "gated_initial_actions_count",
+            "v2_recovery_auth",
+        )?,
+        quarantined_input_hashes,
+        in_log_attestation_line: req_str_field(obj, "in_log_attestation_line", "v2_recovery_auth")?
+            .to_string(),
+        attested_at_unix_ms: req_i64_field(obj, "attested_at_unix_ms", "v2_recovery_auth")?,
+        signer_key_id,
+        signature,
+    })
+}
+
+/// Emits and self-verifies the 19-field `v0.2-draft` `recovery_attestation.jcs.json` bound to
+/// a post-recovery `RECOVERED` bundle (`SPEC-REC-002`, `ACDCR-SPEC-11..12`). Never returns bytes
+/// unless offline `verify_bundle_inputs_with_blobs(..., Some(&att_bytes))` passes Phase A–F!
+#[allow(clippy::too_many_arguments)]
+pub fn attest_v2_recovered_bundle(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    observed_blobs: &[ObservedBlob],
+    auth_bytes: &[u8],
+) -> Result<Vec<u8>, VerifierRejection> {
+    verify_v2_recovery_signer_in_trust_store(trust_store_bytes, signer)?;
+    let vk = verifying_key_from_hex(&signer.public_key_hex())
+        .map_err(|e| VerifierRejection::new(13, e))?;
+    let auth = parse_and_verify_v2_recovery_authorization(auth_bytes, &signer.key_id, &vk)?;
+
+    let man_doc = parse_wire_canonical_doc(manifest_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let man_obj = man_doc
+        .as_object()
+        .ok_or_else(|| VerifierRejection::new(11, "manifest must be object"))?;
+    let bundle_id = req_str_field(man_obj, "bundle_id", "manifest")?;
+    let session_id = req_str_field(man_obj, "session_id", "manifest")?;
+    let run_id = req_str_field(man_obj, "run_id", "manifest")?;
+    let slot_id = req_str_field(man_obj, "slot_id", "manifest")?;
+
+    let anc_doc = parse_wire_canonical_doc(chain_head_bytes)
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let anc_obj = anc_doc
+        .as_object()
+        .ok_or_else(|| VerifierRejection::new(11, "chain_head must be object"))?;
+    let head_seq = req_i64_field(anc_obj, "head_seq", "chain_head")?;
+    let head_record_hash = req_hex64_field(anc_obj, "head_record_hash", "chain_head")?;
+
+    if bundle_id != auth.bundle_id
+        || session_id != auth.session_id
+        || run_id != auth.run_id
+        || slot_id != auth.slot_id
+    {
+        return Err(VerifierRejection::new(
+            14,
+            "post-recovery bundle identity does not match V2RecoveryAuthorization",
+        ));
+    }
+
+    let ws_val = JcsValue::Object(vec![
+        (
+            "compensated".to_string(),
+            JcsValue::Integer(auth.write_summary_compensated),
+        ),
+        (
+            "must_compensate".to_string(),
+            JcsValue::Integer(auth.write_summary_must_compensate),
+        ),
+        (
+            "safe_to_keep".to_string(),
+            JcsValue::Integer(auth.write_summary_safe_to_keep),
+        ),
+        (
+            "unknown".to_string(),
+            JcsValue::Integer(auth.write_summary_unknown),
+        ),
+    ]);
+
+    let unsigned = JcsValue::Object(vec![
+        (
+            "attested_at_unix_ms".to_string(),
+            JcsValue::Integer(auth.attested_at_unix_ms),
+        ),
+        (
+            "baseline_created_seq".to_string(),
+            JcsValue::Integer(auth.baseline_created_seq),
+        ),
+        ("bundle_id".to_string(), JcsValue::String(bundle_id.to_string())),
+        (
+            "first_tainted_seq".to_string(),
+            match auth.first_tainted_seq {
+                Some(s) => JcsValue::Integer(s),
+                None => JcsValue::Null,
+            },
+        ),
+        (
+            "gated_initial_actions_count".to_string(),
+            JcsValue::Integer(auth.gated_initial_actions_count),
+        ),
+        (
+            "new_run_lease_id".to_string(),
+            JcsValue::String(auth.new_run_lease_id.clone()),
+        ),
+        (
+            "prior_leases_revoked".to_string(),
+            JcsValue::Bool(auth.prior_leases_revoked),
+        ),
+        (
+            "quarantined_input_hashes".to_string(),
+            JcsValue::Array(
+                auth.quarantined_input_hashes
+                    .iter()
+                    .cloned()
+                    .map(JcsValue::String)
+                    .collect(),
+            ),
+        ),
+        (
+            "restored_baseline_hash".to_string(),
+            JcsValue::String(auth.restored_baseline_hash.clone()),
+        ),
+        ("run_id".to_string(), JcsValue::String(run_id.to_string())),
+        ("session_id".to_string(), JcsValue::String(session_id.to_string())),
+        (
+            "signer_key_id".to_string(),
+            JcsValue::String(signer.key_id.clone()),
+        ),
+        ("slot_id".to_string(), JcsValue::String(slot_id.to_string())),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION_V2.to_string()),
+        ),
+        (
+            "verified_head_record_hash".to_string(),
+            JcsValue::String(head_record_hash.to_string()),
+        ),
+        ("verified_head_seq".to_string(), JcsValue::Integer(head_seq)),
+        (
+            "workspace_disposition_sha256".to_string(),
+            JcsValue::String(auth.workspace_disposition_sha256.clone()),
+        ),
+        ("write_summary".to_string(), ws_val),
+    ]);
+
+    let unsigned_bytes =
+        to_canonical_bytes(&unsigned).map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    let mut sig_msg = Vec::with_capacity(22 + unsigned_bytes.len());
+    sig_msg.extend_from_slice(b"ACDCR-RECOVERY-SIG-V1\0");
+    sig_msg.extend_from_slice(&unsigned_bytes);
+    let sig_hex = signer.sign_bytes_hex(&sig_msg);
+
+    let mut full = unsigned.as_object().unwrap().to_vec();
+    full.push(("signature".to_string(), JcsValue::String(sig_hex)));
+    let mut att_bytes = to_canonical_bytes(&JcsValue::Object(full))
+        .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
+    att_bytes.push(b'\n');
+
+    // Mandatory full offline self-verification before returning!
+    let final_report = verify_bundle_inputs_with_blobs(
+        &BundleRawInputs {
+            trust_store_bytes,
+            manifest_bytes,
+            events_bytes,
+            anchor_bytes: chain_head_bytes,
+            attestation_bytes: Some(&att_bytes),
+        },
+        observed_blobs,
+    )
+    .map_err(|e| VerifierRejection::new(e.code as i32, e.reason))?;
+    if !final_report.recovery_verified {
+        return Err(VerifierRejection::new(
+            14,
+            "self-verification did not confirm recovery_verified=true",
+        ));
+    }
+
+    Ok(att_bytes)
 }

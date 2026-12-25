@@ -20,8 +20,9 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use acdcr_recovery_verifier::{
     acquire_exclusive_registry_lock, append_recovery_op_durable, atomic_write_file,
-    attest_verified_bundle, attest_verified_bundle_with_registry, attest_workspace_commit_v2,
-    authorize_recovery_bundle, authorize_recovery_bundle_with_registry,
+    attest_v2_recovered_bundle, attest_verified_bundle, attest_verified_bundle_with_registry,
+    attest_workspace_commit_v2, authorize_recovery_bundle,
+    authorize_recovery_bundle_with_registry, authorize_v2_recovery_bundle,
     check_regular_file_existence, load_sealed_recovery_signer, read_bounded_regular_file_strict,
     validate_non_symlink_dir, ContentAddressedBaselineStore,
 };
@@ -639,8 +640,256 @@ fn main() {
                 process::exit(2);
             });
         }
+        "--authorize-recovery-v2" => {
+            let flags = parse_flag_map(
+                &args[1..],
+                &[
+                    "--bundle",
+                    "--sealed-seed",
+                    "--key-id",
+                    "--request-jcs",
+                    "--ops-registry",
+                    "--out",
+                    "--trust-store",
+                    "--workspace",
+                ],
+            );
+            let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
+            let seed_path = PathBuf::from(req_flag(&flags, "--sealed-seed"));
+            let key_id = req_flag(&flags, "--key-id");
+            let req_path = PathBuf::from(req_flag(&flags, "--request-jcs"));
+            let ops_registry_path = PathBuf::from(req_flag(&flags, "--ops-registry"));
+            let out_path = PathBuf::from(req_flag(&flags, "--out"));
+            let trust_store_path = flags
+                .get("--trust-store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
+            let workspace_dir = flags.get("--workspace").map(PathBuf::from);
+
+            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
+                eprintln!("BUNDLE_DIR_ERR: {e}");
+                process::exit(2);
+            });
+
+            let trust_store_bytes =
+                read_input_strict(&trust_store_path, MAX_ENCODED_DOC_BYTES, "trust_store");
+            let manifest_bytes = read_input_strict(
+                &bundle_dir.join("manifest.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "manifest",
+            );
+            let events_bytes = read_input_strict(
+                &bundle_dir.join("events.jcs.ndjson"),
+                MAX_ENCODED_NDJSON_BYTES,
+                "events",
+            );
+            let chain_head_bytes = read_input_strict(
+                &bundle_dir.join("chain_head.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "chain_head",
+            );
+            let request_bytes =
+                read_input_strict(&req_path, MAX_ENCODED_DOC_BYTES, "v2_recovery_request");
+            let observed_blobs = scan_bundle_blobs_strict(&bundle_dir);
+
+            let _ops_lock = acquire_exclusive_registry_lock(&ops_registry_path).unwrap_or_else(|e| {
+                eprintln!("OPS_LOCK_ERR: {e}");
+                process::exit(2);
+            });
+            let existing_ops = match check_regular_file_existence(&ops_registry_path) {
+                Ok(true) => Some(read_input_strict(
+                    &ops_registry_path,
+                    MAX_ENCODED_NDJSON_BYTES,
+                    "ops_registry",
+                )),
+                Ok(false) => None,
+                Err(e) => {
+                    eprintln!("OPS_REGISTRY_ERR: {e}");
+                    process::exit(2);
+                }
+            };
+
+            let res = authorize_v2_recovery_bundle(
+                &signer,
+                &trust_store_bytes,
+                &manifest_bytes,
+                &events_bytes,
+                &chain_head_bytes,
+                &observed_blobs,
+                &request_bytes,
+                existing_ops.as_deref(),
+                workspace_dir.as_deref(),
+            )
+            .unwrap_or_else(|rej| {
+                eprintln!("{rej}");
+                process::exit(rej.code);
+            });
+
+            // SPEC-REC-006: durably commit ops registry strictly BEFORE atomic --out
+            append_recovery_op_durable(&ops_registry_path, &res.ops_record).unwrap_or_else(|e| {
+                eprintln!("OPS_REGISTRY_COMMIT_ERR: {e}");
+                process::exit(2);
+            });
+            atomic_write_file(&out_path, &res.auth_jcs_bytes).unwrap_or_else(|e| {
+                eprintln!("ATOMIC_OUT_WRITE_ERR: {e}");
+                process::exit(2);
+            });
+        }
+        "--attest-bundle-v2" => {
+            let flags = parse_flag_map(
+                &args[1..],
+                &[
+                    "--bundle",
+                    "--sealed-seed",
+                    "--key-id",
+                    "--authorization",
+                    "--out",
+                    "--trust-store",
+                ],
+            );
+            let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
+            let seed_path = PathBuf::from(req_flag(&flags, "--sealed-seed"));
+            let key_id = req_flag(&flags, "--key-id");
+            let auth_path = PathBuf::from(req_flag(&flags, "--authorization"));
+            let out_path = PathBuf::from(req_flag(&flags, "--out"));
+            let trust_store_path = flags
+                .get("--trust-store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
+
+            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
+                eprintln!("BUNDLE_DIR_ERR: {e}");
+                process::exit(2);
+            });
+
+            let trust_store_bytes =
+                read_input_strict(&trust_store_path, MAX_ENCODED_DOC_BYTES, "trust_store");
+            let manifest_bytes = read_input_strict(
+                &bundle_dir.join("manifest.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "manifest",
+            );
+            let events_bytes = read_input_strict(
+                &bundle_dir.join("events.jcs.ndjson"),
+                MAX_ENCODED_NDJSON_BYTES,
+                "events",
+            );
+            let chain_head_bytes = read_input_strict(
+                &bundle_dir.join("chain_head.jcs.json"),
+                MAX_ENCODED_DOC_BYTES,
+                "chain_head",
+            );
+            let auth_bytes =
+                read_input_strict(&auth_path, MAX_ENCODED_DOC_BYTES, "v2_authorization");
+            let observed_blobs = scan_bundle_blobs_strict(&bundle_dir);
+
+            let att_bytes = attest_v2_recovered_bundle(
+                &signer,
+                &trust_store_bytes,
+                &manifest_bytes,
+                &events_bytes,
+                &chain_head_bytes,
+                &observed_blobs,
+                &auth_bytes,
+            )
+            .unwrap_or_else(|rej| {
+                eprintln!("{rej}");
+                process::exit(rej.code);
+            });
+
+            atomic_write_file(&out_path, &att_bytes).unwrap_or_else(|e| {
+                eprintln!("ATOMIC_OUT_WRITE_ERR: {e}");
+                process::exit(2);
+            });
+        }
         _ => {
             usage_exit(&format!("unsupported or missing mode '{mode}'"));
         }
     }
+}
+
+fn scan_bundle_blobs_strict(bundle_dir: &Path) -> Vec<ObservedBlob> {
+    let mut observed_blobs: Vec<ObservedBlob> = Vec::new();
+    let blobs_root = bundle_dir.join("blobs");
+    if fs::symlink_metadata(&blobs_root).is_ok() {
+        validate_non_symlink_dir(&blobs_root).unwrap_or_else(|e| {
+            eprintln!("BLOBS_DIR_ERR: {e}");
+            process::exit(2);
+        });
+        let sha_dir = blobs_root.join("sha256");
+        if fs::symlink_metadata(&sha_dir).is_ok() {
+            validate_non_symlink_dir(&sha_dir).unwrap_or_else(|e| {
+                eprintln!("BLOBS_SHA256_DIR_ERR: {e}");
+                process::exit(2);
+            });
+            let mut total_blob_bytes: u64 = 0;
+            let rd = fs::read_dir(&sha_dir).unwrap_or_else(|e| {
+                eprintln!("BLOBS_READDIR_ERR: {e}");
+                process::exit(2);
+            });
+            for entry in rd {
+                let entry = entry.unwrap_or_else(|e| {
+                    eprintln!("BLOBS_ENTRY_ERR: {e}");
+                    process::exit(2);
+                });
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".bin") || fname.len() != 68 {
+                    eprintln!("BLOBS_NAME_ERR: invalid blob filename '{fname}'");
+                    process::exit(2);
+                }
+                let hex_part = &fname[..64];
+                if !hex_part
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    eprintln!("BLOBS_NAME_ERR: non-hex64 blob filename '{fname}'");
+                    process::exit(2);
+                }
+                let p = entry.path();
+                let lmeta = fs::symlink_metadata(&p).unwrap_or_else(|e| {
+                    eprintln!("BLOBS_LSTAT_ERR: {e}");
+                    process::exit(2);
+                });
+                if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                    eprintln!("BLOBS_TYPE_ERR: non-regular or symlink blob '{fname}'");
+                    process::exit(2);
+                }
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                let mut f = opts.open(&p).unwrap_or_else(|e| {
+                    eprintln!("BLOBS_OPEN_ERR: {e}");
+                    process::exit(2);
+                });
+                let mut hasher = Sha256::new();
+                let mut sz: u64 = 0;
+                let mut buf = [0u8; 65536];
+                loop {
+                    let n = f.read(&mut buf).unwrap_or_else(|e| {
+                        eprintln!("BLOBS_READ_ERR: {e}");
+                        process::exit(2);
+                    });
+                    if n == 0 {
+                        break;
+                    }
+                    sz += n as u64;
+                    total_blob_bytes += n as u64;
+                    if sz > MAX_BLOB_BYTES || total_blob_bytes > MAX_BUNDLE_BLOBS_TOTAL_BYTES {
+                        eprintln!("BLOBS_SIZE_CAP_EXCEEDED");
+                        process::exit(10);
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                observed_blobs.push(ObservedBlob {
+                    sha256_filename_hex: hex_part.to_string(),
+                    size_bytes: sz,
+                    computed_sha256_hex: hex::encode(hasher.finalize()),
+                });
+            }
+        }
+    }
+    observed_blobs
 }

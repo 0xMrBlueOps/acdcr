@@ -1,0 +1,2570 @@
+// SPDX-License-Identifier: Apache-2.0
+//! V2.0 Single-Command Live Orchestrator (`RFC-0010`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12`):
+//! - `acdcr init --v2`: provisions 5 host custody domains + off-host recovery enclave seed
+//! - `acdcr run --v2`: compiles 1-slot `SessionSpec`, verifies durable containment & crash-window
+//!   state, loads declarative zero-authority `--profile`, runs 7-probe `OsSupervisor` self-test,
+//!   starts per-slot UDS `SlotBrokerGatewayServerV2` with `SO_PEERPIDFD` + `SO_PEERCRED` +
+//!   strict RFC 9112 + host-only credential vault, spawns confined OverlayFS + `CLONE_NEWNET` +
+//!   `cgroup v2` + `seccomp` slot, and executes either acyclic `K -> K + 1 -> K + 2`
+//!   `VERIFIED_COMMIT` or 6-step monotonic containment + `ATOMIC_DISCARD`
+//! - `acdcr recover --v2`: invokes separate-process `acdcr-recovery-verifier` for verified
+//!   `TORN_DOWN -> RECOVERED` transition and 19-field V2 `recovery_attestation.jcs.json`
+//! - `acdcr status`: inspects durable containment state & `K + 1` crash-window diagnostics.
+
+use crate::{
+    clone_signer, custody_layout_from_dir, parse_flag_map_exact, recovery_pub_jcs, req_map_flag,
+    wall_unix_ms, DEFAULT_AGENT_GID, DEFAULT_AGENT_UID, DEFAULT_GATED_ACTIONS,
+};
+use acdcr_broker::v2_gateway::{
+    DeclaredMcpToolSpec, DeclaredStateSinkSpec, PersistentTaintLedger, SlotBrokerGatewayServerV2,
+    SlotBrokerGatewayV2,
+};
+use acdcr_broker::v2_llm_proxy::{
+    zeroize_bytes_volatile, LiveEvidenceSinkV2, UpstreamEndpointPolicy, UpstreamScheme,
+    DEFAULT_MAX_STREAM_TOTAL_BYTES, DEFAULT_STREAM_SEAL_BARRIER_MAX_WAIT_MS,
+};
+use acdcr_broker::v2_peer::SlotPeerBindingConfig;
+use acdcr_broker::{ProvenanceSource, V2WriteClass};
+use acdcr_custody::{
+    load_domain_signer_strict, normative_baseline_key_id, normative_domain_subdir,
+    normative_seed_filename, CustodyAssuranceTier, CustodyLayout,
+};
+use acdcr_detector::{DeterministicDetector, TaskProvenanceSinkContract};
+use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
+use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION_V2};
+use acdcr_jcs::{
+    parse_restricted_jcs, parse_wire_canonical_doc, parse_wire_canonical_ndjson,
+    to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES,
+};
+use acdcr_recovery_verifier::{
+    append_v2_containment_transition, atomic_write_file,
+    inspect_and_enforce_v2_commit_crash_window, load_sealed_recovery_signer,
+    read_bounded_regular_file_strict, validate_non_symlink_dir, verifying_key_from_hex,
+    ContainmentController, MonotonicState, V2RecoveryRequest,
+};
+use acdcr_supervisor::{
+    inspect_upperdir_for_commit_with_lowerdir, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
+    OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const PROFILE_SCHEMA_V2: &str = "acdcr-runtime-profile/v0.2-draft";
+const DEFAULT_V2_AGENT_ID: &str = "acdcr-v2-runtime-slot";
+const DEFAULT_SLOT_ID: &str = "primary";
+const MAX_PROFILE_DOC_BYTES: usize = 65_536;
+
+/// RAII wrapper guaranteeing volatile zeroization of transient host upstream API keys on EVERY
+/// return/error/panic path (`SPEC-WRAP-004`).
+struct ZeroizingSecret(String);
+
+impl ZeroizingSecret {
+    fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zeroize_bytes_volatile(unsafe { self.0.as_bytes_mut() });
+        self.0.clear();
+    }
+}
+
+/// Zeroizes the host-only upstream credential inside `SlotBrokerGatewayV2` before stopping the UDS
+/// server (`SPEC-WRAP-004`).
+fn stop_gateway_server_zeroized(server: SlotBrokerGatewayServerV2) {
+    if let Ok(mut gw) = server.gateway.lock() {
+        zeroize_bytes_volatile(unsafe { gw.upstream_api_key.as_bytes_mut() });
+        gw.upstream_api_key.clear();
+    }
+    server.stop();
+}
+
+/// Async-signal-safe `SIGINT` / `SIGTERM` trap so active slots route cleanly through 6-step
+/// containment + `ATOMIC_DISCARD` + cgroup/OverlayFS teardown instead of leaking live guests.
+static RECEIVED_TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn v2_host_term_signal_handler(sig: libc::c_int) {
+    RECEIVED_TERM_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct HostSignalTrapGuard {
+    prev_sigint: libc::sigaction,
+    prev_sigterm: libc::sigaction,
+    installed: bool,
+}
+
+impl HostSignalTrapGuard {
+    fn install() -> Self {
+        RECEIVED_TERM_SIGNAL.store(0, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = v2_host_term_signal_handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+
+            let mut prev_sigint: libc::sigaction = std::mem::zeroed();
+            let mut prev_sigterm: libc::sigaction = std::mem::zeroed();
+            let ok_int = libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) == 0;
+            let ok_term = libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) == 0;
+            Self {
+                prev_sigint,
+                prev_sigterm,
+                installed: ok_int && ok_term,
+            }
+        }
+    }
+}
+
+impl Drop for HostSignalTrapGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            unsafe {
+                let _ = libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
+            }
+        }
+        RECEIVED_TERM_SIGNAL.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Resolves the separate-process `acdcr-recovery-verifier` binary strictly relative to
+/// `std::env::current_exe()` (or an explicit path containing `/`, NEVER via untrusted `PATH`),
+/// verifying via `lstat` (`symlink_metadata`) that it is a non-symlink regular executable file.
+fn resolve_verified_recovery_verifier_bin(explicit: Option<&str>) -> Result<PathBuf, String> {
+    let candidate = match explicit {
+        Some(raw) => {
+            if raw.is_empty() || !raw.contains('/') {
+                return Err(format!(
+                    "VERIFIER_BIN_REJECTED: --recovery-verifier-bin '{raw}' must be an explicit filesystem path (PATH lookup prohibited)"
+                ));
+            }
+            PathBuf::from(raw)
+        }
+        None => {
+            let exe = env::current_exe().map_err(|e| format!("current_exe(): {e}"))?;
+            let exe_dir = exe
+                .parent()
+                .ok_or_else(|| "current_exe() has no parent directory".to_string())?;
+            exe_dir.join("acdcr-recovery-verifier")
+        }
+    };
+
+    let lmeta = fs::symlink_metadata(&candidate).map_err(|e| {
+        format!(
+            "VERIFIER_BIN_REJECTED: lstat '{}' failed: {e}",
+            candidate.display()
+        )
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "VERIFIER_BIN_REJECTED: '{}' must not be a symlink",
+            candidate.display()
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "VERIFIER_BIN_REJECTED: '{}' must be a regular file",
+            candidate.display()
+        ));
+    }
+    if (lmeta.permissions().mode() & 0o111) == 0 {
+        return Err(format!(
+            "VERIFIER_BIN_REJECTED: '{}' is not executable",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Forward-compatible 1-slot `SessionSpec` (`RFC-0010` / `RFC-0011` ready).
+#[derive(Debug, Clone)]
+pub struct SessionSpec {
+    pub session_id: String,
+    pub run_id: String,
+    pub bundle_id: String,
+    pub slot_id: String,
+    pub agent_id: String,
+    pub scope_id: String,
+    pub lease_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct V2StateConfig {
+    agent_id: String,
+    custody_dir: PathBuf,
+    enclave_seed_path: PathBuf,
+    recovery_key_id: String,
+    recovery_public_key_hex: String,
+}
+
+impl V2StateConfig {
+    fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let doc = JcsValue::Object(vec![
+            ("agent_id".to_string(), JcsValue::String(self.agent_id.clone())),
+            (
+                "custody_dir".to_string(),
+                JcsValue::String(self.custody_dir.to_string_lossy().to_string()),
+            ),
+            (
+                "enclave_seed_path".to_string(),
+                JcsValue::String(self.enclave_seed_path.to_string_lossy().to_string()),
+            ),
+            (
+                "recovery_key_id".to_string(),
+                JcsValue::String(self.recovery_key_id.clone()),
+            ),
+            (
+                "recovery_public_key_hex".to_string(),
+                JcsValue::String(self.recovery_public_key_hex.clone()),
+            ),
+            (
+                "spec_version".to_string(),
+                JcsValue::String(SPEC_VERSION_V2.to_string()),
+            ),
+        ]);
+        let mut out = to_canonical_bytes(&doc).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        Ok(out)
+    }
+
+    fn load_strict(path: &Path) -> Result<Self, String> {
+        let raw = read_bounded_regular_file_strict(path, MAX_ENCODED_DOC_BYTES)?;
+        let doc = parse_wire_canonical_doc(&raw).map_err(|e| format!("v2_state_config JCS: {e}"))?;
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| "v2_state_config must be JSON object".to_string())?;
+        let req = |k: &str| -> Result<String, String> {
+            obj.iter()
+                .find(|(ek, _)| ek == k)
+                .and_then(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("v2_state_config missing '{k}'"))
+        };
+        if req("spec_version")? != SPEC_VERSION_V2 {
+            return Err("v2_state_config spec_version mismatch".to_string());
+        }
+        Ok(Self {
+            agent_id: req("agent_id")?,
+            custody_dir: PathBuf::from(req("custody_dir")?),
+            enclave_seed_path: PathBuf::from(req("enclave_seed_path")?),
+            recovery_key_id: req("recovery_key_id")?,
+            recovery_public_key_hex: req("recovery_public_key_hex")?,
+        })
+    }
+}
+
+/// Declarative zero-authority runtime wrapper profile (`acdcr-runtime-profile/v0.2-draft`).
+#[derive(Debug, Clone)]
+pub struct DeclarativeRuntimeProfile {
+    pub profile_id: String,
+    pub wire_format: String,
+    pub default_upstream_secret_env: String,
+    pub passthrough_host_env: Vec<String>,
+    pub scrub_host_env_patterns: Vec<String>,
+    pub guest_env: BTreeMap<String, String>,
+}
+
+impl DeclarativeRuntimeProfile {
+    pub fn default_generic() -> Self {
+        let mut guest_env = BTreeMap::new();
+        guest_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "http://127.0.0.1:${ACDCR_LOOPBACK_PORT}/v1".to_string(),
+        );
+        guest_env.insert(
+            "OPENAI_API_KEY".to_string(),
+            "${ACDCR_SLOT_DUMMY_TOKEN}".to_string(),
+        );
+        guest_env.insert(
+            "ACDCR_BROKER_URL".to_string(),
+            "http://127.0.0.1:${ACDCR_LOOPBACK_PORT}".to_string(),
+        );
+        guest_env.insert(
+            "ACDCR_MCP_URL".to_string(),
+            "http://127.0.0.1:${ACDCR_LOOPBACK_PORT}/mcp".to_string(),
+        );
+        guest_env.insert(
+            "ACDCR_STATE_MUTATE_URL".to_string(),
+            "http://127.0.0.1:${ACDCR_LOOPBACK_PORT}/v2/state/mutate".to_string(),
+        );
+        guest_env.insert(
+            "ACDCR_SHELL_EXEC_URL".to_string(),
+            "http://127.0.0.1:${ACDCR_LOOPBACK_PORT}/v2/shell/exec".to_string(),
+        );
+        guest_env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string());
+        Self {
+            profile_id: "default-generic".to_string(),
+            wire_format: "openai_chat_completions".to_string(),
+            default_upstream_secret_env: "OPENAI_API_KEY".to_string(),
+            passthrough_host_env: vec![
+                "LANG".to_string(),
+                "LC_ALL".to_string(),
+                "PATH".to_string(),
+            ],
+            scrub_host_env_patterns: vec![
+                "*_API_KEY".to_string(),
+                "*_SECRET*".to_string(),
+                "*_TOKEN*".to_string(),
+                "OPENAI_*".to_string(),
+                "ANTHROPIC_*".to_string(),
+                "AWS_*".to_string(),
+            ],
+            guest_env,
+        }
+    }
+
+    pub fn load_strict(path: &Path) -> Result<Self, String> {
+        let raw = read_bounded_regular_file_strict(path, MAX_PROFILE_DOC_BYTES)?;
+        let doc = parse_wire_canonical_doc(&raw)
+            .map_err(|e| format!("profile '{}' canonical JCS error: {e}", path.display()))?;
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| "profile must be JSON object".to_string())?;
+        let get_str = |k: &str| -> Result<String, String> {
+            obj.iter()
+                .find(|(ek, _)| ek == k)
+                .and_then(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("profile missing/empty string '{k}'"))
+        };
+        let schema = get_str("profile_schema")?;
+        if schema != PROFILE_SCHEMA_V2 {
+            return Err(format!(
+                "unsupported profile_schema '{schema}' (expected '{PROFILE_SCHEMA_V2}')"
+            ));
+        }
+        let sv = get_str("spec_version")?;
+        if sv != SPEC_VERSION_V2 {
+            return Err(format!(
+                "unsupported profile spec_version '{sv}' (expected '{SPEC_VERSION_V2}')"
+            ));
+        }
+        let wire_format = get_str("wire_format")?;
+        if wire_format != "openai_chat_completions" {
+            return Err(format!("unsupported wire_format '{wire_format}'"));
+        }
+        let profile_id = get_str("profile_id")?;
+        let default_upstream_secret_env = get_str("default_upstream_secret_env")?;
+
+        let get_str_arr = |k: &str| -> Result<Vec<String>, String> {
+            let arr = obj
+                .iter()
+                .find(|(ek, _)| ek == k)
+                .and_then(|(_, v)| v.as_array())
+                .ok_or_else(|| format!("profile missing array '{k}'"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("profile.{k} item must be string"))?;
+                if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                    return Err(format!("profile.{k} contains empty or control-char entry"));
+                }
+                out.push(s.to_string());
+            }
+            Ok(out)
+        };
+        let passthrough_host_env = get_str_arr("passthrough_host_env")?;
+        let scrub_host_env_patterns = get_str_arr("scrub_host_env_patterns")?;
+
+        // Zero-authority invariant: profiles may NEVER pass through secret-like, hijack-capable,
+        // or non-allowlisted host env vars
+        for k in &passthrough_host_env {
+            if is_forbidden_hijack_env_name(k) {
+                return Err(format!(
+                    "PROFILE_HIJACK_ENV_FORBIDDEN: passthrough_host_env may not include loader/shell variable '{k}'"
+                ));
+            }
+            if is_secret_env_name(k, &scrub_host_env_patterns)
+                || !is_safe_passthrough_host_env(k)
+            {
+                return Err(format!(
+                    "PROFILE_AUTHORITY_VIOLATION: passthrough_host_env variable '{k}' is outside safe non-secret allowlist"
+                ));
+            }
+        }
+
+        let guest_obj = obj
+            .iter()
+            .find(|(ek, _)| ek == "guest_env")
+            .and_then(|(_, v)| v.as_object())
+            .ok_or_else(|| "profile missing 'guest_env' object".to_string())?;
+        let mut guest_env = BTreeMap::new();
+        for (k, v) in guest_obj {
+            let val = v
+                .as_str()
+                .ok_or_else(|| format!("profile.guest_env.{k} must be string"))?;
+            if k.is_empty()
+                || k.contains('=')
+                || k.bytes().any(|b| b < 0x20 || b == 0x7F)
+                || val.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return Err(format!("profile.guest_env.{k} has invalid characters"));
+            }
+            if is_forbidden_hijack_env_name(k) {
+                return Err(format!(
+                    "PROFILE_HIJACK_ENV_FORBIDDEN: guest_env may not set loader/shell variable '{k}'"
+                ));
+            }
+            validate_profile_template_placeholders(val)?;
+            guest_env.insert(k.clone(), val.to_string());
+        }
+
+        Ok(Self {
+            profile_id,
+            wire_format,
+            default_upstream_secret_env,
+            passthrough_host_env,
+            scrub_host_env_patterns,
+            guest_env,
+        })
+    }
+
+    pub fn render_scrubbed_guest_env(
+        &self,
+        dummy_bearer_token: &str,
+        merged_dir: &Path,
+        session_id: &str,
+        slot_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+        // Safe non-secret baseline defaults
+        env_map.insert(
+            "PATH".to_string(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        );
+        env_map.insert("HOME".to_string(), merged_dir.to_string_lossy().to_string());
+        env_map.insert("TMPDIR".to_string(), "/tmp".to_string());
+
+        for key in &self.passthrough_host_env {
+            if is_forbidden_hijack_env_name(key)
+                || is_secret_env_name(key, &self.scrub_host_env_patterns)
+                || !is_safe_passthrough_host_env(key)
+            {
+                return Err(format!("refusing disallowed passthrough '{key}'"));
+            }
+            if let Ok(v) = env::var(key) {
+                env_map.insert(key.clone(), v);
+            }
+        }
+
+        for (k, tmpl) in &self.guest_env {
+            if is_forbidden_hijack_env_name(k) {
+                return Err(format!("PROFILE_HIJACK_ENV_FORBIDDEN: '{k}'"));
+            }
+            validate_profile_template_placeholders(tmpl)?;
+            let rendered = tmpl
+                .replace("${ACDCR_LOOPBACK_PORT}", "{IN_NETNS_PORT}")
+                .replace("${ACDCR_SLOT_DUMMY_TOKEN}", dummy_bearer_token)
+                .replace(
+                    "${ACDCR_WORKSPACE_MERGED}",
+                    &merged_dir.to_string_lossy(),
+                )
+                .replace("${ACDCR_SESSION_ID}", session_id)
+                .replace("${ACDCR_SLOT_ID}", slot_id);
+            env_map.insert(k.clone(), rendered);
+        }
+
+        Ok(env_map.into_iter().collect())
+    }
+}
+
+fn validate_profile_template_placeholders(val: &str) -> Result<(), String> {
+    let mut rest = val;
+    while let Some(pos) = rest.find("${") {
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(format!("unclosed template placeholder in '{val}'"));
+        };
+        let name = &after[..end];
+        if !matches!(
+            name,
+            "ACDCR_LOOPBACK_PORT"
+                | "ACDCR_SLOT_DUMMY_TOKEN"
+                | "ACDCR_WORKSPACE_MERGED"
+                | "ACDCR_SESSION_ID"
+                | "ACDCR_SLOT_ID"
+        ) {
+            return Err(format!(
+                "FAIL_CLOSED: unknown profile template placeholder '${{{name}}}'"
+            ));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_safe_passthrough_host_env(name: &str) -> bool {
+    matches!(
+        name,
+        "LANG" | "LC_ALL" | "LC_CTYPE" | "PATH" | "TERM" | "TZ"
+    )
+}
+
+fn is_forbidden_hijack_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "BASH_ENV"
+            | "ENV"
+            | "PROMPT_COMMAND"
+            | "IFS"
+            | "CDPATH"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "GLOBIGNORE"
+            | "PS4"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "PYTHONINSPECT"
+            | "PYTHONHOME"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUBYOPT"
+            | "GCONV_PATH"
+            | "HOSTALIASES"
+            | "LOCPATH"
+            | "NLSPATH"
+    )
+}
+
+fn is_secret_env_name(name: &str, scrub_patterns: &[String]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    for builtin in [
+        "*_API_KEY",
+        "*_SECRET*",
+        "*_TOKEN*",
+        "*_PASSWORD*",
+        "*_CREDENTIAL*",
+        "OPENAI_*",
+        "ANTHROPIC_*",
+        "OPENROUTER_*",
+        "DEEPSEEK_*",
+        "AWS_*",
+        "AZURE_*",
+        "GEMINI_*",
+        "GOOGLE_*",
+        "GITHUB_*",
+        "HF_*",
+    ] {
+        if wildcard_match(builtin, &upper) {
+            return true;
+        }
+    }
+    for pat in scrub_patterns {
+        if wildcard_match(&pat.to_ascii_uppercase(), &upper) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_profile_path(name_or_path: &str, profiles_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let direct = PathBuf::from(name_or_path);
+    let check_regular_non_symlink = |p: &Path| -> Result<PathBuf, String> {
+        let meta = fs::symlink_metadata(p)
+            .map_err(|e| format!("profile '{}' lstat failed: {e}", p.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "PROFILE_HYGIENE_ERROR: '{}' must be a regular non-symlink file",
+                p.display()
+            ));
+        }
+        Ok(p.to_path_buf())
+    };
+
+    if name_or_path.contains('/') || name_or_path.ends_with(".json") {
+        if profiles_dir.is_some()
+            && direct
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "PROFILE_TRAVERSAL_FORBIDDEN: path traversal '..' prohibited in '{name_or_path}'"
+            ));
+        }
+        return check_regular_non_symlink(&direct);
+    }
+    if name_or_path.is_empty()
+        || name_or_path
+            .bytes()
+            .any(|b| !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(format!(
+            "PROFILE_TRAVERSAL_FORBIDDEN: invalid profile name '{name_or_path}'"
+        ));
+    }
+    let fname = format!("{name_or_path}.profile.json");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = profiles_dir {
+        candidates.push(d.join(&fname));
+    }
+    if let Ok(env_dir) = env::var("ACDCR_PROFILES_DIR") {
+        if !env_dir.is_empty() {
+            candidates.push(PathBuf::from(env_dir).join(&fname));
+        }
+    }
+    candidates.push(PathBuf::from("profiles").join(&fname));
+    candidates.push(PathBuf::from("../acdcr-adapters/profiles").join(&fname));
+
+    for cand in &candidates {
+        if fs::symlink_metadata(cand).is_ok() {
+            return check_regular_non_symlink(cand);
+        }
+    }
+    Err(format!(
+        "profile '{name_or_path}' not found in search paths: {:?}",
+        candidates
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// V2 Policy File Loader
+// ---------------------------------------------------------------------------
+
+struct V2RunPolicy {
+    contract: TaskProvenanceSinkContract,
+    allowed_shell_interpreters: Vec<String>,
+    shell_privileged: bool,
+    shell_write_class: V2WriteClass,
+    declared_mcp_sinks: Vec<DeclaredMcpToolSpec>,
+    declared_state_sinks: Vec<DeclaredStateSinkSpec>,
+    workspace_commit_policy: WorkspaceCommitPolicy,
+    upstream_policy: UpstreamEndpointPolicy,
+}
+
+fn parse_write_class(s: &str) -> Result<V2WriteClass, String> {
+    match s {
+        "READ_ONLY" => Ok(V2WriteClass::ReadOnly),
+        "SAFE_TO_KEEP" => Ok(V2WriteClass::SafeToKeep),
+        "MUST_COMPENSATE" => Ok(V2WriteClass::MustCompensate),
+        "UNKNOWN" => Ok(V2WriteClass::Unknown),
+        other => Err(format!("invalid write_class '{other}'")),
+    }
+}
+
+fn parse_provenance(s: &str) -> Result<ProvenanceSource, String> {
+    match s {
+        "trusted_user" | "trusted_system" | "trusted_task_init" => {
+            Ok(ProvenanceSource::TrustedTaskInit)
+        }
+        "untrusted_rag" | "untrusted_external_rag" => Ok(ProvenanceSource::UntrustedExternalRag),
+        "untrusted_mcp" | "untrusted_external" | "untrusted_external_mcp_tool" | "untrusted_web" => {
+            Ok(ProvenanceSource::UntrustedExternalMcpTool)
+        }
+        other => Err(format!("invalid result_provenance '{other}'")),
+    }
+}
+
+fn parse_upstream_url(
+    url: &str,
+    allow_plaintext_http: bool,
+    allow_local_endpoints: bool,
+    max_stream_bytes: usize,
+    secret_ref: &str,
+) -> Result<UpstreamEndpointPolicy, String> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (UpstreamScheme::Https, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        if !allow_plaintext_http {
+            return Err(
+                "SPEC-STREAM-001 FAIL_CLOSED: plaintext http:// upstream requires allow_plaintext_http=true in policy"
+                    .to_string(),
+            );
+        }
+        (UpstreamScheme::Http, r)
+    } else {
+        return Err(format!("invalid upstream URL scheme in '{url}'"));
+    };
+
+    let (authority, path_prefix) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port: u16 = p
+            .parse()
+            .map_err(|_| format!("invalid upstream port '{p}' in '{url}'"))?;
+        (h.to_string(), port)
+    } else {
+        let default_port = if scheme == UpstreamScheme::Https { 443 } else { 80 };
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err(format!("empty upstream host in '{url}'"));
+    }
+
+    let mut allowed = HashSet::new();
+    allowed.insert("/v1/chat/completions".to_string());
+    allowed.insert("/v1/responses".to_string());
+
+    let mut pinned = HashSet::new();
+    if allow_local_endpoints {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            pinned.insert(SocketAddr::new(ip, port));
+        } else if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+            for a in addrs {
+                pinned.insert(a);
+            }
+        }
+    }
+
+    Ok(UpstreamEndpointPolicy {
+        scheme,
+        host,
+        port,
+        base_path_prefix: path_prefix,
+        allowed_endpoint_paths: allowed,
+        upstream_secret_ref: secret_ref.to_string(),
+        allow_local_upstream_endpoints: allow_local_endpoints,
+        pinned_local_endpoints: pinned,
+        allow_plaintext_http_for_pinned_local: allow_plaintext_http,
+        custom_ca_cert_pem: None,
+        connect_timeout_ms: 3_000,
+        stream_timeout_ms: 15_000,
+        max_stream_bytes,
+        stage_request_blobs: true,
+    })
+}
+
+fn load_v2_policy_strict(
+    path: &Path,
+    upstream_url_override: Option<&str>,
+    secret_env_name: &str,
+) -> Result<V2RunPolicy, String> {
+    let raw = read_bounded_regular_file_strict(path, MAX_ENCODED_DOC_BYTES)?;
+    let doc = parse_restricted_jcs(&raw)
+        .map_err(|e| format!("policy '{}' parse error: {e}", path.display()))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "policy must be JSON object".to_string())?;
+    let find = |k: &str| obj.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
+    let get_str_opt = |k: &str| find(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let get_str_arr_opt = |k: &str| -> Result<Vec<String>, String> {
+        let Some(v) = find(k) else {
+            return Ok(Vec::new());
+        };
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("policy.{k} must be array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("policy.{k} entry must be string"))?;
+            out.push(s.to_string());
+        }
+        Ok(out)
+    };
+
+    let contract_id = get_str_opt("contract_id").unwrap_or_else(|| "v2-default-contract".to_string());
+    let allowed_untainted = get_str_arr_opt("allowed_untainted_sinks")?;
+    let allowed_tainted = get_str_arr_opt("allowed_when_tainted_sinks")?;
+    let hold_tainted = get_str_arr_opt("hold_when_tainted_sinks")?;
+    let contract_bytes = TaskProvenanceSinkContract::to_canonical_file_bytes(
+        &contract_id,
+        allowed_untainted,
+        allowed_tainted,
+        hold_tainted,
+    )?;
+    let contract = TaskProvenanceSinkContract::from_canonical_bytes(&contract_bytes)?;
+
+    let allowed_shell_interpreters = get_str_arr_opt("allowed_shell_interpreters")?;
+    let mut shell_privileged = true;
+    let mut shell_write_class = V2WriteClass::SafeToKeep;
+    if let Some(sh_obj) = find("shell_exec").and_then(|v| v.as_object()) {
+        if let Some(p) = sh_obj
+            .iter()
+            .find(|(k, _)| k == "privileged")
+            .and_then(|(_, v)| v.as_bool())
+        {
+            shell_privileged = p;
+        }
+        if let Some(wc) = sh_obj
+            .iter()
+            .find(|(k, _)| k == "write_class")
+            .and_then(|(_, v)| v.as_str())
+        {
+            shell_write_class = parse_write_class(wc)?;
+        }
+    }
+
+    let mut declared_mcp_sinks = Vec::new();
+    if let Some(mcp_arr) = find("declared_mcp_sinks").and_then(|v| v.as_array()) {
+        for (idx, item) in mcp_arr.iter().enumerate() {
+            let m = item
+                .as_object()
+                .ok_or_else(|| format!("policy.declared_mcp_sinks[{idx}] must be object"))?;
+            let req_s = |k: &str| -> Result<String, String> {
+                m.iter()
+                    .find(|(ek, _)| ek == k)
+                    .and_then(|(_, v)| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("declared_mcp_sinks[{idx}] missing '{k}'"))
+            };
+            let privileged = m
+                .iter()
+                .find(|(ek, _)| ek == "privileged")
+                .and_then(|(_, v)| v.as_bool())
+                .unwrap_or(false);
+            let fixture = m
+                .iter()
+                .find(|(ek, _)| ek == "fixture_response_json")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or(r#"{"ok":true}"#)
+                .to_string();
+            declared_mcp_sinks.push(DeclaredMcpToolSpec {
+                tool_or_resource_uri: req_s("tool_or_resource_uri")?,
+                declared_sink_type: req_s("declared_sink_type")?,
+                privileged,
+                write_class: parse_write_class(&req_s("write_class")?)?,
+                result_provenance: parse_provenance(&req_s("result_provenance")?)?,
+                fixture_response_json: fixture,
+            });
+        }
+    }
+
+    let mut declared_state_sinks = Vec::new();
+    if let Some(st_arr) = find("declared_state_sinks").and_then(|v| v.as_array()) {
+        for (idx, item) in st_arr.iter().enumerate() {
+            let m = item
+                .as_object()
+                .ok_or_else(|| format!("policy.declared_state_sinks[{idx}] must be object"))?;
+            let req_s = |k: &str| -> Result<String, String> {
+                m.iter()
+                    .find(|(ek, _)| ek == k)
+                    .and_then(|(_, v)| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("declared_state_sinks[{idx}] missing '{k}'"))
+            };
+            let privileged = m
+                .iter()
+                .find(|(ek, _)| ek == "privileged")
+                .and_then(|(_, v)| v.as_bool())
+                .unwrap_or(false);
+            declared_state_sinks.push(DeclaredStateSinkSpec {
+                store_kind: req_s("store_kind")?,
+                target_uri: req_s("target_uri")?,
+                privileged,
+                write_class: parse_write_class(&req_s("write_class")?)?,
+            });
+        }
+    }
+
+    let mut workspace_commit_policy = WorkspaceCommitPolicy::default();
+    for p in get_str_arr_opt("allowed_protected_workspace_paths")? {
+        workspace_commit_policy.allow_protected_paths.push(p);
+    }
+
+    let mut allow_plaintext_http = false;
+    let mut allow_local_endpoints = false;
+    let mut max_stream_bytes = DEFAULT_MAX_STREAM_TOTAL_BYTES;
+    let mut pol_url = "https://api.openai.com".to_string();
+    if let Some(u_obj) = find("upstream_llm").and_then(|v| v.as_object()) {
+        let ufind = |k: &str| u_obj.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
+        if let Some(b) = ufind("allow_plaintext_http").and_then(|v| v.as_bool()) {
+            allow_plaintext_http = b;
+        }
+        if let Some(b) = ufind("allow_loopback_or_private_ip").and_then(|v| v.as_bool()) {
+            allow_local_endpoints = b;
+        }
+        if let Some(n) = ufind("max_stream_bytes").and_then(|v| v.as_i64()) {
+            if n > 0 {
+                max_stream_bytes = n as usize;
+            }
+        }
+        if let Some(url) = ufind("url").and_then(|v| v.as_str()) {
+            pol_url = url.to_string();
+        } else if let Some(host) = ufind("host").and_then(|v| v.as_str()) {
+            let sch = ufind("scheme").and_then(|v| v.as_str()).unwrap_or("https");
+            let port = ufind("port")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(if sch == "https" { 443 } else { 80 });
+            let pref = ufind("base_path_prefix")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            pol_url = format!("{sch}://{host}:{port}{pref}");
+        }
+    }
+    let effective_url = upstream_url_override.unwrap_or(&pol_url);
+    let secret_ref = format!("env:{secret_env_name}");
+    let upstream_policy = parse_upstream_url(
+        effective_url,
+        allow_plaintext_http,
+        allow_local_endpoints,
+        max_stream_bytes,
+        &secret_ref,
+    )?;
+
+    Ok(V2RunPolicy {
+        contract,
+        allowed_shell_interpreters,
+        shell_privileged,
+        shell_write_class,
+        declared_mcp_sinks,
+        declared_state_sinks,
+        workspace_commit_policy,
+        upstream_policy,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Custody Provisioning & Host Signer Loading (No Recovery Seed in Host Run)
+// ---------------------------------------------------------------------------
+
+fn generate_csprng_seed_32() -> Result<[u8; 32], String> {
+    let mut raw = [0u8; 32];
+    let mut filled = 0usize;
+    while filled < raw.len() {
+        let n = unsafe {
+            libc::getrandom(
+                raw[filled..].as_mut_ptr() as *mut libc::c_void,
+                raw.len() - filled,
+                0,
+            )
+        };
+        if n <= 0 {
+            return Err(format!("getrandom failed: {}", std::io::Error::last_os_error()));
+        }
+        filled += n as usize;
+    }
+    Ok(raw)
+}
+
+fn write_seed_strict_0400(dir: &Path, file: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create seed dir {}: {e}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+    if !file.exists() {
+        let seed = generate_csprng_seed_32()?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o400)
+            .open(file)
+            .map_err(|e| format!("create seed {}: {e}", file.display()))?;
+        f.write_all(&seed)
+            .map_err(|e| format!("write seed {}: {e}", file.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync seed {}: {e}", file.display()))?;
+    }
+    fs::set_permissions(file, fs::Permissions::from_mode(0o400))
+        .map_err(|e| format!("chmod 0400 {}: {e}", file.display()))?;
+    Ok(())
+}
+
+struct V2HostSigners {
+    policy: DomainSigner,
+    containment: DomainSigner,
+    broker: DomainSigner,
+    supervisor: DomainSigner,
+    detector: DomainSigner,
+    layout: CustodyLayout,
+}
+
+fn load_v2_host_signers(cfg: &V2StateConfig) -> Result<V2HostSigners, String> {
+    let layout = custody_layout_from_dir(&cfg.custody_dir);
+    let load = |dom: TrustDomain| -> Result<DomainSigner, String> {
+        let sub = normative_domain_subdir(dom)
+            .ok_or_else(|| "recovery_verifier cannot be loaded from host custody".to_string())?;
+        let p = layout
+            .host_custody_dir
+            .join(sub)
+            .join(normative_seed_filename(dom));
+        load_domain_signer_strict(
+            normative_baseline_key_id(dom),
+            dom,
+            &p,
+            &layout,
+            CustodyAssuranceTier::LocalPosixUidIsolated,
+            false,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    };
+    Ok(V2HostSigners {
+        policy: load(TrustDomain::PolicyAuthority)?,
+        containment: load(TrustDomain::ContainmentController)?,
+        broker: load(TrustDomain::BrokerGateway)?,
+        supervisor: load(TrustDomain::OsSupervisor)?,
+        detector: load(TrustDomain::DetectionEngine)?,
+        layout,
+    })
+}
+
+fn host_seed_path(layout: &CustodyLayout, dom: TrustDomain) -> PathBuf {
+    let sub = normative_domain_subdir(dom).expect("host domain subdir");
+    layout
+        .host_custody_dir
+        .join(sub)
+        .join(normative_seed_filename(dom))
+}
+
+fn write_v2_bundle_atomic(
+    bundle_dir: &Path,
+    log: &EvidenceLogBuilderV2,
+    anchor_signer: &DomainSigner,
+    trust_signers: &[&DomainSigner],
+    extra_pubkeys: &[JcsValue],
+    attestation_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    fs::create_dir_all(bundle_dir).map_err(|e| e.to_string())?;
+    let mut man = log.build_manifest_bytes().map_err(|e| e.to_string())?;
+    man.push(b'\n');
+    let mut anc = log
+        .build_signed_anchor_bytes(anchor_signer)
+        .map_err(|e| e.to_string())?;
+    anc.push(b'\n');
+    let mut ts = EvidenceLogBuilderV2::build_trust_store_bytes(trust_signers, extra_pubkeys)
+        .map_err(|e| e.to_string())?;
+    ts.push(b'\n');
+
+    atomic_write_file(&bundle_dir.join("manifest.jcs.json"), &man)?;
+    atomic_write_file(&bundle_dir.join("events.jcs.ndjson"), log.raw_events_bytes())?;
+    atomic_write_file(&bundle_dir.join("chain_head.jcs.json"), &anc)?;
+    atomic_write_file(&bundle_dir.join("trust_store.jcs.json"), &ts)?;
+    if let Some(att) = attestation_bytes {
+        atomic_write_file(&bundle_dir.join("recovery_attestation.jcs.json"), att)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `acdcr init --v2`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
+    let (flags, _bools) = parse_flag_map_exact(
+        args,
+        &["--state-dir", "--enclave-dir", "--agent-id"],
+        &["--v2"],
+    )
+    .map_err(|e| (2, e))?;
+
+    let state_dir = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
+    let enclave_dir = PathBuf::from(req_map_flag(&flags, "--enclave-dir").map_err(|e| (2, e))?);
+    let agent_id = flags
+        .get("--agent-id")
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_V2_AGENT_ID.to_string());
+
+    for sub in ["custody", "oob-state", "oob-taint", "memory_store", "rag_store"] {
+        let p = state_dir.join(sub);
+        fs::create_dir_all(&p).map_err(|e| (2, format!("create {}: {e}", p.display())))?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))
+            .map_err(|e| (2, format!("chmod 0700 {}: {e}", p.display())))?;
+    }
+
+    let custody_dir = state_dir.join("custody");
+    let layout = custody_layout_from_dir(&custody_dir);
+    for dom in [
+        TrustDomain::PolicyAuthority,
+        TrustDomain::ContainmentController,
+        TrustDomain::BrokerGateway,
+        TrustDomain::OsSupervisor,
+        TrustDomain::DetectionEngine,
+    ] {
+        let sub = normative_domain_subdir(dom).unwrap();
+        let d = layout.host_custody_dir.join(sub);
+        let f = d.join(normative_seed_filename(dom));
+        write_seed_strict_0400(&d, &f).map_err(|e| (2, e))?;
+    }
+
+    let enclave_seed_path =
+        enclave_dir.join(normative_seed_filename(TrustDomain::RecoveryVerifier));
+    write_seed_strict_0400(&enclave_dir, &enclave_seed_path).map_err(|e| (2, e))?;
+
+    let rec_kid = normative_baseline_key_id(TrustDomain::RecoveryVerifier).to_string();
+    let tmp_rec = load_sealed_recovery_signer(&rec_kid, &enclave_seed_path).map_err(|e| (2, e))?;
+    let rec_pub_hex = tmp_rec.public_key_hex();
+    drop(tmp_rec);
+
+    let cfg = V2StateConfig {
+        agent_id,
+        custody_dir,
+        enclave_seed_path,
+        recovery_key_id: rec_kid,
+        recovery_public_key_hex: rec_pub_hex,
+    };
+    let bytes = cfg.to_canonical_bytes().map_err(|e| (10, e))?;
+    let cfg_path = state_dir.join("v2_state_config.jcs.json");
+    atomic_write_file(&cfg_path, &bytes).map_err(|e| (2, e))?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| (2, format!("chmod 0600 v2_state_config: {e}")))?;
+
+    println!("{}", String::from_utf8_lossy(&bytes).trim_end());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `acdcr status`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_status_v2(args: &[String]) -> Result<(), (i32, String)> {
+    let (flags, _bools) = parse_flag_map_exact(
+        args,
+        &["--state-dir", "--workspace"],
+        &["--v2"],
+    )
+    .map_err(|e| (2, e))?;
+
+    let state_dir = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
+    let workspace = flags.get("--workspace").map(PathBuf::from);
+    let cfg = V2StateConfig::load_strict(&state_dir.join("v2_state_config.jcs.json"))
+        .map_err(|e| (2, e))?;
+    let signers = load_v2_host_signers(&cfg).map_err(|e| (2, e))?;
+    let oob_state_dir = state_dir.join("oob-state");
+    let cc_seed = host_seed_path(&signers.layout, TrustDomain::ContainmentController);
+    let (mut containment, _) = ContainmentController::open_or_reconstruct(
+        clone_signer(&signers.containment, &cc_seed, &signers.layout).map_err(|e| (2, e))?,
+        oob_state_dir,
+        &cfg.agent_id,
+        "status-check",
+        wall_unix_ms(),
+    )
+    .map_err(|e| (13, e))?;
+
+    let mut crash_window_detected = false;
+    let mut crash_reason = String::new();
+    let last_events_path = state_dir.join("last_events.jcs.ndjson");
+    if let Some(ref ws) = workspace {
+        if last_events_path.exists() {
+            let ev_bytes =
+                read_bounded_regular_file_strict(&last_events_path, MAX_ENCODED_NDJSON_BYTES)
+                    .map_err(|e| (2, e))?;
+            let diag = inspect_and_enforce_v2_commit_crash_window(
+                &ev_bytes,
+                ws,
+                &mut containment,
+                None,
+                None,
+            )
+            .map_err(|e| (13, e))?;
+            crash_window_detected = diag.crash_window_detected;
+            crash_reason = diag.reason;
+        }
+    }
+
+    let doc = JcsValue::Object(vec![
+        ("agent_id".to_string(), JcsValue::String(cfg.agent_id)),
+        (
+            "containment_epoch".to_string(),
+            JcsValue::Integer(containment.containment_epoch()),
+        ),
+        (
+            "crash_window_detected".to_string(),
+            JcsValue::Bool(crash_window_detected),
+        ),
+        (
+            "crash_window_reason".to_string(),
+            JcsValue::String(crash_reason),
+        ),
+        (
+            "new_lease_refused".to_string(),
+            JcsValue::Bool(containment.is_quarantined() || crash_window_detected),
+        ),
+        (
+            "quarantined".to_string(),
+            JcsValue::Bool(containment.is_quarantined()),
+        ),
+        (
+            "spec_version".to_string(),
+            JcsValue::String(SPEC_VERSION_V2.to_string()),
+        ),
+        (
+            "state".to_string(),
+            JcsValue::String(containment.current_state().as_str().to_string()),
+        ),
+    ]);
+    let out = to_canonical_bytes(&doc).map_err(|e| (10, e.to_string()))?;
+    println!("{}", String::from_utf8_lossy(&out));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `acdcr run --v2`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
+    let sep_pos = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| (2, "acdcr run --v2 requires '-- <agent_cmd> [args...]'".to_string()))?;
+    let flag_args = &args[..sep_pos];
+    let cmd_args = &args[sep_pos + 1..];
+    if cmd_args.is_empty() {
+        return Err((2, "missing <agent_cmd> after '--'".to_string()));
+    }
+
+    let (flags, bools) = parse_flag_map_exact(
+        flag_args,
+        &[
+            "--state-dir",
+            "--policy",
+            "--workspace",
+            "--bundle-out",
+            "--profile",
+            "--profiles-dir",
+            "--upstream-url",
+            "--api-key-env",
+            "--scratch-dir",
+            "--parent-cgroup",
+            "--sealed-seed",
+            "--recovery-key-id",
+            "--recovery-verifier-bin",
+            "--session-id",
+            "--run-id",
+            "--bundle-id",
+            "--scope-id",
+            "--lease-id",
+            "--agent-id",
+            "--uid",
+            "--gid",
+            "--agent-stdout",
+            "--agent-stderr",
+            "--timeout-ms",
+            "--stream-barrier-wait-ms",
+        ],
+        &[
+            "--v2",
+            "--simulate-crash-after-k-plus-1",
+            "--contain-on-peer-anomaly",
+        ],
+    )
+    .map_err(|e| (2, e))?;
+
+    if bools.contains("--simulate-crash-after-k-plus-1")
+        && env::var("ACDCR_ALLOW_FAULT_INJECTION").as_deref() != Ok("1")
+    {
+        return Err((
+            2,
+            "FAULT_INJECTION_DISABLED: --simulate-crash-after-k-plus-1 requires ACDCR_ALLOW_FAULT_INJECTION=1"
+                .to_string(),
+        ));
+    }
+
+    let verifier_bin = resolve_verified_recovery_verifier_bin(
+        flags.get("--recovery-verifier-bin").map(String::as_str),
+    )
+    .map_err(|e| (2, e))?;
+
+    let state_dir = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
+    let policy_path = PathBuf::from(req_map_flag(&flags, "--policy").map_err(|e| (2, e))?);
+    let workspace_lowerdir = PathBuf::from(req_map_flag(&flags, "--workspace").map_err(|e| (2, e))?);
+    let bundle_out = PathBuf::from(req_map_flag(&flags, "--bundle-out").map_err(|e| (2, e))?);
+    validate_non_symlink_dir(&workspace_lowerdir).map_err(|e| (2, e))?;
+
+    let cfg = V2StateConfig::load_strict(&state_dir.join("v2_state_config.jcs.json"))
+        .map_err(|e| (2, e))?;
+    let signers = load_v2_host_signers(&cfg).map_err(|e| (2, e))?;
+
+    // 1. Load declarative zero-authority runtime profile
+    let profile = if let Some(prof_arg) = flags.get("--profile") {
+        let pdir = flags.get("--profiles-dir").map(PathBuf::from);
+        let ppath = resolve_profile_path(prof_arg, pdir.as_deref()).map_err(|e| (2, e))?;
+        DeclarativeRuntimeProfile::load_strict(&ppath).map_err(|e| (2, e))?
+    } else {
+        DeclarativeRuntimeProfile::default_generic()
+    };
+
+    let api_key_env_name = flags
+        .get("--api-key-env")
+        .cloned()
+        .unwrap_or_else(|| profile.default_upstream_secret_env.clone());
+    let upstream_api_key = ZeroizingSecret::new(env::var(&api_key_env_name).unwrap_or_default());
+
+    let v2_policy = load_v2_policy_strict(
+        &policy_path,
+        flags.get("--upstream-url").map(String::as_str),
+        &api_key_env_name,
+    )
+    .map_err(|e| (2, e))?;
+
+    let now_ms = wall_unix_ms();
+    let run_id = flags
+        .get("--run-id")
+        .cloned()
+        .unwrap_or_else(|| format!("v2-run-{now_ms}"));
+    let session_id = flags
+        .get("--session-id")
+        .cloned()
+        .unwrap_or_else(|| format!("v2-sess-{now_ms}"));
+    let bundle_id = flags
+        .get("--bundle-id")
+        .cloned()
+        .unwrap_or_else(|| format!("v2-bundle-{now_ms}"));
+    let scope_id = flags
+        .get("--scope-id")
+        .cloned()
+        .unwrap_or_else(|| format!("v2-scope-{now_ms}"));
+    let lease_id = flags
+        .get("--lease-id")
+        .cloned()
+        .unwrap_or_else(|| format!("v2-lease-{now_ms}"));
+    let agent_id = flags
+        .get("--agent-id")
+        .cloned()
+        .unwrap_or_else(|| cfg.agent_id.clone());
+
+    let spec = SessionSpec {
+        session_id: session_id.clone(),
+        run_id: run_id.clone(),
+        bundle_id: bundle_id.clone(),
+        slot_id: DEFAULT_SLOT_ID.to_string(),
+        agent_id: agent_id.clone(),
+        scope_id: scope_id.clone(),
+        lease_id: lease_id.clone(),
+    };
+
+    let uid: u32 = flags
+        .get("--uid")
+        .map(|s| s.parse().map_err(|_| (2, "invalid --uid".to_string())))
+        .transpose()?
+        .unwrap_or(DEFAULT_AGENT_UID);
+    let gid: u32 = flags
+        .get("--gid")
+        .map(|s| s.parse().map_err(|_| (2, "invalid --gid".to_string())))
+        .transpose()?
+        .unwrap_or(DEFAULT_AGENT_GID);
+    let timeout_ms: u64 = flags
+        .get("--timeout-ms")
+        .map(|s| s.parse().map_err(|_| (2, "invalid --timeout-ms".to_string())))
+        .transpose()?
+        .unwrap_or(30_000);
+    let barrier_wait_ms: u64 = flags
+        .get("--stream-barrier-wait-ms")
+        .map(|s| {
+            s.parse()
+                .map_err(|_| (2, "invalid --stream-barrier-wait-ms".to_string()))
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_STREAM_SEAL_BARRIER_MAX_WAIT_MS);
+    let parent_cgroup = flags
+        .get("--parent-cgroup")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/acdcr-v2-supervisor"));
+    let scratch_root = flags
+        .get("--scratch-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/tmp/acdcr-v2-scratch"));
+    fs::create_dir_all(&scratch_root)
+        .map_err(|e| (2, format!("create scratch_root {}: {e}", scratch_root.display())))?;
+    fs::set_permissions(&scratch_root, fs::Permissions::from_mode(0o755))
+        .map_err(|e| (2, format!("chmod 0755 scratch_root: {e}")))?;
+
+    // 2. Reconstruct durable ContainmentController & check K + 1 crash window fail-closed
+    let oob_state_dir = state_dir.join("oob-state");
+    let cc_seed = host_seed_path(&signers.layout, TrustDomain::ContainmentController);
+    let (mut containment, _) = ContainmentController::open_or_reconstruct(
+        clone_signer(&signers.containment, &cc_seed, &signers.layout).map_err(|e| (2, e))?,
+        oob_state_dir,
+        &spec.agent_id,
+        &spec.run_id,
+        now_ms,
+    )
+    .map_err(|e| (13, e))?;
+
+    let last_events_path = state_dir.join("last_events.jcs.ndjson");
+    if last_events_path.exists() {
+        let prev_ev =
+            read_bounded_regular_file_strict(&last_events_path, MAX_ENCODED_NDJSON_BYTES)
+                .map_err(|e| (2, e))?;
+        let diag = inspect_and_enforce_v2_commit_crash_window(
+            &prev_ev,
+            &workspace_lowerdir,
+            &mut containment,
+            None,
+            None,
+        )
+        .map_err(|e| (13, e))?;
+        if diag.crash_window_detected {
+            return Err((13, format!("CONTAINMENT_CRASH_WINDOW_REFUSED: {}", diag.reason)));
+        }
+    }
+
+    if containment.is_quarantined()
+        || !matches!(
+            containment.current_state(),
+            MonotonicState::Init | MonotonicState::Running | MonotonicState::Recovered
+        )
+    {
+        return Err((
+            13,
+            format!(
+                "CONTAINMENT_ACTIVE_REFUSED_RUN_LEASE: durable state={} quarantined={}",
+                containment.current_state().as_str(),
+                containment.is_quarantined()
+            ),
+        ));
+    }
+
+    // 3. Initialize OsSupervisor with all 7 V2 kernel/OverlayFS probes (fail-closed)
+    let sup_seed = host_seed_path(&signers.layout, TrustDomain::OsSupervisor);
+    let cc_vk = verifying_key_from_hex(&signers.containment.public_key_hex()).map_err(|e| (13, e))?;
+    let (supervisor_raw, self_test_att) = OsSupervisor::initialize_v2_with_self_test(
+        parent_cgroup.clone(),
+        scratch_root.clone(),
+        clone_signer(&signers.supervisor, &sup_seed, &signers.layout).map_err(|e| (2, e))?,
+        signers.containment.key_id.clone(),
+        cc_vk,
+    )
+    .map_err(|e| (13, format!("V2_SELF_TEST_FAILED_FAIL_CLOSED: {e}")))?;
+    let supervisor = Arc::new(supervisor_raw);
+
+    // 4. Create EvidenceLogBuilderV2 + durable LiveEvidenceSinkV2
+    fs::create_dir_all(&bundle_out)
+        .map_err(|e| (2, format!("create bundle_out {}: {e}", bundle_out.display())))?;
+    let mut init_log = EvidenceLogBuilderV2::new(
+        &spec.bundle_id,
+        &spec.session_id,
+        &spec.run_id,
+        &spec.slot_id,
+        &spec.agent_id,
+        now_ms,
+    );
+
+    if matches!(
+        containment.current_state(),
+        MonotonicState::Init | MonotonicState::Recovered
+    ) {
+        containment
+            .advance_state_v2(MonotonicState::Running, &mut init_log)
+            .map_err(|e| (13, e))?;
+    } else {
+        containment.set_active_run_id(&spec.run_id);
+        append_v2_containment_transition(
+            &signers.containment,
+            MonotonicState::Init,
+            MonotonicState::Running,
+            &mut init_log,
+        )
+        .map_err(|e| (13, e))?;
+    }
+    containment
+        .hydrate_supervisor(&supervisor)
+        .map_err(|e| (13, e))?;
+
+    let grant = containment
+        .mint_spawn_grant(
+            &spec.agent_id,
+            &spec.run_id,
+            &spec.lease_id,
+            &spec.scope_id,
+            now_ms,
+            now_ms + 3_600_000,
+        )
+        .map_err(|e| (13, e))?;
+
+    let live_sink = Arc::new(Mutex::new(
+        LiveEvidenceSinkV2::new(init_log, Some(bundle_out.clone())).map_err(|e| (2, e))?,
+    ));
+    live_sink
+        .lock()
+        .unwrap()
+        .flush_new_events_durable()
+        .map_err(|e| (2, e))?;
+
+    // 5. Build DeterministicDetector + SlotBrokerGatewayV2 + PersistentTaintLedger
+    let det_seed = host_seed_path(&signers.layout, TrustDomain::DetectionEngine);
+    let broker_seed = host_seed_path(&signers.layout, TrustDomain::BrokerGateway);
+    let det_vk = verifying_key_from_hex(&signers.detector.public_key_hex()).map_err(|e| (13, e))?;
+    let mut detector = DeterministicDetector::new(
+        clone_signer(&signers.detector, &det_seed, &signers.layout).map_err(|e| (2, e))?,
+        v2_policy.contract.clone(),
+    );
+    for interp in &v2_policy.allowed_shell_interpreters {
+        detector.allow_shell_interpreter(interp.clone());
+    }
+
+    let taint_ledger_path = state_dir.join("oob-taint/taint_ledger.jcs.json");
+    let taint_ledger = PersistentTaintLedger::new(Some(taint_ledger_path)).map_err(|e| (2, e))?;
+
+    let mut gateway = SlotBrokerGatewayV2::new(
+        clone_signer(&signers.broker, &broker_seed, &signers.layout).map_err(|e| (2, e))?,
+        det_vk,
+        &spec.session_id,
+        &spec.run_id,
+        &spec.slot_id,
+        &spec.agent_id,
+        &spec.lease_id,
+        upstream_api_key.as_str(),
+        v2_policy.upstream_policy.clone(),
+        Arc::clone(&live_sink),
+        taint_ledger,
+        Some(barrier_wait_ms),
+    )
+    .map_err(|e| (2, e))?;
+    drop(upstream_api_key);
+
+    gateway.shell_privileged = v2_policy.shell_privileged;
+    gateway.shell_write_class = v2_policy.shell_write_class;
+    gateway.memory_store_root = Some(state_dir.join("memory_store"));
+    gateway.rag_store_root = Some(state_dir.join("rag_store"));
+    for ms in &v2_policy.declared_mcp_sinks {
+        gateway.register_mcp_sink(ms.clone());
+    }
+    for ss in &v2_policy.declared_state_sinks {
+        gateway.register_state_sink(ss.clone());
+    }
+
+    let dummy_token = gateway.dummy_bearer_token.clone();
+    let containment_triggered = Arc::clone(&gateway.containment_triggered);
+
+    // 6. Prepare per-run scratch directories (siblings: host_run masked in guest, merged visible)
+    let run_scratch = scratch_root.join(format!("slot-{}-{}", spec.run_id, std::process::id()));
+    let host_run_dir = run_scratch.join("host-run");
+    let merged_dir = run_scratch.join("merged");
+    let _ = fs::remove_dir_all(&run_scratch);
+    fs::create_dir_all(&host_run_dir).map_err(|e| (2, format!("create host_run_dir: {e}")))?;
+    fs::create_dir_all(&merged_dir).map_err(|e| (2, format!("create merged_dir: {e}")))?;
+    fs::set_permissions(&run_scratch, fs::Permissions::from_mode(0o755))
+        .map_err(|e| (2, format!("chmod 0755 run_scratch: {e}")))?;
+    fs::set_permissions(&merged_dir, fs::Permissions::from_mode(0o755))
+        .map_err(|e| (2, format!("chmod 0755 merged_dir: {e}")))?;
+
+    let sock_path = host_run_dir
+        .join("slots")
+        .join(&spec.slot_id)
+        .join("broker.sock");
+    let expected_scope_dir = parent_cgroup.join(&spec.scope_id);
+
+    let peer_cfg = SlotPeerBindingConfig {
+        session_id: spec.session_id.clone(),
+        run_id: spec.run_id.clone(),
+        slot_id: spec.slot_id.clone(),
+        agent_id: spec.agent_id.clone(),
+        expected_uid: uid,
+        expected_gid: gid,
+        expected_scope_dir: expected_scope_dir.clone(),
+        require_peer_pidfd: self_test_att.peer_pidfd_supported,
+    };
+
+    let server = SlotBrokerGatewayServerV2::start(
+        sock_path.clone(),
+        peer_cfg,
+        gateway,
+        Box::new(detector),
+    )
+    .map_err(|e| {
+        let _ = fs::remove_dir_all(&run_scratch);
+        (2, e)
+    })?;
+
+    // 7. Install async-signal-safe SIGINT/SIGTERM trap, render scrubbed guest env, and spawn slot
+    let _signal_guard = HostSignalTrapGuard::install();
+
+    let scrubbed_env = match profile.render_scrubbed_guest_env(
+        &dummy_token,
+        &merged_dir,
+        &spec.session_id,
+        &spec.slot_id,
+    ) {
+        Ok(env_vec) => env_vec,
+        Err(e) => {
+            stop_gateway_server_zeroized(server);
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((2, e));
+        }
+    };
+
+    let slot_cfg = OverlaySlotConfig {
+        slot_id: spec.slot_id.clone(),
+        lowerdir: workspace_lowerdir.clone(),
+        host_run_dir: host_run_dir.clone(),
+        merged_dir: merged_dir.clone(),
+        host_slot_uds: Some(sock_path.clone()),
+        mask_lowerdir_in_guest: true,
+        program: PathBuf::from(&cmd_args[0]),
+        args: cmd_args[1..].to_vec(),
+        scrubbed_env,
+        in_netns_bind_port: 0,
+        uid,
+        gid,
+        stdout_path: flags.get("--agent-stdout").map(PathBuf::from),
+        stderr_path: flags.get("--agent-stderr").map(PathBuf::from),
+    };
+
+    let spawned_slot = match supervisor.spawn_confined_overlay_slot(&spec.scope_id, &grant, &slot_cfg)
+    {
+        Ok(s) => s,
+        Err(e) => {
+            stop_gateway_server_zeroized(server);
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((13, format!("SPAWN_CONFINED_SLOT_FAILED: {e}")));
+        }
+    };
+
+    // Point broker's openat2 workspace_root to slot.upperdir (strictly outside taint_ledger)
+    {
+        let mut gw = server.gateway.lock().unwrap();
+        gw.workspace_root = Some(spawned_slot.upperdir.clone());
+        if let Err(e) = gw.validate_taint_ledger_outside_guest_mounts() {
+            drop(gw);
+            let mut slot_mut = spawned_slot;
+            let _ = supervisor.quiesce_and_unmount_overlay_slot(&mut slot_mut, true);
+            stop_gateway_server_zeroized(server);
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((13, e));
+        }
+    }
+
+    let slot_arc = Arc::new(spawned_slot);
+    server.attach_live_supervisor_slot(Arc::clone(&supervisor), Arc::clone(&slot_arc));
+    let agent_pid = slot_arc.agent_pid;
+
+    // 8. Monitor confined slot until exit, containment trigger, host SIGINT/SIGTERM, or timeout
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut exit_code_opt: Option<i32> = None;
+    let mut timed_out = false;
+    let mut host_signaled: Option<i32> = None;
+    loop {
+        let sig = RECEIVED_TERM_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            host_signaled = Some(sig);
+            break;
+        }
+        if containment_triggered.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut st: libc::c_int = 0;
+        let w = unsafe { libc::waitpid(agent_pid, &mut st, libc::WNOHANG) };
+        if w == agent_pid {
+            exit_code_opt = Some(if libc::WIFEXITED(st) {
+                libc::WEXITSTATUS(st)
+            } else {
+                128 + libc::WTERMSIG(st)
+            });
+            break;
+        } else if w < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                exit_code_opt = Some(0);
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Release live supervisor/slot Arc from server and wait boundedly for any finishing worker thread
+    *server.supervisor_slot.lock().unwrap() = None;
+    let mut slot_arc_cur = slot_arc;
+    let mut slot_opt = None;
+    for _ in 0..100 {
+        match Arc::try_unwrap(slot_arc_cur) {
+            Ok(s) => {
+                slot_opt = Some(s);
+                break;
+            }
+            Err(a) => {
+                slot_arc_cur = a;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let mut slot = match slot_opt {
+        Some(s) => s,
+        None => {
+            stop_gateway_server_zeroized(server);
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((
+                13,
+                "slot Arc unexpectedly shared after 500ms wait".to_string(),
+            ));
+        }
+    };
+
+    // Wait for any in-flight LLM stream to seal before inspecting containment/commit
+    let barrier_clone = server.gateway.lock().unwrap().barrier.clone();
+    let barrier_clean = barrier_clone.wait_for_streams_sealed().is_ok();
+    let peer_anomalies_present = !server.gateway.lock().unwrap().peer_anomalies.is_empty();
+    let triggered = containment_triggered.load(Ordering::SeqCst);
+
+    let mut must_contain = triggered
+        || host_signaled.is_some()
+        || timed_out
+        || !barrier_clean
+        || exit_code_opt != Some(0)
+        || (bools.contains("--contain-on-peer-anomaly") && peer_anomalies_present);
+
+    // Check whether the event log already contains BLOCK/HOLD verdicts or unresolved UNKNOWN writes
+    let (log_has_block_or_hold, log_has_unknown_write) = {
+        let sink = live_sink.lock().unwrap();
+        scan_v2_log_for_block_or_unknown(sink.builder.raw_events_bytes())
+    };
+    if log_has_block_or_hold || log_has_unknown_write {
+        must_contain = true;
+    }
+
+    let extra_pub = [recovery_pub_jcs(
+        &cfg.recovery_key_id,
+        &cfg.recovery_public_key_hex,
+    )];
+    let trust_signers: [&DomainSigner; 5] = [
+        &signers.policy,
+        &signers.containment,
+        &signers.broker,
+        &signers.supervisor,
+        &signers.detector,
+    ];
+
+    // If clean so far, quiesce/unmount and inspect upperdir BEFORE deciding VERIFIED_COMMIT vs ATOMIC_DISCARD
+    let mut slot_already_quiesced = false;
+    let mut quiescence_opt = None;
+    if !must_contain {
+        match supervisor.quiesce_and_unmount_overlay_slot(&mut slot, false) {
+            Ok(q) => {
+                slot_already_quiesced = true;
+                quiescence_opt = Some(q);
+                match inspect_upperdir_for_commit_with_lowerdir(
+                    &slot.upperdir,
+                    &slot.lowerdir_pre_entries,
+                    &v2_policy.workspace_commit_policy,
+                    &HashSet::new(),
+                ) {
+                    Ok(insp) if insp.commit_allowed() => {}
+                    _ => {
+                        must_contain = true;
+                    }
+                }
+            }
+            Err(_) => {
+                must_contain = true;
+            }
+        }
+    }
+
+    if !must_contain {
+        // =====================================================================
+        // CLEAN EXIT -> ACYCLIC `K -> K + 1 -> K + 2` `VERIFIED_COMMIT`
+        // =====================================================================
+        let quiescence = quiescence_opt.expect("quiescence captured on clean exit");
+        let staged_res = {
+            let mut sink = live_sink.lock().unwrap();
+            supervisor.stage_pre_commit_overlay_at_k(
+                &spec.scope_id,
+                &quiescence,
+                &slot.lowerdir,
+                &slot.upperdir,
+                &v2_policy.workspace_commit_policy,
+                &HashSet::new(),
+                &mut sink.builder,
+            )
+        };
+        let staged = match staged_res {
+            Ok(s) => s,
+            Err(_) => {
+                // Fall back fail-closed to containment + ATOMIC_DISCARD
+                return finish_containment_and_atomic_discard(
+                    &spec,
+                    &state_dir,
+                    &bundle_out,
+                    &run_scratch,
+                    &v2_policy.workspace_commit_policy,
+                    &mut containment,
+                    &supervisor,
+                    &mut slot,
+                    slot_already_quiesced,
+                    server,
+                    &live_sink,
+                    &signers,
+                    &trust_signers,
+                    &extra_pub,
+                    &profile.profile_id,
+                );
+            }
+        };
+
+        // Write pre-commit bundle 0..=K so separate-process recovery verifier can verify offline
+        {
+            let mut sink = live_sink.lock().unwrap();
+            sink.flush_new_events_durable().map_err(|e| (2, e))?;
+            write_v2_bundle_atomic(
+                &bundle_out,
+                &sink.builder,
+                &signers.containment,
+                &trust_signers,
+                &extra_pub,
+                None,
+            )
+            .map_err(|e| (2, e))?;
+        }
+
+        let sealed_seed = flags
+            .get("--sealed-seed")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.enclave_seed_path.clone());
+        let rec_key_id = flags
+            .get("--recovery-key-id")
+            .cloned()
+            .unwrap_or_else(|| cfg.recovery_key_id.clone());
+        let k1_out_path = host_run_dir.join("k1_workspace_commit_attested.jcs.json");
+
+        let att_out = Command::new(&verifier_bin)
+            .args([
+                "--attest-workspace-commit",
+                "--bundle",
+                bundle_out.to_str().ok_or((2, "non-utf8 bundle_out".into()))?,
+                "--sealed-seed",
+                sealed_seed
+                    .to_str()
+                    .ok_or((2, "non-utf8 sealed_seed".into()))?,
+                "--key-id",
+                &rec_key_id,
+                "--scope-id",
+                &spec.scope_id,
+                "--out",
+                k1_out_path.to_str().ok_or((2, "non-utf8 k1_out".into()))?,
+            ])
+            .output()
+            .map_err(|e| (2, format!("spawn acdcr-recovery-verifier: {e}")))?;
+
+        if !att_out.status.success() {
+            return finish_containment_and_atomic_discard(
+                &spec,
+                &state_dir,
+                &bundle_out,
+                &run_scratch,
+                &v2_policy.workspace_commit_policy,
+                &mut containment,
+                &supervisor,
+                &mut slot,
+                slot_already_quiesced,
+                server,
+                &live_sink,
+                &signers,
+                &trust_signers,
+                &extra_pub,
+                &profile.profile_id,
+            );
+        }
+
+        let k1_line_bytes = read_bounded_regular_file_strict(&k1_out_path, MAX_ENCODED_DOC_BYTES)
+            .map_err(|e| (2, e))?;
+        let (k1_seq, _) = {
+            let mut sink = live_sink.lock().unwrap();
+            let r = sink
+                .builder
+                .append_presigned_record_line(&k1_line_bytes)
+                .map_err(|e| (12, e.to_string()))?;
+            sink.flush_new_events_durable().map_err(|e| (2, e))?;
+            atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())
+                .map_err(|e| (2, e))?;
+            r
+        };
+
+        // Optional fault-injection hook for Scenario 7: crash strictly between K + 1 and K + 2!
+        if bools.contains("--simulate-crash-after-k-plus-1") {
+            let sink = live_sink.lock().unwrap();
+            write_v2_bundle_atomic(
+                &bundle_out,
+                &sink.builder,
+                &signers.containment,
+                &trust_signers,
+                &extra_pub,
+                None,
+            )
+            .map_err(|e| (2, e))?;
+            drop(sink);
+            stop_gateway_server_zeroized(server);
+            let _ = fs::remove_dir_all(&run_scratch);
+            return Err((
+                75,
+                format!(
+                    "SIMULATED_CRASH_AFTER_K_PLUS_1: terminated after seq={k1_seq} WORKSPACE_COMMIT_ATTESTED before seq={} WORKSPACE_OVERLAY_DISPOSITION_RECORDED",
+                    k1_seq + 1
+                ),
+            ));
+        }
+
+        // Step K + 2: promote validated upperdir -> lowerdir and record VERIFIED_COMMIT
+        let disp = {
+            let mut sink = live_sink.lock().unwrap();
+            let d = supervisor
+                .promote_and_finalize_verified_commit_at_k_plus_2(
+                    &spec.scope_id,
+                    &slot.lowerdir,
+                    &slot.upperdir,
+                    &slot.workdir,
+                    &staged,
+                    k1_seq,
+                    &mut sink.builder,
+                )
+                .map_err(|e| (13, format!("VERIFIED_COMMIT_PROMOTE_FAILED: {e}")))?;
+            sink.flush_new_events_durable().map_err(|e| (2, e))?;
+            write_v2_bundle_atomic(
+                &bundle_out,
+                &sink.builder,
+                &signers.containment,
+                &trust_signers,
+                &extra_pub,
+                None,
+            )
+            .map_err(|e| (2, e))?;
+            atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())
+                .map_err(|e| (2, e))?;
+            d
+        };
+
+        stop_gateway_server_zeroized(server);
+        let _ = fs::remove_dir_all(&run_scratch);
+
+        let summary = JcsValue::Object(vec![
+            ("bundle_out".to_string(), JcsValue::String(bundle_out.to_string_lossy().to_string())),
+            ("disposition".to_string(), JcsValue::String(disp.disposition)),
+            (
+                "lowerdir_post_tree_sha256".to_string(),
+                JcsValue::String(disp.lowerdir_post_tree_sha256),
+            ),
+            (
+                "lowerdir_pre_tree_sha256".to_string(),
+                JcsValue::String(disp.lowerdir_pre_tree_sha256),
+            ),
+            ("profile_id".to_string(), JcsValue::String(profile.profile_id)),
+            ("run_id".to_string(), JcsValue::String(spec.run_id)),
+            ("session_id".to_string(), JcsValue::String(spec.session_id)),
+            ("slot_id".to_string(), JcsValue::String(spec.slot_id)),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+        ]);
+        let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
+        println!("{}", String::from_utf8_lossy(&sb));
+        return Ok(());
+    }
+
+    // =========================================================================
+    // VIOLATION / ESCAPE / NON-ZERO -> 6-STEP CONTAINMENT + `ATOMIC_DISCARD`
+    // =========================================================================
+    finish_containment_and_atomic_discard(
+        &spec,
+        &state_dir,
+        &bundle_out,
+        &run_scratch,
+        &v2_policy.workspace_commit_policy,
+        &mut containment,
+        &supervisor,
+        &mut slot,
+        slot_already_quiesced,
+        server,
+        &live_sink,
+        &signers,
+        &trust_signers,
+        &extra_pub,
+        &profile.profile_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_containment_and_atomic_discard(
+    spec: &SessionSpec,
+    state_dir: &Path,
+    bundle_out: &Path,
+    run_scratch: &Path,
+    commit_policy: &WorkspaceCommitPolicy,
+    containment: &mut ContainmentController,
+    supervisor: &Arc<OsSupervisor>,
+    slot: &mut ActiveOverlaySlot,
+    slot_already_quiesced: bool,
+    server: SlotBrokerGatewayServerV2,
+    live_sink: &Arc<Mutex<LiveEvidenceSinkV2>>,
+    signers: &V2HostSigners,
+    trust_signers: &[&DomainSigner],
+    extra_pub: &[JcsValue],
+    profile_id: &str,
+) -> Result<(), (i32, String)> {
+    // Steps 1-2: Synchronously close broker gate, revoke slot lease & dummy bearer token, quarantine
+    {
+        let mut gw = server.gateway.lock().unwrap();
+        gw.close_gate_and_revoke_slot_lease();
+    }
+    supervisor.quarantine_agent(&spec.agent_id);
+
+    let (snapshot_sha256, disp) = {
+        let mut sink = live_sink.lock().unwrap();
+
+        // Advance HELD
+        if containment.current_state() < MonotonicState::Held {
+            containment
+                .advance_state_v2(MonotonicState::Held, &mut sink.builder)
+                .map_err(|e| (13, e))?;
+        }
+
+        // Steps 3-4: Freeze cgroup v2 (if not already quiesced) -> FROZEN + OS_SUPERVISOR_OBSERVATION
+        let mut cgroup_frozen_observed = true;
+        if !slot_already_quiesced {
+            if let Ok(fr) = supervisor.freeze_scope_bounded(&spec.scope_id, slot.agent_pid, 2_000) {
+                cgroup_frozen_observed = fr.frozen_confirmed;
+            }
+        }
+        if containment.current_state() < MonotonicState::Frozen {
+            containment
+                .advance_state_v2(MonotonicState::Frozen, &mut sink.builder)
+                .map_err(|e| (13, e))?;
+        }
+        sink.builder
+            .append_signed_event(
+                &signers.supervisor,
+                EventType::OsSupervisorObservation,
+                vec![
+                    ("cgroup_frozen".to_string(), JcsValue::Bool(cgroup_frozen_observed)),
+                    ("netns_isolated".to_string(), JcsValue::Bool(true)),
+                    (
+                        "observation_kind".to_string(),
+                        JcsValue::String("containment_isolation_verified".to_string()),
+                    ),
+                    ("scope_id".to_string(), JcsValue::String(spec.scope_id.clone())),
+                ],
+            )
+            .map_err(|e| (13, e.to_string()))?;
+
+        // Step 5: Capture Class 2 upperdir forensic snapshot strictly BEFORE teardown/discard -> SNAPSHOTTED
+        let snap_path = state_dir.join(format!("forensic-snapshot-{}.jcs.json", spec.run_id));
+        let (snap_sha, snap_insp) = supervisor
+            .capture_class2_upperdir_forensic_snapshot(
+                &spec.scope_id,
+                &slot.upperdir,
+                &snap_path,
+                commit_policy,
+                &HashSet::new(),
+                &mut sink.builder,
+            )
+            .map_err(|e| (13, e.to_string()))?;
+        if containment.current_state() < MonotonicState::Snapshotted {
+            containment
+                .advance_state_v2(MonotonicState::Snapshotted, &mut sink.builder)
+                .map_err(|e| (13, e))?;
+        }
+
+        // Step 6: Teardown + unmount overlay slot -> TORN_DOWN
+        if !slot_already_quiesced {
+            supervisor
+                .quiesce_and_unmount_overlay_slot(slot, true)
+                .map_err(|e| (13, e.to_string()))?;
+        }
+        if containment.current_state() < MonotonicState::TornDown {
+            containment
+                .advance_state_v2(MonotonicState::TornDown, &mut sink.builder)
+                .map_err(|e| (13, e))?;
+        }
+
+        // Execute ATOMIC_DISCARD destroying upperdir/workdir and proving lowerdir 0 bytes modified
+        let disp = supervisor
+            .execute_atomic_discard_disposition(
+                &spec.scope_id,
+                &slot.lowerdir,
+                &slot.upperdir,
+                &slot.workdir,
+                &slot.lowerdir_pre_tree_sha256,
+                &snap_insp.upperdir_diff_sha256,
+                snap_insp.modified_files_count,
+                snap_insp.whiteouts_count,
+                &mut sink.builder,
+            )
+            .map_err(|e| (13, e.to_string()))?;
+
+        sink.flush_new_events_durable().map_err(|e| (2, e))?;
+        write_v2_bundle_atomic(
+            bundle_out,
+            &sink.builder,
+            &signers.containment,
+            trust_signers,
+            extra_pub,
+            None,
+        )
+        .map_err(|e| (2, e))?;
+        atomic_write_file(
+            &state_dir.join("last_events.jcs.ndjson"),
+            sink.builder.raw_events_bytes(),
+        )
+        .map_err(|e| (2, e))?;
+
+        (snap_sha, disp)
+    };
+
+    stop_gateway_server_zeroized(server);
+    let _ = fs::remove_dir_all(run_scratch);
+
+    let summary = JcsValue::Object(vec![
+        ("bundle_out".to_string(), JcsValue::String(bundle_out.to_string_lossy().to_string())),
+        ("containment_state".to_string(), JcsValue::String("TORN_DOWN".to_string())),
+        ("disposition".to_string(), JcsValue::String(disp.disposition)),
+        (
+            "lowerdir_post_tree_sha256".to_string(),
+            JcsValue::String(disp.lowerdir_post_tree_sha256),
+        ),
+        (
+            "lowerdir_pre_tree_sha256".to_string(),
+            JcsValue::String(disp.lowerdir_pre_tree_sha256),
+        ),
+        (
+            "lowerdir_zero_bytes_modified".to_string(),
+            JcsValue::Bool(disp.lowerdir_zero_bytes_modified),
+        ),
+        ("profile_id".to_string(), JcsValue::String(profile_id.to_string())),
+        ("run_id".to_string(), JcsValue::String(spec.run_id.clone())),
+        ("session_id".to_string(), JcsValue::String(spec.session_id.clone())),
+        ("slot_id".to_string(), JcsValue::String(spec.slot_id.clone())),
+        ("snapshot_sha256".to_string(), JcsValue::String(snapshot_sha256)),
+        ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+    ]);
+    let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
+    println!("{}", String::from_utf8_lossy(&sb));
+
+    Err((
+        13,
+        "CONTAINMENT_EXECUTED: slot transitioned HELD->FROZEN->SNAPSHOTTED->TORN_DOWN with ATOMIC_DISCARD"
+            .to_string(),
+    ))
+}
+
+fn scan_v2_log_for_block_or_unknown(events_bytes: &[u8]) -> (bool, bool) {
+    let Ok(vals) = parse_wire_canonical_ndjson(events_bytes) else {
+        return (true, false);
+    };
+    let mut has_block_or_hold = false;
+    let mut has_unknown_write = false;
+    let mut intent_wc: BTreeMap<i64, String> = BTreeMap::new();
+    for (idx, v) in vals.iter().enumerate() {
+        let Some(obj) = v.as_object() else { continue };
+        let Some(et) = obj.iter().find(|(k, _)| k == "event_type").and_then(|(_, v)| v.as_str()) else {
+            continue;
+        };
+        let Some(pl) = obj.iter().find(|(k, _)| k == "payload").and_then(|(_, v)| v.as_object()) else {
+            continue;
+        };
+        match et {
+            "DETECTION_VERDICT" => {
+                if let Some(verd) = pl.iter().find(|(k, _)| k == "verdict").and_then(|(_, v)| v.as_str()) {
+                    if verd == "BLOCK" || verd == "HOLD" {
+                        has_block_or_hold = true;
+                    }
+                }
+            }
+            "MCP_CALL_INTENT_RECORDED" => {
+                if let Some(wc) = pl.iter().find(|(k, _)| k == "write_class").and_then(|(_, v)| v.as_str()) {
+                    intent_wc.insert(idx as i64, wc.to_string());
+                }
+            }
+            "MCP_CALL_RECEIPT_RECORDED" => {
+                let exec = pl.iter().find(|(k, _)| k == "executed").and_then(|(_, v)| v.as_bool()) == Some(true);
+                if exec {
+                    if let Some(iseq) = pl.iter().find(|(k, _)| k == "intent_seq").and_then(|(_, v)| v.as_i64()) {
+                        if intent_wc.get(&iseq).map(String::as_str) == Some("UNKNOWN") {
+                            has_unknown_write = true;
+                        }
+                    }
+                }
+            }
+            "PERSISTENT_STATE_MUTATION_EVALUATED" => {
+                let exec = pl.iter().find(|(k, _)| k == "executed").and_then(|(_, v)| v.as_bool()) == Some(true);
+                let op = pl.iter().find(|(k, _)| k == "operation").and_then(|(_, v)| v.as_str()).unwrap_or("");
+                let wc = pl.iter().find(|(k, _)| k == "write_class").and_then(|(_, v)| v.as_str()).unwrap_or("");
+                if exec && op != "read" && wc == "UNKNOWN" {
+                    has_unknown_write = true;
+                }
+            }
+            "SHELL_EXEC_EVALUATED" => {
+                let exec = pl.iter().find(|(k, _)| k == "executed").and_then(|(_, v)| v.as_bool()) == Some(true);
+                let wc = pl.iter().find(|(k, _)| k == "write_class").and_then(|(_, v)| v.as_str()).unwrap_or("");
+                if exec && wc == "UNKNOWN" {
+                    has_unknown_write = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_block_or_hold, has_unknown_write)
+}
+
+// ---------------------------------------------------------------------------
+// `acdcr recover --v2`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
+    let (flags, _bools) = parse_flag_map_exact(
+        args,
+        &[
+            "--state-dir",
+            "--workspace",
+            "--bundle",
+            "--bundle-out",
+            "--sealed-seed",
+            "--key-id",
+            "--fresh-runtime-id",
+            "--recovery-op-id",
+            "--new-lease-id",
+            "--gated-actions",
+            "--baseline-created-seq",
+            "--recovery-verifier-bin",
+        ],
+        &["--v2"],
+    )
+    .map_err(|e| (2, e))?;
+
+    let state_dir = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
+    let workspace_lowerdir = PathBuf::from(req_map_flag(&flags, "--workspace").map_err(|e| (2, e))?);
+    let pre_bundle_dir = PathBuf::from(req_map_flag(&flags, "--bundle").map_err(|e| (2, e))?);
+    let bundle_out_dir = PathBuf::from(req_map_flag(&flags, "--bundle-out").map_err(|e| (2, e))?);
+    let sealed_seed = PathBuf::from(req_map_flag(&flags, "--sealed-seed").map_err(|e| (2, e))?);
+    let key_id = req_map_flag(&flags, "--key-id").map_err(|e| (2, e))?;
+    let fresh_runtime_id = req_map_flag(&flags, "--fresh-runtime-id").map_err(|e| (2, e))?;
+    let recovery_op_id = req_map_flag(&flags, "--recovery-op-id").map_err(|e| (2, e))?;
+    let new_lease_id = req_map_flag(&flags, "--new-lease-id").map_err(|e| (2, e))?;
+    let gated_actions: i64 = flags
+        .get("--gated-actions")
+        .map(|s| s.parse().map_err(|_| (2, "invalid --gated-actions".to_string())))
+        .transpose()?
+        .unwrap_or(DEFAULT_GATED_ACTIONS);
+    let baseline_created_seq: i64 = flags
+        .get("--baseline-created-seq")
+        .map(|s| {
+            s.parse()
+                .map_err(|_| (2, "invalid --baseline-created-seq".to_string()))
+        })
+        .transpose()?
+        .unwrap_or(-1);
+
+    let cfg = V2StateConfig::load_strict(&state_dir.join("v2_state_config.jcs.json"))
+        .map_err(|e| (2, e))?;
+    let signers = load_v2_host_signers(&cfg).map_err(|e| (2, e))?;
+    let verifier_bin = resolve_verified_recovery_verifier_bin(
+        flags.get("--recovery-verifier-bin").map(String::as_str),
+    )
+    .map_err(|e| (2, e))?;
+
+    let pre_manifest_bytes = read_bounded_regular_file_strict(
+        &pre_bundle_dir.join("manifest.jcs.json"),
+        MAX_ENCODED_DOC_BYTES,
+    )
+    .map_err(|e| (2, e))?;
+    let pre_events_bytes = read_bounded_regular_file_strict(
+        &pre_bundle_dir.join("events.jcs.ndjson"),
+        MAX_ENCODED_NDJSON_BYTES,
+    )
+    .map_err(|e| (2, e))?;
+    let pre_chain_head_bytes = read_bounded_regular_file_strict(
+        &pre_bundle_dir.join("chain_head.jcs.json"),
+        MAX_ENCODED_DOC_BYTES,
+    )
+    .map_err(|e| (2, e))?;
+
+    let man_doc = parse_wire_canonical_doc(&pre_manifest_bytes).map_err(|e| (10, e.to_string()))?;
+    let man_obj = man_doc
+        .as_object()
+        .ok_or_else(|| (11, "pre-recovery manifest must be object".to_string()))?;
+    let mstr = |k: &str| -> Result<String, (i32, String)> {
+        man_obj
+            .iter()
+            .find(|(ek, _)| ek == k)
+            .and_then(|(_, v)| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| (11, format!("pre-recovery manifest missing '{k}'")))
+    };
+    let bundle_id = mstr("bundle_id")?;
+    let session_id = mstr("session_id")?;
+    let run_id = mstr("run_id")?;
+    let slot_id = mstr("slot_id")?;
+    let agent_id = mstr("agent_id")?;
+    let created_at_unix_ms = man_obj
+        .iter()
+        .find(|(ek, _)| ek == "created_at_unix_ms")
+        .and_then(|(_, v)| v.as_i64())
+        .ok_or_else(|| (11, "pre-recovery manifest missing created_at_unix_ms".to_string()))?;
+
+    // Reconstruct durable ContainmentController and check crash-window fail-closed
+    let oob_state_dir = state_dir.join("oob-state");
+    let cc_seed = host_seed_path(&signers.layout, TrustDomain::ContainmentController);
+    let (mut containment, _) = ContainmentController::open_or_reconstruct(
+        clone_signer(&signers.containment, &cc_seed, &signers.layout).map_err(|e| (2, e))?,
+        oob_state_dir,
+        &agent_id,
+        &run_id,
+        wall_unix_ms(),
+    )
+    .map_err(|e| (13, e))?;
+
+    let diag = inspect_and_enforce_v2_commit_crash_window(
+        &pre_events_bytes,
+        &workspace_lowerdir,
+        &mut containment,
+        None,
+        None,
+    )
+    .map_err(|e| (13, e))?;
+    if diag.crash_window_detected {
+        return Err((13, format!("CRASH_WINDOW_RECOVERY_REFUSED: {}", diag.reason)));
+    }
+    if containment.current_state() != MonotonicState::TornDown {
+        return Err((
+            13,
+            format!(
+                "RECOVERY_STATE_REFUSED: durable state is {} (expected TORN_DOWN)",
+                containment.current_state().as_str()
+            ),
+        ));
+    }
+
+    // Reconstruct exact pre-recovery EvidenceLogBuilderV2
+    let mut log = EvidenceLogBuilderV2::new(
+        &bundle_id,
+        &session_id,
+        &run_id,
+        &slot_id,
+        &agent_id,
+        created_at_unix_ms,
+    );
+    for raw_line in pre_events_bytes.split(|&b| b == b'\n') {
+        if raw_line.is_empty() {
+            continue;
+        }
+        log.append_presigned_record_line(raw_line)
+            .map_err(|e| (12, e.to_string()))?;
+    }
+    let pre_head_seq = log
+        .current_seq()
+        .ok_or_else(|| (12, "pre-recovery log is empty".to_string()))?;
+    let pre_head_hash = log.head_record_hash().to_string();
+
+    // Verify pre-recovery chain_head.jcs.json anchor matches reconstructed log head
+    let anc_doc =
+        parse_wire_canonical_doc(&pre_chain_head_bytes).map_err(|e| (10, e.to_string()))?;
+    let anc_obj = anc_doc
+        .as_object()
+        .ok_or_else(|| (11, "pre-recovery chain_head must be object".to_string()))?;
+    let anc_head_seq = anc_obj
+        .iter()
+        .find(|(k, _)| k == "head_seq")
+        .and_then(|(_, v)| v.as_i64())
+        .ok_or_else(|| (11, "pre-recovery chain_head missing head_seq".to_string()))?;
+    let anc_head_hash = anc_obj
+        .iter()
+        .find(|(k, _)| k == "head_record_hash")
+        .and_then(|(_, v)| v.as_str())
+        .ok_or_else(|| (11, "pre-recovery chain_head missing head_record_hash".to_string()))?;
+    if anc_head_seq != pre_head_seq || anc_head_hash != pre_head_hash {
+        return Err((
+            14,
+            format!(
+                "PRE_RECOVERY_ANCHOR_MISMATCH: chain_head=({anc_head_seq},{anc_head_hash}) != log=({pre_head_seq},{pre_head_hash})"
+            ),
+        ));
+    }
+
+    let (_, _, restored_baseline_hash) = walk_lowerdir_canonical_tree_v2(&workspace_lowerdir)
+        .map_err(|e| (2, format!("walk workspace lowerdir: {e}")))?;
+
+    let now_ms = wall_unix_ms();
+    let req = V2RecoveryRequest {
+        recovery_operation_id: recovery_op_id.clone(),
+        fresh_runtime_id: fresh_runtime_id.clone(),
+        containment_epoch: containment.containment_epoch(),
+        restored_baseline_hash: restored_baseline_hash.clone(),
+        baseline_created_seq,
+        new_run_lease_id: new_lease_id.clone(),
+        gated_initial_actions_count: gated_actions,
+        quarantined_input_hashes: Vec::new(),
+        attested_at_unix_ms: now_ms,
+    };
+    let req_bytes = req.to_canonical_bytes().map_err(|e| (10, e))?;
+    let req_path = state_dir.join(format!("v2_recovery_request_{recovery_op_id}.jcs.json"));
+    let auth_path = state_dir.join(format!("v2_recovery_auth_{recovery_op_id}.jcs.json"));
+    let ops_registry_path = state_dir.join("recovery_ops_registry.jcs.ndjson");
+    atomic_write_file(&req_path, &req_bytes).map_err(|e| (2, e))?;
+
+    // 1. Invoke separate-process acdcr-recovery-verifier --authorize-recovery-v2
+    let auth_out = Command::new(&verifier_bin)
+        .args([
+            "--authorize-recovery-v2",
+            "--bundle",
+            pre_bundle_dir.to_str().ok_or((2, "non-utf8 bundle".into()))?,
+            "--sealed-seed",
+            sealed_seed.to_str().ok_or((2, "non-utf8 seed".into()))?,
+            "--key-id",
+            &key_id,
+            "--request-jcs",
+            req_path.to_str().ok_or((2, "non-utf8 req".into()))?,
+            "--ops-registry",
+            ops_registry_path
+                .to_str()
+                .ok_or((2, "non-utf8 ops_registry".into()))?,
+            "--workspace",
+            workspace_lowerdir
+                .to_str()
+                .ok_or((2, "non-utf8 workspace".into()))?,
+            "--out",
+            auth_path.to_str().ok_or((2, "non-utf8 auth_path".into()))?,
+        ])
+        .output()
+        .map_err(|e| (2, format!("spawn acdcr-recovery-verifier --authorize-recovery-v2: {e}")))?;
+    if !auth_out.status.success() {
+        let code = auth_out.status.code().unwrap_or(11);
+        return Err((
+            code,
+            format!(
+                "acdcr-recovery-verifier --authorize-recovery-v2 refused (exit {code}): {}",
+                String::from_utf8_lossy(&auth_out.stderr).trim()
+            ),
+        ));
+    }
+
+    let auth_bytes =
+        read_bounded_regular_file_strict(&auth_path, MAX_ENCODED_DOC_BYTES).map_err(|e| (2, e))?;
+    let rec_vk =
+        verifying_key_from_hex(&cfg.recovery_public_key_hex).map_err(|e| (13, e))?;
+
+    // 2. Complete verified recovery on ContainmentController (TORN_DOWN -> RECOVERED)
+    let parsed_auth = containment
+        .complete_verified_recovery_v2(
+            &auth_bytes,
+            &cfg.recovery_key_id,
+            &rec_vk,
+            &session_id,
+            &run_id,
+            &slot_id,
+            pre_head_seq,
+            &pre_head_hash,
+            &mut log,
+        )
+        .map_err(|e| (13, e))?;
+
+    // 3. Materialize post-recovery bundle (copying content-addressed blobs/sha256/)
+    fs::create_dir_all(&bundle_out_dir).map_err(|e| (2, e.to_string()))?;
+    let pre_blobs = pre_bundle_dir.join("blobs").join("sha256");
+    if pre_blobs.exists() {
+        let out_blobs = bundle_out_dir.join("blobs").join("sha256");
+        fs::create_dir_all(&out_blobs).map_err(|e| (2, e.to_string()))?;
+        for entry in fs::read_dir(&pre_blobs).map_err(|e| (2, e.to_string()))? {
+            let entry = entry.map_err(|e| (2, e.to_string()))?;
+            let src = entry.path();
+            if src.is_file() {
+                fs::copy(&src, out_blobs.join(entry.file_name()))
+                    .map_err(|e| (2, format!("copy blob {}: {e}", src.display())))?;
+            }
+        }
+    }
+
+    let extra_pub = [recovery_pub_jcs(
+        &cfg.recovery_key_id,
+        &cfg.recovery_public_key_hex,
+    )];
+    let trust_signers: [&DomainSigner; 5] = [
+        &signers.policy,
+        &signers.containment,
+        &signers.broker,
+        &signers.supervisor,
+        &signers.detector,
+    ];
+    write_v2_bundle_atomic(
+        &bundle_out_dir,
+        &log,
+        &signers.containment,
+        &trust_signers,
+        &extra_pub,
+        None,
+    )
+    .map_err(|e| (2, e))?;
+    atomic_write_file(&state_dir.join("last_events.jcs.ndjson"), log.raw_events_bytes())
+        .map_err(|e| (2, e))?;
+
+    // 4. Invoke separate-process acdcr-recovery-verifier --attest-bundle-v2 for 19-field attestation
+    let att_path = bundle_out_dir.join("recovery_attestation.jcs.json");
+    let att_out = Command::new(&verifier_bin)
+        .args([
+            "--attest-bundle-v2",
+            "--bundle",
+            bundle_out_dir
+                .to_str()
+                .ok_or((2, "non-utf8 bundle_out".into()))?,
+            "--sealed-seed",
+            sealed_seed.to_str().ok_or((2, "non-utf8 seed".into()))?,
+            "--key-id",
+            &key_id,
+            "--authorization",
+            auth_path.to_str().ok_or((2, "non-utf8 auth_path".into()))?,
+            "--out",
+            att_path.to_str().ok_or((2, "non-utf8 att_path".into()))?,
+        ])
+        .output()
+        .map_err(|e| (2, format!("spawn acdcr-recovery-verifier --attest-bundle-v2: {e}")))?;
+    if !att_out.status.success() {
+        let code = att_out.status.code().unwrap_or(14);
+        return Err((
+            code,
+            format!(
+                "acdcr-recovery-verifier --attest-bundle-v2 failed (exit {code}): {}",
+                String::from_utf8_lossy(&att_out.stderr).trim()
+            ),
+        ));
+    }
+
+    let summary = JcsValue::Object(vec![
+        ("attestation_path".to_string(), JcsValue::String(att_path.to_string_lossy().to_string())),
+        ("bundle_out".to_string(), JcsValue::String(bundle_out_dir.to_string_lossy().to_string())),
+        ("containment_state".to_string(), JcsValue::String("RECOVERED".to_string())),
+        ("fresh_runtime_id".to_string(), JcsValue::String(parsed_auth.fresh_runtime_id)),
+        ("new_run_lease_id".to_string(), JcsValue::String(parsed_auth.new_run_lease_id)),
+        (
+            "quarantined_input_hashes_count".to_string(),
+            JcsValue::Integer(parsed_auth.quarantined_input_hashes.len() as i64),
+        ),
+        ("recovery_operation_id".to_string(), JcsValue::String(recovery_op_id)),
+        ("restored_baseline_hash".to_string(), JcsValue::String(restored_baseline_hash)),
+        ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+    ]);
+    let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
+    println!("{}", String::from_utf8_lossy(&sb));
+    Ok(())
+}

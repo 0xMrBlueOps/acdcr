@@ -4,9 +4,11 @@
 
 pub mod v2_workspace;
 pub use v2_workspace::{
-    append_v2_containment_transition, attest_workspace_commit_v2,
-    inspect_and_enforce_v2_commit_crash_window, CrashWindowLowerdirMatch,
-    CrashWindowReconciliationDiagnostics, WorkspaceCommitAttestationResult,
+    append_v2_containment_transition, attest_v2_recovered_bundle, attest_workspace_commit_v2,
+    authorize_v2_recovery_bundle, inspect_and_enforce_v2_commit_crash_window,
+    parse_and_verify_v2_recovery_authorization, CrashWindowLowerdirMatch,
+    CrashWindowReconciliationDiagnostics, V2RecoveryAuthResult, V2RecoveryAuthorization,
+    V2RecoveryRequest, WorkspaceCommitAttestationResult,
 };
 
 use acdcr_broker::{AcdcrBroker, HydratedContainmentState};

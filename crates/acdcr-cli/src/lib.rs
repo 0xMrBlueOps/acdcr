@@ -5,6 +5,7 @@
 
 pub mod gateway;
 pub mod iam_store;
+pub mod v2_orchestrator;
 
 pub use iam_store::{IamStateSnapshot, PrivilegedIamTargetStore};
 
@@ -3449,24 +3450,59 @@ pub fn run_cli(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
     match sub {
-        "init" => match cmd_init(rest) {
-            Ok(()) => 0,
-            Err((code, msg)) => {
-                eprintln!("ACDCR_INIT_ERROR: {msg}");
-                code
+        "init" => {
+            let res = if rest.iter().any(|a| a == "--v2" || a == "--state-dir") {
+                v2_orchestrator::cmd_init_v2(rest)
+            } else {
+                cmd_init(rest)
+            };
+            match res {
+                Ok(()) => 0,
+                Err((code, msg)) => {
+                    eprintln!("ACDCR_INIT_ERROR: {msg}");
+                    code
+                }
             }
-        },
-        "run" => match cmd_run(rest) {
-            Ok(()) => 0,
-            Err((code, msg)) => {
-                eprintln!("ACDCR_RUN_ERROR: {msg}");
-                code
+        }
+        "run" => {
+            let pre_sep = match rest.iter().position(|a| a == "--") {
+                Some(idx) => &rest[..idx],
+                None => rest,
+            };
+            let is_v2 = pre_sep.iter().any(|a| {
+                a == "--v2" || a == "--policy" || a == "--workspace" || a == "--profile"
+            });
+            let res = if is_v2 {
+                v2_orchestrator::cmd_run_v2(rest)
+            } else {
+                cmd_run(rest)
+            };
+            match res {
+                Ok(()) => 0,
+                Err((code, msg)) => {
+                    eprintln!("ACDCR_RUN_ERROR: {msg}");
+                    code
+                }
             }
-        },
-        "recover" => match cmd_recover(rest) {
+        }
+        "recover" => {
+            let res = if rest.iter().any(|a| a == "--v2" || a == "--state-dir") {
+                v2_orchestrator::cmd_recover_v2(rest)
+            } else {
+                cmd_recover(rest)
+            };
+            match res {
+                Ok(()) => 0,
+                Err((code, msg)) => {
+                    eprintln!("ACDCR_RECOVER_ERROR: {msg}");
+                    code
+                }
+            }
+        }
+        "status" => match v2_orchestrator::cmd_status_v2(rest) {
             Ok(()) => 0,
             Err((code, msg)) => {
-                eprintln!("ACDCR_RECOVER_ERROR: {msg}");
+                eprintln!("ACDCR_STATUS_ERROR: {msg}");
                 code
             }
         },
