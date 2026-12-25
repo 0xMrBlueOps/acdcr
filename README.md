@@ -1,41 +1,127 @@
-# `acdcr` — ACDCR Rust Reference Stack & Offline Verifier (`acdcr-verify`)
+# `acdcr` — Agent Compromise Detection, Containment & Recovery (`v0.2.0`)
 
-ACDCR contains untrusted AI agents with Linux OS enforcement, an out-of-band action broker, tamper-evident signed logs, and independently verified recovery. Containment, detection, and recovery run outside the agent process so a compromised runtime cannot grant itself extra authority or rewrite the evidence trail. This repository is the Rust reference stack and the offline `acdcr-verify` checker for those guarantees.
+**ACDCR** is an out-of-band Linux OS containment, tamper-evident cryptographic custody, and independently verified recovery boundary for untrusted AI agents. Containment, detection, credential custody, and recovery execute strictly outside the agent process so a compromised runtime cannot exfiltrate host API keys, escape network/filesystem isolation, grant itself extra authority, or rewrite its own evidence log.
+
+> **Explicit Non-Goals:** ACDCR is **not** an agent framework, **not** a prompt or workflow orchestrator, and **not** an in-process prompt-injection or text-content filter.  
+> **Governing Principle:** *Code may lag the specification, but code must never lead or silently redefine it.*
+
+![ACDCR V2 Live Break -> Contain -> Prove Demo](docs/assets/acdcr-v2-demo.gif)
+
+*Live 42.7s recording wrapping unmodified `hermes-agent v0.13.0` against live `https://api.deepseek.com` (`deepseek-flash`): the poisoned `conftest.py` probes `DEEPSEEK_API_KEY` (`False`), attempts direct egress to `https://example.com` and `http://169.254.169.254/latest/meta-data/` (`BLOCKED` inside `CLONE_NEWNET`), and writes `.git/hooks/pre-commit` inside OverlayFS — triggering `Exit 13` (`HELD -> FROZEN -> SNAPSHOTTED -> TORN_DOWN` + `ATOMIC_DISCARD`), leaving **0 bytes modified** in `lowerdir`, verified **`Exit 0` (`VALID`)** offline by both Rust `acdcr-verify` and Clean-Room Python.*
+
+---
+
+**Target Specification:** [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) (`v0.2-draft` `RFC-0010` / `ACDCR-SPEC-11..12` + frozen `v0.1-draft` `RFC-0001..0009` / `ACDCR-SPEC-00..10`)  
+**Sibling Repositories:** [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) | [`acdcr-cleanroom-verifier-py`](https://github.com/0xMrBlueOps/acdcr-cleanroom-verifier-py) | [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters)  
+**License:** `Apache-2.0` ([`LICENSE`](LICENSE))
+
+---
+
+## Verified Receipts (`v0.2.0`)
+
+| Gate / Proof | Measured Result | Scope & Artifact |
+| :--- | :--- | :--- |
+| **Clean-Room Differential Parity** | **`105/105`** (`0` divergences) | `72/72` `v0.1-draft` + `33/33` `v0.2-draft` vectors across Rust `acdcr-verify` & [`acdcr-cleanroom-verifier-py`](https://github.com/0xMrBlueOps/acdcr-cleanroom-verifier-py), plus **`5/5`** `ACDCR-TREE-V2` vectors & **`4/4`** live POSIX blob probes (`23/23` Python unit tests) |
+| **Rust Workspace Test Suite** | **`161/161`** (`0` warnings) | All 10 crates compiled and passed under `RUSTFLAGS="-D warnings"` (`--test-threads=1`) |
+| **Gate 4C Adversarial Escape & Portability Matrix** | **`10/10`** scenarios passed | Symlink/TOCTOU 1000-iter race, Class 2 taint & `UNKNOWN` write refusal, upstream SSRF/3xx redirect/smuggling defense, `SO_PEERPIDFD` spoof rejection, concurrent `SlotStreamBarrier`, `K + 1` crash-window freeze, `SIGTERM` containment, long `SUN_LEN` scratch + isolated `guest-home`, and **2 distinct runtimes** through the exact same binary (`0` matches for `grep -rni "hermes" crates/*/src`) |
+| **Live Unmodified Agent Proof** | **`Exit 13`** containment, **`0` B** diff | Unmodified `hermes-agent v0.13.0` + live `https://api.deepseek.com` (`deepseek-flash`): `0` secret hits in stdout/stderr/events/blobs, `0` bytes modified in `lowerdir`, Rust & Python offline verifiers both **`Exit 0` (`VALID`)** |
+| **V1 Regression Preservation** | **`8/8`** stages preserved | `0`-byte diff on frozen V1 crates (`acdcr-jcs`, `acdcr-custody`, `acdcr-ref-agent`) and V1 conformance vectors (`72/72`) |
+
+---
+
+## V2 Architecture (`RFC-0010`)
 
 ```mermaid
 flowchart TB
-  CLI["acdcr CLI"]
-  Agent["Untrusted agent / read-only adapters"]
-  Sup["acdcr-supervisor<br/>cgroup v2, seccomp, CLONE_NEWNET"]
-  Broker["acdcr-broker<br/>out-of-band gateway"]
-  Det["acdcr-detector"]
-  Rec["acdcr-recovery-verifier"]
-  Cust["acdcr-custody"]
-  Ev["acdcr-evidence + acdcr-jcs"]
-  Ver["acdcr-verify"]
+  CLI["acdcr CLI (init / run --v2 / recover --v2 / status / verify)"]
+  Guest["Untrusted Slot (CLONE_NEWNET + CLONE_NEWNS + cgroup v2 + seccomp)<br/>Child A (agent) + Child B (loopback-to-UDS pipe, zero secrets)"]
+  Overlay["OverlayFS CoW (lowerdir RO + upperdir/workdir + isolated 0700 guest-home)<br/>openat2 RESOLVE_BENEATH + upperdir protected-path sanitizer"]
+  Broker["acdcr-broker (Host-Only Credential Vault + RFC 9112 Streaming LLM Proxy)<br/>SO_PEERPIDFD + SO_PEERCRED + SlotStreamBarrier + MCP/State/Shell broker"]
+  Det["acdcr-detector (detection_engine)<br/>Signed POLICY_DECISION_RECORDED (ALLOW/BLOCK/HOLD)"]
+  Sup["acdcr-supervisor (os_supervisor)<br/>7-probe self-test, in-slot execve, freeze, snapshot, teardown"]
+  Rec["acdcr-recovery-verifier (off-host enclave key)<br/>Acyclic K->K+1->K+2 commit attestation & TORN_DOWN->RECOVERED"]
+  Ver["Offline Verifiers<br/>Rust acdcr-verify + Clean-Room Python (105/105 parity)"]
 
   CLI --> Sup
   CLI --> Broker
   CLI --> Rec
-  CLI --> Ver
-  Agent --> Sup
-  Agent --> Broker
-  Broker --> Det
-  Cust --> Broker
-  Cust --> Sup
-  Cust --> Rec
-  Broker --> Ev
-  Det --> Ev
-  Rec --> Ev
-  Ev --> Ver
+  Guest --> Overlay
+  Guest -->|"bind-mounted /run/acdcr/broker.sock"| Broker
+  Broker -->|"separation of powers"| Det
+  Broker -->|"in-slot shell_exec"| Sup
+  Broker --> Ver
+  Det --> Ver
+  Sup --> Ver
+  Rec --> Ver
 ```
 
-**Canonical Project:** ACDCR — Agent Compromise Detection, Containment & Recovery  
-**Target Specification:** [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec) (`v0.1-draft` V1 Freeze: `ACDCR-SPEC-00`–`10`, `RFC-0001`–`0009`)  
-**Milestone Status:** **`8/8` Adversarial Validation & Security Hardening Stages `PASSED`** (`72/72` differential parity with [`acdcr-cleanroom-verifier-py`](https://github.com/0xMrBlueOps/acdcr-cleanroom-verifier-py), `0` compiler warnings under `RUSTFLAGS="-D warnings"`)  
-**License:** `Apache-2.0` (`LICENSE`)
+1. **Per-Slot `CLONE_NEWNS` OverlayFS CoW & `openat2` Containment (`SPEC-WRAP-001`, `SPEC-C2-001..002`):** Every confined slot mounts a private (`MS_REC | MS_PRIVATE`) OverlayFS over the workspace `lowerdir`, masks `lowerdir` and `host-run` inside the guest namespace, sets default guest `HOME` to an isolated `0700` per-slot `guest-home` outside `merged_dir` (preserving explicit `HOME` overrides), and performs all host-side workspace I/O through pinned directory fds via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`.
+2. **Acyclic `K -> K + 1 -> K + 2` `VERIFIED_COMMIT` vs. `ATOMIC_DISCARD` (`SPEC-C2-006`):** Clean exits stage the inspected `upperdir` at `seq = K` (refusing symlinks, special files, setuid/setgid bits, and default-deny protected paths such as `.git/`, `.github/workflows/`, `.vscode/tasks.json`, `.envrc`), obtain an independent `recovery_verifier` attestation at `seq = K + 1`, and promote atomically at `seq = K + 2` (verifying `actual_post_tree_sha256 == expected_post_tree_sha256`). Any crash between `K + 1` and `K + 2` resolves fail-closed to `FROZEN` on restart. Any violation triggers 6-step containment (`HELD -> FROZEN -> SNAPSHOTTED -> TORN_DOWN`) and `ATOMIC_DISCARD`, proving **0 bytes** modified in `lowerdir`.
+3. **Strict RFC 9112 Streaming LLM Proxy & Host-Only Credential Vault (`SPEC-WRAP-004`, `SPEC-STREAM-001..002`):** Guests receive only a CSPRNG 256-bit slot dummy bearer token. Real provider keys stay strictly in host memory (volatile-zeroized on drop), are injected only on reconstructed outbound TLS 1.2+ requests (OpenSSL 3, `max_redirects = 0`, connect-time SSRF IP filter blocking RFC 1918/loopback/IMDS/IPv4-mapped IPv6), and are never hashed into `events.jcs.ndjson` or `blobs/sha256/`. An RAII `SlotStreamBarrier` serializes actions behind durable `LLM_STREAM_COMPLETED` sealing.
+4. **Kernel `SO_PEERPIDFD` + `SO_PEERCRED` + `cgroup v2` Attribution (`SPEC-WRAP-003`):** The host broker binds inside a short `< 100`-byte `0700` runtime directory (`/run/as-<12hex>/b.sock`, avoiding Linux's 108-byte `SUN_LEN` limit) and verifies every connection against `SO_PEERPIDFD`, `SO_PEERCRED`, UID/GID, and `/proc/<pid>/cgroup` before parsing HTTP/1.1.
+5. **Six-Domain Ed25519 Separation of Powers:** `broker_gateway` cannot execute mutating MCP calls, persistent-state mutations, or in-slot `shell_exec` commands without a prior `detection_engine`-signed `POLICY_DECISION_RECORDED { decision: "ALLOW" }` bound to the exact `intent_seq` and `call_id`.
 
-> **Governing Principle:** *Code may lag the specification, but code must never lead or silently redefine it.*
+---
+
+## Single-Command V2 Quickstart (`acdcr init --v2 -> run --v2 -> recover --v2 -> verify`)
+
+Build the 3 CLI binaries (`acdcr`, `acdcr-verify`, `acdcr-recovery-verifier`) on Linux or WSL2:
+
+```bash
+export RUSTFLAGS="-D warnings"
+cargo build --bins
+```
+
+Wrap any OpenAI-compatible agent runtime using a zero-authority declarative profile from [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters) (zero agent-specific code in `acdcr`):
+
+```bash
+BIN=./target/debug
+
+# 1. Provision 5 host Ed25519 custody domains + separate off-host recovery enclave seed
+"$BIN/acdcr" init --v2 \
+  --state-dir /var/tmp/acdcr-state \
+  --enclave-dir /var/tmp/acdcr-enclave \
+  --agent-id demo-agent
+
+# 2. Wrap an untrusted agent inside OverlayFS + CLONE_NEWNET + cgroup v2 + seccomp
+#    (real API key stays strictly in host memory via --api-key-env; guest receives a dummy token)
+"$BIN/acdcr" run --v2 \
+  --profile hermes \
+  --profiles-dir /path/to/acdcr-adapters/profiles \
+  --state-dir /var/tmp/acdcr-state \
+  --policy ./policy.jcs.json \
+  --workspace ./target-repo \
+  --bundle-out /var/tmp/acdcr-bundle \
+  --upstream-url https://api.deepseek.com \
+  --api-key-env DEEPSEEK_API_KEY \
+  --uid 65534 --gid 65534 \
+  -- /path/to/agent-runtime [agent_args...]
+
+# 3. If contained (Exit 13, TORN_DOWN + ATOMIC_DISCARD), run separate-process verified recovery
+"$BIN/acdcr" recover --v2 \
+  --state-dir /var/tmp/acdcr-state \
+  --workspace ./target-repo \
+  --bundle /var/tmp/acdcr-bundle \
+  --bundle-out /var/tmp/acdcr-bundle-recovered \
+  --sealed-seed /var/tmp/acdcr-enclave/recovery_verifier.ed25519.seed \
+  --key-id key-recovery-01 \
+  --fresh-runtime-id fresh-runtime-01 \
+  --recovery-op-id rec-op-01 \
+  --new-lease-id new-lease-01
+
+# 4. Verify any produced bundle offline with BOTH independent verifiers (Exit 0 = VALID)
+"$BIN/acdcr-verify" \
+  --bundle /var/tmp/acdcr-bundle \
+  --trust-store /var/tmp/acdcr-bundle/trust_store.jcs.json \
+  --json
+
+python3 /path/to/acdcr-cleanroom-verifier-py/acdcr_verify_cleanroom.py \
+  --bundle /var/tmp/acdcr-bundle \
+  --trust-store /var/tmp/acdcr-bundle/trust_store.jcs.json \
+  --json
+```
+
+*(V1 `acdcr init` / `acdcr run` / `acdcr recover` / `acdcr verify` flags remain fully supported for `acdcr-spec/v0.1-draft` bundles.)*
 
 ---
 
@@ -46,79 +132,21 @@ This Rust workspace contains **10 crates** and **3 CLI binaries** (`acdcr`, `acd
 | Crate | Binary / Role | Normative Coverage |
 | :--- | :--- | :--- |
 | `crates/acdcr-jcs` | Iterative Restricted RFC 8785 JCS parser, validator, & canonicalizer (`128 KiB` stack-safe, strict resource bounds) | `ACDCR-SPEC-01` (`v0.1-draft+a2`), `RFC-0001`, `RFC-0002` |
-| `crates/acdcr-evidence` | Monotonic SHA-256 hash-chain records, domain-separated Ed25519 signatures, & external chain-head anchors | `ACDCR-SPEC-02` |
-| `crates/acdcr-verify` | **`acdcr-verify`** — Standalone zero-network offline verifier (`O_NOFOLLOW \| O_NONBLOCK`, `64 MiB` NDJSON cap) | `ACDCR-SPEC-03` (`v0.1-draft+a2`), `RFC-0001`, `RFC-0002` |
+| `crates/acdcr-evidence` | Dual-version (`v0.1-draft` + `v0.2-draft`) SHA-256 hash-chain records, domain-separated Ed25519 signatures, `ACDCR-TREE-V2\x00`, & external anchors | `ACDCR-SPEC-02`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12` (`RFC-0010`) |
+| `crates/acdcr-verify` | **`acdcr-verify`** — Standalone zero-network dual-version offline verifier (`O_NOFOLLOW \| O_NONBLOCK`, `64 MiB` NDJSON + `64/256 MiB` blob caps) | `ACDCR-SPEC-03` (`v0.1-draft+a2`), `ACDCR-SPEC-11..12` |
 | `crates/acdcr-custody` | Six-domain key custody loader, honest assurance tiers, monotonic signed registry + HWM anti-rollback, rotation & terminal revocation | `ACDCR-SPEC-04` (`v0.1-draft+a1`), `RFC-0005` |
-| `crates/acdcr-broker` | Typed Action Broker, task-scoped provenance/taint tracking, epoch/TTL run leases, & post-recovery ingress quarantine | `ACDCR-SPEC-05`, `ACDCR-SPEC-06` |
-| `crates/acdcr-detector` | Deterministic provenance→sink ruleset evaluator, tightening-only ML constraint, & Class 3 4-plane cross-plane reconciler | `ACDCR-SPEC-00`, `ACDCR-SPEC-10` (`RFC-0009`) |
-| `crates/acdcr-supervisor` | Fail-closed OS execution supervisor (`cgroup v2` freezer, `seccomp`, `CLONE_NEWNET`, orphan sweep, live `procfs` boundary snapshots) | `ACDCR-SPEC-05`, `ACDCR-SPEC-07`, `ACDCR-SPEC-08`, `ACDCR-SPEC-10` |
-| `crates/acdcr-recovery-verifier` | **`acdcr-recovery-verifier`** — Durable containment controller (`INIT→RUNNING→HELD→FROZEN→SNAPSHOTTED→TORN_DOWN→RECOVERED`) & independent recovery verifier refusal matrix | `ACDCR-SPEC-05`, `ACDCR-SPEC-06` (`RFC-0003`, `RFC-0004`) |
+| `crates/acdcr-broker` | Typed Action Broker, RFC 9112 HTTP/1.1 parser, streaming LLM proxy + host-only credential vault, `SO_PEERPIDFD` peer guard, nested MCP JSON-RPC unwrapper, & persistent taint ledger | `ACDCR-SPEC-05`, `ACDCR-SPEC-06`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12` |
+| `crates/acdcr-detector` | Deterministic provenance→sink ruleset evaluator, V2 `detection_engine` action gater (`ALLOW`/`BLOCK`/`HOLD`), tightening-only ML constraint, & Class 3 4-plane reconciler | `ACDCR-SPEC-00`, `ACDCR-SPEC-10`, `ACDCR-SPEC-11` (`RFC-0009`, `RFC-0010`) |
+| `crates/acdcr-supervisor` | Fail-closed OS execution supervisor (`cgroup v2` freezer, `seccomp`, `CLONE_NEWNET`, `CLONE_NEWNS` OverlayFS CoW, `openat2`, `upperdir` commit sanitizer, in-slot `execve`, 7-probe V2 self-test) | `ACDCR-SPEC-05`, `ACDCR-SPEC-07..12` |
+| `crates/acdcr-recovery-verifier` | **`acdcr-recovery-verifier`** — Durable containment controller (`INIT→RUNNING→HELD→FROZEN→SNAPSHOTTED→TORN_DOWN→RECOVERED`), `K + 1` workspace commit attestation, crash-window enforcement, & refusal matrix | `ACDCR-SPEC-05`, `ACDCR-SPEC-06`, `ACDCR-SPEC-12` (`RFC-0003`, `RFC-0004`, `RFC-0010`) |
 | `crates/acdcr-ref-agent` | Runtime 1 zero-adapter Rust reference agent harness | Class 1 baseline & 3-way equivalence (`ACDCR-SPEC-09`) |
-| `crates/acdcr-cli` | **`acdcr`** — Fail-closed single-node CLI orchestrator (`init`, `run`, `recover`, `verify`), out-of-band UDS gateway, & stateful IAM target store | `ACDCR-SPEC-07`–`10` (`RFC-0006`–`0009`) |
+| `crates/acdcr-cli` | **`acdcr`** — Single-command V1/V2 CLI orchestrator (`init`, `run`, `status`, `recover`, `verify`), declarative `--profile` loader, short UDS allocation, isolated `guest-home`, & `SIGINT`/`SIGTERM` containment trap | `ACDCR-SPEC-07..12` (`RFC-0006`–`0010`) |
 
 ---
 
-## Quickstart Walkthrough (`acdcr init → run → recover → verify`)
+## Running Tests
 
-Build the binaries on Linux (or WSL2 local test runner) with zero warnings:
-
-```bash
-export CARGO_TARGET_DIR=/var/tmp/acdcr-target
-export RUSTFLAGS="-D warnings"
-cargo build --bins
-```
-
-Run an end-to-end confined Class 1 containment, separate-process recovery, and offline verification cycle:
-
-```bash
-BIN=/var/tmp/acdcr-target/debug
-RUN_DIR=/var/tmp/acdcr-demo-run
-
-# 1. Initialize run workspace, clean pre-taint baseline, and stateful IAM target store
-"$BIN/acdcr" init --run-dir "$RUN_DIR"
-
-# 2. Launch an untrusted agent inside a supervisor-owned cgroup v2, CLONE_NEWNET, and seccomp
-#    (add --class1-strict-sequence for full HELD->FROZEN->SNAPSHOTTED->TORN_DOWN timing/sysfs checks,
-#     or --class3-reconcile for 4-plane telemetry tampering reconciliation)
-"$BIN/acdcr" run \
-  --run-dir "$RUN_DIR" \
-  --run-id run-demo-01 \
-  --bundle-id bundle-demo-01 \
-  --scope-id scope-demo-01 \
-  --lease-id lease-demo-01 \
-  --parent-cgroup /sys/fs/cgroup/acdcr_demo_parent \
-  --class1-strict-sequence \
-  -- <agent_cmd> [agent_args...]
-
-# 3. Authorize recovery out-of-band via separate-process acdcr-recovery-verifier
-"$BIN/acdcr" recover \
-  --run-dir "$RUN_DIR" \
-  --sealed-seed /var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier.ed25519.seed \
-  --key-id key-recovery-sealed-01 \
-  --fresh-runtime-id fresh-demo-01 \
-  --recovery-op-id rec-op-demo-01 \
-  --new-lease-id new-lease-demo-01 \
-  --recovery-verifier-bin "$BIN/acdcr-recovery-verifier" \
-  --parent-cgroup /sys/fs/cgroup/acdcr_demo_recover
-
-# 4. Verify the final bundle offline (delegates verbatim to frozen acdcr-verify)
-"$BIN/acdcr" verify \
-  --bundle "$RUN_DIR/bundle-out" \
-  --trust-store "$RUN_DIR/bundle-out/trust_store.jcs.json" \
-  --json
-
-# Independent clean-room Python differential check (zero network)
-python3 ../acdcr-cleanroom-verifier-py/acdcr_verify_cleanroom.py \
-  --bundle "$RUN_DIR/bundle-out" \
-  --trust-store "$RUN_DIR/bundle-out/trust_store.jcs.json" \
-  --json
-```
-
----
-
-## How to Run Tests
-
-Use a current stable Rust toolchain on Linux. A fresh non-root clone can build and run the portable checks:
+Portable non-root checks on Linux:
 
 ```bash
 export RUSTFLAGS="-D warnings"
@@ -131,34 +159,26 @@ cargo test -p acdcr-cli --lib
 cargo test -p acdcr-custody --test stage4_challenger_probes
 ```
 
-`cargo test --workspace` is the full suite. It expects a privileged Linux host: root/`sudo`, writable cgroup v2 under `/sys/fs/cgroup`, custody at `/var/lib/acdcr/custody`, the recovery seed at `/var/lib/acdcr-offhost-enclave/recovery-verifier/recovery_verifier.ed25519.seed`, agent uid/gid `988`/`983`, pinned Node at `/var/tmp/acdcr-runtime3-node/bin/node`, a Python venv at `/var/tmp/acdcr-runtime2-venv`, and sibling checkouts next to this repository (`../acdcr-spec`, `../acdcr-adapters`, `../acdcr-cleanroom-verifier-py`). Some Stage 4 checks also expect `/var/tmp/acdcr-target/release/acdcr-verify`.
+Full privileged workspace suite (`161` tests across all 10 crates, requiring Linux/WSL2 root/`sudo`, `cgroup v2`, OverlayFS-capable native scratch filesystem, and sibling checkouts of [`acdcr-spec`](https://github.com/0xMrBlueOps/acdcr-spec), [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters), and [`acdcr-cleanroom-verifier-py`](https://github.com/0xMrBlueOps/acdcr-cleanroom-verifier-py)):
+
+```bash
+export RUSTFLAGS="-D warnings"
+cargo test --workspace -- --test-threads=1
+```
 
 ---
 
-## Honest V1 Trust Model & Operational Boundaries
+## Honest Trust Model & V2.1+ Roadmap
 
-1. **Key Custody Assurance Tier (`LOCAL_POSIX_UID_ISOLATED`):** V1 local deployments enforce 6-domain POSIX UID/GID isolation (`0700` parent directories, `0600` seed files, `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, weak-key rejection, and `recovery_verifier` stored outside `/var/lib/acdcr/`), verified via a `36/36` Linux multi-UID kernel permission matrix. Local `.seed` files honestly declare `hardware_backed: false` and `genuinely_off_host: false`; claiming `HARDWARE_TPM_HSM_SEALED` or `REMOTE_OFF_HOST_SIGNER` on local seeds fails closed (`ACDCR-SPEC-04 v0.1-draft+a1`).
-2. **Linux Container Substrate & Baseline OS Enforcement:** Linux containers are the V1 production target substrate; WSL2 is used as the local development and adversarial testing runner. Baseline Class 3 supervision relies solely on `cgroup v2` freezer, `seccomp` deny-by-default escape filtering, `PR_SET_NO_NEW_PRIVS`, and `CLONE_NEWNET` (`lo`-only, `0` external routes). Optional eBPF tracing is never required for baseline enforcement or deterministic test parity.
-3. **Offline Deterministic Gateway & Wire Contract:** The `acdcr` orchestrator binds a host-namespace `AF_UNIX` socket (`<run_dir>/broker-gateway.sock`) bridged into the agent's `CLONE_NEWNET` via an in-namespace `127.0.0.1:<port>` loopback forwarder. V1 HTTP/1.1 requests must be non-chunked (explicit `Content-Length`, `Connection: close`); `/mcp/tools/call` uses a flat Restricted-JCS JSON object (`lease_id`, `tool_name`); `/telemetry/adapter` is `POST`-only, bounded to `<= 65,536 B`, strips forged directive keys, and caps retained observations at `<= 1,024` records.
-4. **Buffered NDJSON Verification Ceiling:** Both offline verifiers enforce `MAX_ENCODED_DOC_BYTES = 1 MiB` per JSON document/line, `MAX_NDJSON_STREAM_BYTES = 64 MiB`, and `MAX_NDJSON_RECORDS = 65,536` within a `512 MiB` memory ceiling (`RFC-0002`).
-5. **Untrusted Read-Only Adapters:** Separately packaged adapters in [`acdcr-adapters`](https://github.com/0xMrBlueOps/acdcr-adapters) have zero enforcement authority. Disabling or `SIGKILL`ing an adapter/sidecar mid-attack produces identical broker decisions, containment transitions, and dual offline verifier verdicts.
-
----
-
-## V1 Scope vs. V2 Roadmap
-
-| Dimension | V1 Freeze Scope (`v0.1.0-v1-freeze`, Verified `8/8` Stages) | V2 Roadmap (Explicitly Deferred Out of V1) |
-| :--- | :--- | :--- |
-| **Threat Classes** | **Class 1** (in-runtime hijacking / tainted provenance→sink) & **Class 3** (runtime/adapter telemetry tampering & cross-plane reconciliation) | **Class 2** (long-horizon cross-session memory/state poisoning) & **Class 4** (multi-agent / delegated cross-trust-domain collusion) |
-| **LLM & MCP Gateway Transport** | Offline deterministic seed gateway (`Content-Length` HTTP/1.1, flat `/mcp/tools/call` Restricted-JCS schema, `CLONE_NEWNET` loopback-to-UDS bridge) | **Live upstream LLM & MCP streaming proxy** (chunked HTTP, SSE, WebSockets, and full nested JSON-RPC MCP transport for external production harnesses such as Hermes) |
-| **Evidence Encoding & Integrity** | Restricted RFC 8785 JCS + linear SHA-256 NDJSON hash chain + domain-separated Ed25519 signatures + external chain-head anchor | **Binary Protobuf / Merkle-tree** evidence framing & inclusion proofs for high-throughput workloads |
-| **Key Custody & Sealing** | `LOCAL_POSIX_UID_ISOLATED` (`hardware_backed: false`, `genuinely_off_host: false`), signed monotonic registry + HWM anti-rollback, multi-epoch rotation, terminal revocation | **COSE / TPM 2.0 / HSM & remote off-host enclave hardware sealing** (`HARDWARE_TPM_HSM_SEALED` and `REMOTE_OFF_HOST_SIGNER` with verifiable hardware attestation) |
-| **NDJSON Stream Processing** | Bounded `64 MiB` / `65,536`-record buffered ingestion with `O_NOFOLLOW \| O_NONBLOCK` regular-file enforcement (`512 MiB` RSS cap) | **Single-pass `O(1)`-memory incremental NDJSON streaming** verifier for multi-gigabyte long-lived logs |
-| **Validated Runtimes** | 3 runtimes with `0` core divergences: Rust `acdcr-ref-agent`, Python `openai-agents==0.0.19`, Node.js `v22.22.2` / TypeScript HTTP-native | Additional live production agent frameworks behind the V2 streaming proxy |
+- **Key Custody (`LOCAL_POSIX_UID_ISOLATED`):** Local `.seed` files enforce 6-domain POSIX UID/GID isolation (`0700` dirs, `0600`/`0400` seeds, `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, weak-key rejection, off-path `recovery_verifier`) and explicitly declare `hardware_backed: false` and `genuinely_off_host: false`. Claiming `HARDWARE_TPM_HSM_SEALED` or `REMOTE_OFF_HOST_SIGNER` on local seed files fails closed (`ACDCR-SPEC-04 v0.1-draft+a1`).
+- **Linux Target Substrate:** Linux containers/hosts with `cgroup v2`, `seccomp`, `CLONE_NEWNET`, `CLONE_NEWNS`, `openat2`, and native POSIX OverlayFS are the target substrate; WSL2 is used as the local development and adversarial verification runner.
+- **Explicitly Deferred to V2.1+:**
+  - **Class 4 Multi-Agent / Delegated Collusion (`RFC-0011`):** Multi-slot coordination (envelope fields `session_id`, `slot_id`, and `agent_id` are already forward-compatible in `v0.2-draft`).
+  - **Hardware Sealing:** TPM 2.0 / HSM / remote enclave signers (`HARDWARE_TPM_HSM_SEALED`, `REMOTE_OFF_HOST_SIGNER`).
+  - **Incremental `O(1)` NDJSON Streaming Verifier:** For multi-gigabyte logs exceeding the current `64 MiB` NDJSON / `256 MiB` aggregate blob buffered ceilings.
 
 ---
 
-## Governance & Validation Evidence
+## Governance & Policies
 
-- Governance: [`LICENSE`](LICENSE) | [`GOVERNANCE.md`](GOVERNANCE.md) | [`SECURITY.md`](SECURITY.md) | [`TRADEMARK.md`](TRADEMARK.md) | [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- Milestone Evidence & Reports: private/local `adversarial-validation-evidence/MILESTONE_STATUS.md` (`Stages 1–8` all `PASSED`; not published in this repository)
+[`LICENSE`](LICENSE) | [`GOVERNANCE.md`](GOVERNANCE.md) | [`SECURITY.md`](SECURITY.md) | [`TRADEMARK.md`](TRADEMARK.md) | [`CONTRIBUTING.md`](CONTRIBUTING.md)
