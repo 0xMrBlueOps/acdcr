@@ -1369,7 +1369,14 @@ pub fn verify_bundle_inputs_with_blobs(
                 req_nullable_nonempty_str(&pm, "declared_sink_type", &pctx)?;
                 let write_class = req_enum(&pm, "write_class", WRITE_CLASSES, &pctx)?.to_string();
                 req_bool(&pm, "taint_active", &pctx)?;
-                req_nullable_nonneg_int(&pm, "originating_llm_seq", &pctx)?;
+                let orig_seq = req_nullable_nonneg_int(&pm, "originating_llm_seq", &pctx)?;
+                if let Some(os) = orig_seq {
+                    if os >= idx as i64 {
+                        return Err(schema_err(format!(
+                            "{pctx}.originating_llm_seq ({os}) must satisfy 0 <= originating_llm_seq < {idx}"
+                        )));
+                    }
+                }
                 meta = EventMeta::McpCallIntent {
                     call_id,
                     write_class,

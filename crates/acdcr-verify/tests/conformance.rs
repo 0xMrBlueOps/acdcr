@@ -578,3 +578,143 @@ fn rejects_aggregate_blobs_over_256mib_sparse_with_exit_10() {
     );
     parse_wire_canonical_doc(&out.stdout).expect("canonical --json error");
 }
+
+#[cfg(unix)]
+#[test]
+fn differential_parity_rejects_orig_seq_ge_idx_and_trailing_newline_hex_strings() {
+    use acdcr_jcs::{to_canonical_bytes, JcsValue};
+
+    let rust_bin = env!("CARGO_BIN_EXE_acdcr-verify");
+    let py_verifier = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../acdcr-cleanroom-verifier-py/acdcr_verify_cleanroom.py")
+        .canonicalize()
+        .expect("cleanroom python verifier exists");
+
+    let run_both = |bundle: &Path, label: &str| {
+        let ts = bundle.join("trust_store.jcs.json");
+        let r = Command::new(rust_bin)
+            .args([
+                "--bundle",
+                bundle.to_str().unwrap(),
+                "--trust-store",
+                ts.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run rust acdcr-verify");
+        let p = Command::new("python3")
+            .args([
+                py_verifier.to_str().unwrap(),
+                "--bundle",
+                bundle.to_str().unwrap(),
+                "--trust-store",
+                ts.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run python acdcr_verify_cleanroom.py");
+        assert_eq!(
+            r.status.code(),
+            Some(11),
+            "[{label}] Rust expected Exit 11, got {:?}; stdout={}",
+            r.status.code(),
+            String::from_utf8_lossy(&r.stdout)
+        );
+        assert_eq!(
+            p.status.code(),
+            Some(11),
+            "[{label}] Python expected Exit 11, got {:?}; stdout={} stderr={}",
+            p.status.code(),
+            String::from_utf8_lossy(&p.stdout),
+            String::from_utf8_lossy(&p.stderr)
+        );
+    };
+
+    // Case 1: MCP_CALL_INTENT_RECORDED with originating_llm_seq == idx (and > idx)
+    for (tag, delta) in [("orig-eq-idx", 0i64), ("orig-gt-idx", 3i64)] {
+        let bundle = clone_v2_pos02_for_blob_test(tag);
+        let raw_ev = fs::read(bundle.join("events.jcs.ndjson")).unwrap();
+        let mut out_ndjson = Vec::new();
+        let mut mutated = false;
+        for (idx, line) in raw_ev.split(|&b| b == b'\n').filter(|l| !l.is_empty()).enumerate() {
+            let mut doc = parse_wire_canonical_doc(line).unwrap();
+            if let JcsValue::Object(ref mut fields) = doc {
+                let is_mcp_intent = fields
+                    .iter()
+                    .any(|(k, v)| k == "event_type" && v.as_str() == Some("MCP_CALL_INTENT_RECORDED"));
+                if is_mcp_intent && !mutated {
+                    if let Some((_, JcsValue::Object(ref mut payload))) =
+                        fields.iter_mut().find(|(k, _)| k == "payload")
+                    {
+                        if let Some((_, val)) =
+                            payload.iter_mut().find(|(k, _)| k == "originating_llm_seq")
+                        {
+                            *val = JcsValue::Integer(idx as i64 + delta);
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+            out_ndjson.extend_from_slice(&to_canonical_bytes(&doc).unwrap());
+            out_ndjson.push(b'\n');
+        }
+        assert!(mutated, "expected MCP_CALL_INTENT_RECORDED in pos-v2-02");
+        fs::write(bundle.join("events.jcs.ndjson"), out_ndjson).unwrap();
+        run_both(&bundle, tag);
+        let _ = fs::remove_dir_all(&bundle);
+    }
+
+    // Case 2: Trailing-newline hex string in trust_store.public_key_hex
+    {
+        let bundle = clone_v2_pos02_for_blob_test("nl-pubkey");
+        let ts_raw = fs::read(bundle.join("trust_store.jcs.json")).unwrap();
+        let mut ts_doc = parse_wire_canonical_doc(&ts_raw).unwrap();
+        if let JcsValue::Object(ref mut fields) = ts_doc {
+            if let Some((_, JcsValue::Array(ref mut keys))) =
+                fields.iter_mut().find(|(k, _)| k == "keys")
+            {
+                if let Some(JcsValue::Object(ref mut kobj)) = keys.first_mut() {
+                    if let Some((_, JcsValue::String(ref mut pk))) =
+                        kobj.iter_mut().find(|(k, _)| k == "public_key_hex")
+                    {
+                        pk.push('\n');
+                    }
+                }
+            }
+        }
+        fs::write(
+            bundle.join("trust_store.jcs.json"),
+            to_canonical_bytes(&ts_doc).unwrap(),
+        )
+        .unwrap();
+        run_both(&bundle, "trailing-newline-public_key_hex");
+        let _ = fs::remove_dir_all(&bundle);
+    }
+
+    // Case 3: Trailing-newline hex string in event signature (128 hex chars + "\n")
+    {
+        let bundle = clone_v2_pos02_for_blob_test("nl-sig");
+        let raw_ev = fs::read(bundle.join("events.jcs.ndjson")).unwrap();
+        let mut out_ndjson = Vec::new();
+        let mut mutated = false;
+        for line in raw_ev.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let mut doc = parse_wire_canonical_doc(line).unwrap();
+            if !mutated {
+                if let JcsValue::Object(ref mut fields) = doc {
+                    if let Some((_, JcsValue::String(ref mut sig))) =
+                        fields.iter_mut().find(|(k, _)| k == "signature")
+                    {
+                        sig.push('\n');
+                        mutated = true;
+                    }
+                }
+            }
+            out_ndjson.extend_from_slice(&to_canonical_bytes(&doc).unwrap());
+            out_ndjson.push(b'\n');
+        }
+        assert!(mutated);
+        fs::write(bundle.join("events.jcs.ndjson"), out_ndjson).unwrap();
+        run_both(&bundle, "trailing-newline-signature");
+        let _ = fs::remove_dir_all(&bundle);
+    }
+}

@@ -21,7 +21,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use acdcr_recovery_verifier::{
     acquire_exclusive_registry_lock, append_recovery_op_durable, atomic_write_file,
     attest_v2_recovered_bundle, attest_verified_bundle, attest_verified_bundle_with_registry,
-    attest_workspace_commit_v2, authorize_recovery_bundle,
+    attest_workspace_commit_v2_with_registry, authorize_recovery_bundle,
     authorize_recovery_bundle_with_registry, authorize_v2_recovery_bundle,
     check_regular_file_existence, load_sealed_recovery_signer, read_bounded_regular_file_strict,
     validate_non_symlink_dir, ContentAddressedBaselineStore,
@@ -36,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn usage_exit(msg: &str) -> ! {
     eprintln!("CLI_USAGE_ERROR: {msg}");
     eprintln!(
-        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]"
+        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-workspace-commit --bundle <dir> --sealed-seed <path> --key-id <id> --scope-id <id> --commit-policy-jcs <path> --custody-registry <path> --custody-authority-pubkey <64-hex> --out <path> [--trust-store <path>] [--custody-authority-key-id <id>] [--custody-hwm <path>] [--containment-epoch <i64>] [--now-unix-ms <i64>] [--protected-paths-jcs <path>] [--allow-protected-paths-jcs <path>]"
     );
     process::exit(2);
 }
@@ -96,14 +96,25 @@ fn parse_and_verify_custody_cli(
     flags: &HashMap<String, String>,
     default_hwm_path: Option<PathBuf>,
 ) -> Option<CustodyCliConfig> {
+    parse_and_verify_custody_cli_inner(flags, default_hwm_path, false)
+}
+
+fn parse_and_verify_custody_cli_inner(
+    flags: &HashMap<String, String>,
+    default_hwm_path: Option<PathBuf>,
+    allow_standalone_now_ms: bool,
+) -> Option<CustodyCliConfig> {
     let has_registry = flags.contains_key("--custody-registry");
     if !has_registry {
-        for orphan in [
+        let mut orphans: Vec<&str> = vec![
             "--custody-authority-pubkey",
             "--custody-authority-key-id",
             "--custody-hwm",
-            "--now-unix-ms",
-        ] {
+        ];
+        if !allow_standalone_now_ms {
+            orphans.push("--now-unix-ms");
+        }
+        for orphan in orphans {
             if flags.contains_key(orphan) {
                 usage_exit(&format!(
                     "orphan flag '{orphan}' requires '--custody-registry <path>'"
@@ -487,6 +498,14 @@ fn main() {
                     "--out",
                     "--trust-store",
                     "--now-unix-ms",
+                    "--commit-policy-jcs",
+                    "--protected-paths-jcs",
+                    "--allow-protected-paths-jcs",
+                    "--custody-registry",
+                    "--custody-authority-pubkey",
+                    "--custody-authority-key-id",
+                    "--custody-hwm",
+                    "--containment-epoch",
                 ],
             );
             let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
@@ -494,26 +513,45 @@ fn main() {
             let key_id = req_flag(&flags, "--key-id");
             let scope_id = req_flag(&flags, "--scope-id");
             let out_path = PathBuf::from(req_flag(&flags, "--out"));
+            let commit_policy_path = PathBuf::from(req_flag(&flags, "--commit-policy-jcs"));
+            let _ = req_flag(&flags, "--custody-registry");
+            let _ = req_flag(&flags, "--custody-authority-pubkey");
             let trust_store_path = flags
                 .get("--trust-store")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
-            let attested_at_unix_ms = match flags.get("--now-unix-ms") {
+            let containment_epoch = match flags.get("--containment-epoch") {
                 Some(raw) => {
-                    let ts: i64 = raw.parse().unwrap_or_else(|_| {
-                        usage_exit(&format!("invalid '--now-unix-ms' integer '{raw}'"))
+                    let ep: i64 = raw.parse().unwrap_or_else(|_| {
+                        usage_exit(&format!("invalid '--containment-epoch' integer '{raw}'"))
                     });
-                    if !(0..=MAX_SAFE_INT).contains(&ts) {
+                    if !(1..=MAX_SAFE_INT).contains(&ep) {
                         usage_exit(&format!(
-                            "'--now-unix-ms' ({ts}) out of range [0, {MAX_SAFE_INT}]"
+                            "'--containment-epoch' ({ep}) out of range [1, {MAX_SAFE_INT}]"
                         ));
                     }
-                    ts
+                    ep
                 }
-                None => wall_unix_ms(),
+                None => 1,
             };
+            let out_parent = match out_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let default_hwm_path = out_parent.join("custody_registry_hwm.jcs.json");
+            let custody_cfg = parse_and_verify_custody_cli_inner(
+                &flags,
+                Some(default_hwm_path),
+                true,
+            )
+            .unwrap_or_else(|| {
+                usage_exit(
+                    "'--custody-registry' and '--custody-authority-pubkey' are required for '--attest-workspace-commit'",
+                )
+            });
+            let attested_at_unix_ms = custody_cfg.now_unix_ms;
 
-            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            let signer = load_verifier_signer(&key_id, &seed_path, true);
             validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("BUNDLE_DIR_ERR: {e}");
                 process::exit(2);
@@ -619,7 +657,45 @@ fn main() {
                 }
             }
 
-            let res = attest_workspace_commit_v2(
+            let cp_bytes = read_input_strict(
+                &commit_policy_path,
+                MAX_ENCODED_DOC_BYTES,
+                "--commit-policy-jcs",
+            );
+            let mut commit_policy = WorkspaceCommitPolicy::from_canonical_jcs_bytes(&cp_bytes)
+                .unwrap_or_else(|e| {
+                    eprintln!("COMMIT_POLICY_JCS_ERR: {e}");
+                    process::exit(11);
+                });
+            let parse_str_array_jcs_file = |flag_name: &str| -> Option<Vec<String>> {
+                let p_str = flags.get(flag_name)?;
+                let bytes = read_input_strict(Path::new(p_str), MAX_ENCODED_DOC_BYTES, flag_name);
+                let doc = acdcr_jcs::parse_wire_canonical_doc(&bytes).unwrap_or_else(|e| {
+                    eprintln!("POLICY_JCS_ERR ({flag_name}): {e}");
+                    process::exit(10);
+                });
+                let arr = doc.as_array().unwrap_or_else(|| {
+                    eprintln!("POLICY_JCS_ERR ({flag_name}): expected JSON array of strings");
+                    process::exit(11);
+                });
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item.as_str().unwrap_or_else(|| {
+                        eprintln!("POLICY_JCS_ERR ({flag_name}): array item must be string");
+                        process::exit(11);
+                    });
+                    out.push(s.to_string());
+                }
+                Some(out)
+            };
+            if let Some(prot) = parse_str_array_jcs_file("--protected-paths-jcs") {
+                commit_policy.protected_workspace_paths = prot;
+            }
+            if let Some(allow) = parse_str_array_jcs_file("--allow-protected-paths-jcs") {
+                commit_policy.allow_protected_paths = allow;
+            }
+
+            let res = attest_workspace_commit_v2_with_registry(
                 &signer,
                 &trust_store_bytes,
                 &manifest_bytes,
@@ -627,8 +703,11 @@ fn main() {
                 &chain_head_bytes,
                 &observed_blobs,
                 &scope_id,
-                &WorkspaceCommitPolicy::default(),
+                &commit_policy,
                 attested_at_unix_ms,
+                &custody_cfg.registry,
+                containment_epoch,
+                custody_cfg.now_unix_ms,
             )
             .unwrap_or_else(|rej| {
                 eprintln!("{rej}");

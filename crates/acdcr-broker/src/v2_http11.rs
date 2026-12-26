@@ -225,16 +225,45 @@ fn read_more_chunk<R: Read>(
 }
 
 /// Decodes a strict RFC 9112 `Transfer-Encoding: chunked` body rejecting chunk extensions (`;`),
-/// bare CR/LF, trailing headers, and payloads exceeding `max_body_bytes`.
+/// bare CR/LF, trailing headers, and payloads exceeding `max_body_bytes` or `max_raw_wire_bytes`.
+/// Compacts `buf` per chunk (`buf.drain(..cursor); cursor = 0`) so memory stays bounded.
 fn decode_strict_chunked_body<R: Read>(
     stream: &mut R,
     buf: &mut Vec<u8>,
     mut cursor: usize,
     max_body_bytes: usize,
+    max_raw_wire_bytes: usize,
+    raw_wire_bytes: &mut usize,
     deadline: Instant,
 ) -> Result<(Vec<u8>, usize), Http11ParseError> {
     let mut decoded = Vec::new();
+    let read_capped = |stream: &mut R,
+                       buf: &mut Vec<u8>,
+                       max_add: usize,
+                       raw_wire_bytes: &mut usize|
+     -> Result<usize, Http11ParseError> {
+        let remaining_wire = max_raw_wire_bytes.saturating_sub(*raw_wire_bytes);
+        if remaining_wire == 0 {
+            return Err(Http11ParseError::PayloadTooLarge(format!(
+                "HTTP request total raw wire bytes exceeded limit of {max_raw_wire_bytes} bytes"
+            )));
+        }
+        let n = read_more_chunk(stream, buf, max_add.min(remaining_wire), deadline)?;
+        *raw_wire_bytes = raw_wire_bytes.saturating_add(n);
+        if *raw_wire_bytes > max_raw_wire_bytes {
+            return Err(Http11ParseError::PayloadTooLarge(format!(
+                "HTTP request total raw wire bytes exceeded limit of {max_raw_wire_bytes} bytes"
+            )));
+        }
+        Ok(n)
+    };
+
     loop {
+        // Compact consumed prefix per chunk so `buf` stays bounded even across many small chunks
+        if cursor > 0 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
         // Read chunk-size line terminated strictly by \r\n (bounded to 64 bytes)
         let line_end = loop {
             let mut found = None;
@@ -267,7 +296,7 @@ fn decode_strict_chunked_body<R: Read>(
                     "chunk size line exceeds 64 bytes".to_string(),
                 ));
             }
-            if read_more_chunk(stream, buf, 4096, deadline)? == 0 {
+            if read_capped(stream, buf, 4096, raw_wire_bytes)? == 0 {
                 return Err(Http11ParseError::BadRequest(
                     "truncated chunked request body".to_string(),
                 ));
@@ -301,7 +330,8 @@ fn decode_strict_chunked_body<R: Read>(
         if chunk_len == 0 {
             // Require immediate empty trailer block `\r\n` (no trailer headers permitted)
             while buf.len() - cursor < 2 {
-                if read_more_chunk(stream, buf, 64, deadline)? == 0 {
+                let rem = 2 - (buf.len() - cursor);
+                if read_capped(stream, buf, rem, raw_wire_bytes)? == 0 {
                     return Err(Http11ParseError::BadRequest(
                         "truncated final chunk terminator".to_string(),
                     ));
@@ -313,7 +343,8 @@ fn decode_strict_chunked_body<R: Read>(
                 ));
             }
             cursor += 2;
-            return Ok((decoded, cursor));
+            buf.drain(..cursor);
+            return Ok((decoded, 0));
         }
 
         if decoded.len().saturating_add(chunk_len) > max_body_bytes {
@@ -328,7 +359,7 @@ fn decode_strict_chunked_body<R: Read>(
             .ok_or_else(|| Http11ParseError::PayloadTooLarge("chunk offset overflow".to_string()))?;
         while buf.len() < needed_end {
             let rem = needed_end - buf.len();
-            if read_more_chunk(stream, buf, rem.max(4096), deadline)? == 0 {
+            if read_capped(stream, buf, rem.min(4096), raw_wire_bytes)? == 0 {
                 return Err(Http11ParseError::BadRequest(
                     "truncated chunk data before CRLF".to_string(),
                 ));
@@ -538,8 +569,25 @@ pub fn read_strict_rfc9112_request<R: Read>(
         }
     });
 
+    let max_raw_wire_bytes = HTTP_MAX_HEADER_BYTES
+        .saturating_add(max_body_bytes.saturating_mul(2).max(65_536));
+    let mut raw_wire_bytes = buf.len();
+    if raw_wire_bytes > max_raw_wire_bytes {
+        return Err(Http11ParseError::PayloadTooLarge(format!(
+            "HTTP request total raw wire bytes exceeded limit of {max_raw_wire_bytes} bytes"
+        )));
+    }
+
     let (body, consumed_end) = if transfer_encoding_chunked {
-        decode_strict_chunked_body(stream, &mut buf, header_end, max_body_bytes, deadline)?
+        decode_strict_chunked_body(
+            stream,
+            &mut buf,
+            header_end,
+            max_body_bytes,
+            max_raw_wire_bytes,
+            &mut raw_wire_bytes,
+            deadline,
+        )?
     } else {
         let cl = content_length.unwrap_or(0);
         if cl > max_body_bytes {
@@ -642,5 +690,67 @@ mod tests {
                 "case '{label}' MUST fail with 400 BadRequest, got: {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn chunked_decoder_compacts_buffer_enforces_wire_cap_and_does_not_overread() {
+        // Custom reader feeding 128 bytes at a time and recording max read request size
+        struct RecordingReader {
+            data: Vec<u8>,
+            pos: usize,
+            max_requested: usize,
+        }
+        impl Read for RecordingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.max_requested = self.max_requested.max(buf.len());
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = buf.len().min(64).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        // 1. Many chunks decode cleanly with bounded buffer compaction and never request > 4096 bytes
+        let mut wire = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut expected_body = Vec::new();
+        for _ in 0..250 {
+            wire.extend_from_slice(b"10\r\n0123456789abcdef\r\n");
+            expected_body.extend_from_slice(b"0123456789abcdef");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let mut rr = RecordingReader {
+            data: wire,
+            pos: 0,
+            max_requested: 0,
+        };
+        let req = read_strict_rfc9112_request(&mut rr, None, Some(8192)).unwrap();
+        assert_eq!(req.body, expected_body);
+        assert!(rr.max_requested <= 4096);
+
+        // 2. Chunked pipelined trailing bytes after 0\r\n\r\n are STILL rejected after compaction
+        let piped = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nGET /evil HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let mut c_pipe = Cursor::new(piped.as_slice());
+        assert!(matches!(
+            read_strict_rfc9112_request(&mut c_pipe, None, Some(1024)),
+            Err(Http11ParseError::BadRequest(m)) if m.contains("PIPELINING")
+        ));
+
+        // 3. Pathological 1-byte-chunk framing flood exceeding max_raw_wire_bytes fails closed (413)
+        // With max_body_override = 100_000, max_raw_wire_bytes = 16384 + 200_000 = 216_384.
+        // 40_000 1-byte chunks = 40_000 decoded bytes (< 100_000) but 240_000 raw wire bytes (> 216_384)!
+        let mut flood = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..40_000 {
+            flood.extend_from_slice(b"1\r\nx\r\n");
+        }
+        flood.extend_from_slice(b"0\r\n\r\n");
+        let mut c_flood = Cursor::new(flood.as_slice());
+        let flood_err = read_strict_rfc9112_request(&mut c_flood, None, Some(100_000)).unwrap_err();
+        assert!(
+            matches!(flood_err, Http11ParseError::PayloadTooLarge(ref m) if m.contains("raw wire bytes")),
+            "expected PayloadTooLarge for raw wire framing flood, got {flood_err:?}"
+        );
     }
 }

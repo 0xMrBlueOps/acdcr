@@ -1941,10 +1941,8 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
         let mut s_g = sink_a.lock().unwrap();
         let staged = sup_arc
             .stage_pre_commit_overlay_at_k(
-                scope_a,
+                &slot_a_owned,
                 &q_a,
-                &lower_a,
-                &slot_a_owned.upperdir,
                 &WorkspaceCommitPolicy::default(),
                 &HashSet::new(),
                 &mut s_g.builder,
@@ -1954,6 +1952,50 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
             .write_bundle_to_dir(&bundle_a, &cont_s, &signers_ref, None)
             .unwrap();
 
+        let commit_policy_path = base.join("commit_policy_a.jcs.json");
+        fs::write(
+            &commit_policy_path,
+            WorkspaceCommitPolicy::default()
+                .to_canonical_jcs_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let auth_signer_a =
+            acdcr_custody::CustodyAuthoritySigner::from_seed("key-custody-auth-g4b", [88u8; 32])
+                .unwrap();
+        let reg_a = acdcr_custody::CustodyKeyRegistry::build_signed(
+            "reg-g4b-active-rec",
+            1,
+            now_ms,
+            vec![acdcr_custody::CustodyKeyEntry {
+                key_id: rec_s.key_id.clone(),
+                trust_domain: TrustDomain::RecoveryVerifier,
+                custodian_principal: acdcr_custody::normative_custodian_principal(
+                    TrustDomain::RecoveryVerifier,
+                )
+                .to_string(),
+                cryptographic_purpose: "sign workspace commit attestations".to_string(),
+                custody_path: sealed_seed.to_string_lossy().to_string(),
+                public_key_hex: rec_s.public_key_hex(),
+                custody_assurance_tier: acdcr_custody::CustodyAssuranceTier::LocalPosixUidIsolated,
+                hardware_backed: false,
+                genuinely_off_host: false,
+                status: acdcr_custody::KeyStatus::Active,
+                valid_from_epoch: 1,
+                valid_until_epoch: None,
+                not_before_unix_ms: 0,
+                expires_at_unix_ms: now_ms + 3_600_000,
+                revoked_at_epoch: None,
+                revoked_at_unix_ms: None,
+                revocation_reason: None,
+            }],
+            &auth_signer_a,
+            None,
+        )
+        .unwrap();
+        let reg_path_a = base.join("custody_registry_a.jcs.json");
+        fs::write(&reg_path_a, reg_a.to_canonical_json_bytes().unwrap()).unwrap();
+        let hwm_path_a = base.join("custody_hwm_a.jcs.json");
         let att_path = base.join("att_a_k1.jcs.json");
         let rv = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
             .args([
@@ -1966,6 +2008,16 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
                 &rec_s.key_id,
                 "--scope-id",
                 scope_a,
+                "--commit-policy-jcs",
+                commit_policy_path.to_str().unwrap(),
+                "--custody-registry",
+                reg_path_a.to_str().unwrap(),
+                "--custody-authority-pubkey",
+                &auth_signer_a.public_key_hex(),
+                "--custody-hwm",
+                hwm_path_a.to_str().unwrap(),
+                "--now-unix-ms",
+                &now_ms.to_string(),
                 "--out",
                 att_path.to_str().unwrap(),
             ])
@@ -1976,10 +2028,13 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
             .builder
             .append_presigned_record_line(&fs::read(&att_path).unwrap())
             .unwrap();
+        use std::os::unix::io::AsRawFd;
         let disp = sup_arc
             .promote_and_finalize_verified_commit_at_k_plus_2(
                 scope_a,
                 &lower_a,
+                slot_a_owned.lowerdir_opath_fd.as_raw_fd(),
+                &slot_a_owned.host_run_dir,
                 &slot_a_owned.upperdir,
                 &slot_a_owned.workdir,
                 &staged,
@@ -2203,10 +2258,12 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
         assert!(q_b.cgroup_procs_empty && q_b.overlay_merged_unmounted && q_b.host_mountinfo_zero_leaks);
         ctrl_b.advance_state_v2(MonotonicState::TornDown, &mut s_g.builder).unwrap();
 
+        use std::os::unix::io::AsRawFd;
         let disp_b = sup_arc
             .execute_atomic_discard_disposition(
                 scope_b,
                 &lower_b,
+                slot_b.lowerdir_opath_fd.as_raw_fd(),
                 &slot_b.upperdir,
                 &slot_b.workdir,
                 &slot_b.lowerdir_pre_tree_sha256,

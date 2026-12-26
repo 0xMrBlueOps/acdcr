@@ -26,8 +26,9 @@ use acdcr_broker::v2_llm_proxy::{
 use acdcr_broker::v2_peer::SlotPeerBindingConfig;
 use acdcr_broker::{ProvenanceSource, V2WriteClass};
 use acdcr_custody::{
-    load_domain_signer_strict, normative_baseline_key_id, normative_domain_subdir,
-    normative_seed_filename, CustodyAssuranceTier, CustodyLayout,
+    load_domain_signer_strict, normative_baseline_key_id, normative_custodian_principal,
+    normative_domain_subdir, normative_seed_filename, CustodyAssuranceTier,
+    CustodyAuthoritySigner, CustodyKeyEntry, CustodyKeyRegistry, CustodyLayout, KeyStatus,
 };
 use acdcr_detector::{DeterministicDetector, TaskProvenanceSinkContract};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
@@ -38,9 +39,9 @@ use acdcr_jcs::{
 };
 use acdcr_recovery_verifier::{
     append_v2_containment_transition, atomic_write_file,
-    inspect_and_enforce_v2_commit_crash_window, load_sealed_recovery_signer,
-    read_bounded_regular_file_strict, validate_non_symlink_dir, verifying_key_from_hex,
-    ContainmentController, MonotonicState, V2RecoveryRequest,
+    inspect_and_enforce_v2_commit_crash_window, read_bounded_regular_file_strict,
+    validate_non_symlink_dir, verifying_key_from_hex, ContainmentController, MonotonicState,
+    V2RecoveryRequest,
 };
 use acdcr_supervisor::{
     inspect_upperdir_for_commit_with_lowerdir, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
@@ -54,9 +55,10 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,12 +76,15 @@ struct V2SlotScratchGuard {
     short_uds_dir: PathBuf,
     run_scratch: PathBuf,
     parent_cgroup: PathBuf,
+    preserve_run_scratch: Arc<AtomicBool>,
 }
 
 impl Drop for V2SlotScratchGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.short_uds_dir);
-        let _ = fs::remove_dir_all(&self.run_scratch);
+        if !self.preserve_run_scratch.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&self.run_scratch);
+        }
         // Best-effort single-shot empty parent cgroup cleanup (silently ignores ENOTEMPTY/EBUSY/ENOENT)
         let _ = fs::remove_dir(&self.parent_cgroup);
     }
@@ -154,13 +159,21 @@ impl Drop for ZeroizingSecret {
 }
 
 /// Zeroizes the host-only upstream credential inside `SlotBrokerGatewayV2` before stopping the UDS
-/// server (`SPEC-WRAP-004`).
-fn stop_gateway_server_zeroized(server: SlotBrokerGatewayServerV2) {
+/// server with a bounded worker-join deadline (`SPEC-WRAP-004`). Returns `true` if all gateway
+/// worker threads joined cleanly within `timeout`, or `false` on timeout.
+fn stop_gateway_server_zeroized_bounded(
+    server: SlotBrokerGatewayServerV2,
+    timeout: Duration,
+) -> bool {
     if let Ok(mut gw) = server.gateway.lock() {
         zeroize_bytes_volatile(unsafe { gw.upstream_api_key.as_bytes_mut() });
         gw.upstream_api_key.clear();
     }
-    server.stop();
+    server.stop_bounded(timeout)
+}
+
+fn stop_gateway_server_zeroized(server: SlotBrokerGatewayServerV2) {
+    let _ = stop_gateway_server_zeroized_bounded(server, Duration::from_secs(5));
 }
 
 /// Async-signal-safe `SIGINT` / `SIGTERM` trap so active slots route cleanly through 6-step
@@ -275,7 +288,10 @@ pub struct SessionSpec {
 #[derive(Debug, Clone)]
 struct V2StateConfig {
     agent_id: String,
+    custody_authority_key_id: String,
+    custody_authority_pubkey: String,
     custody_dir: PathBuf,
+    custody_registry_path: PathBuf,
     enclave_seed_path: PathBuf,
     recovery_key_id: String,
     recovery_public_key_hex: String,
@@ -286,8 +302,20 @@ impl V2StateConfig {
         let doc = JcsValue::Object(vec![
             ("agent_id".to_string(), JcsValue::String(self.agent_id.clone())),
             (
+                "custody_authority_key_id".to_string(),
+                JcsValue::String(self.custody_authority_key_id.clone()),
+            ),
+            (
+                "custody_authority_pubkey".to_string(),
+                JcsValue::String(self.custody_authority_pubkey.clone()),
+            ),
+            (
                 "custody_dir".to_string(),
                 JcsValue::String(self.custody_dir.to_string_lossy().to_string()),
+            ),
+            (
+                "custody_registry_path".to_string(),
+                JcsValue::String(self.custody_registry_path.to_string_lossy().to_string()),
             ),
             (
                 "enclave_seed_path".to_string(),
@@ -330,7 +358,10 @@ impl V2StateConfig {
         }
         Ok(Self {
             agent_id: req("agent_id")?,
+            custody_authority_key_id: req("custody_authority_key_id")?,
+            custody_authority_pubkey: req("custody_authority_pubkey")?,
             custody_dir: PathBuf::from(req("custody_dir")?),
+            custody_registry_path: PathBuf::from(req("custody_registry_path")?),
             enclave_seed_path: PathBuf::from(req("enclave_seed_path")?),
             recovery_key_id: req("recovery_key_id")?,
             recovery_public_key_hex: req("recovery_public_key_hex")?,
@@ -901,6 +932,15 @@ fn load_v2_policy_strict(
 
     let allowed_shell_interpreters = get_str_arr_opt("allowed_shell_interpreters")?;
     let mut shell_privileged = true;
+    // Audit (`ACDCR-SPEC-12` / `SPEC-C2-006`): `WORKSPACE_COMMIT_ATTESTED` enforces
+    // `write_summary.compensated == write_summary.must_compensate` (checked in both frozen
+    // `acdcr-evidence` and clean-room Python verifier). Because V2 in-slot `shell_exec` executes
+    // strictly inside `CLONE_NEWNET` + isolated `/tmp` & `/dev/shm` `tmpfs` + OverlayFS CoW
+    // (zero external side effects, 0-byte rollback on `ATOMIC_DISCARD`, full `upperdir` sanitizer
+    // + protected-path + blast-radius gating before `VERIFIED_COMMIT`), defaulting to `SafeToKeep`
+    // keeps clean `VERIFIED_COMMIT` runs with allowlisted shell tools working. Operators requiring
+    // shell execution to block `VERIFIED_COMMIT` unless compensated can explicitly set
+    // `policy.shell_exec.write_class = "MUST_COMPENSATE"` (or `"UNKNOWN"`).
     let mut shell_write_class = V2WriteClass::SafeToKeep;
     if let Some(sh_obj) = find("shell_exec").and_then(|v| v.as_object()) {
         if let Some(p) = sh_obj
@@ -982,8 +1022,56 @@ fn load_v2_policy_strict(
     }
 
     let mut workspace_commit_policy = WorkspaceCommitPolicy::default();
+    for p in get_str_arr_opt("protected_workspace_paths")? {
+        workspace_commit_policy.protected_workspace_paths.push(p);
+    }
     for p in get_str_arr_opt("allowed_protected_workspace_paths")? {
         workspace_commit_policy.allow_protected_paths.push(p);
+    }
+    let parse_u64_opt = |k: &str| -> Result<Option<u64>, String> {
+        match find(k) {
+            None => Ok(None),
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?;
+                if n < 0 {
+                    return Err(format!("policy.{k} must be >= 0, got {n}"));
+                }
+                Ok(Some(n as u64))
+            }
+        }
+    };
+    let parse_bps_opt = |k: &str| -> Result<Option<u32>, String> {
+        match parse_u64_opt(k)? {
+            None => Ok(None),
+            Some(n) if n <= 10_000 => Ok(Some(n as u32)),
+            Some(n) => Err(format!("policy.{k} must be in 0..=10000 bps, got {n}")),
+        }
+    };
+    if let Some(v) = parse_u64_opt("max_whiteouts")? {
+        workspace_commit_policy.max_whiteouts = v as usize;
+    }
+    if let Some(v) = parse_u64_opt("max_modified_files")? {
+        workspace_commit_policy.max_modified_files = v as usize;
+    }
+    if let Some(v) = parse_u64_opt("max_modified_bytes")? {
+        workspace_commit_policy.max_modified_bytes = v;
+    }
+    if let Some(v) = parse_bps_opt("max_net_file_deletion_ratio_bps")? {
+        workspace_commit_policy.max_net_file_deletion_ratio_bps = v;
+    }
+    if let Some(v) = parse_bps_opt("max_net_byte_shrink_ratio_bps")? {
+        workspace_commit_policy.max_net_byte_shrink_ratio_bps = v;
+    }
+    if let Some(v) = parse_bps_opt("max_inplace_shrunk_bytes_ratio_bps")? {
+        workspace_commit_policy.max_inplace_shrunk_bytes_ratio_bps = v;
+    }
+    if let Some(v) = parse_bps_opt("max_baseline_overwrite_files_ratio_bps")? {
+        workspace_commit_policy.max_baseline_overwrite_files_ratio_bps = v;
+    }
+    if let Some(v) = parse_bps_opt("max_baseline_overwrite_bytes_ratio_bps")? {
+        workspace_commit_policy.max_baseline_overwrite_bytes_ratio_bps = v;
     }
 
     let mut allow_plaintext_http = false;
@@ -1172,14 +1260,32 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
     )
     .map_err(|e| (2, e))?;
 
-    let state_dir = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
-    let enclave_dir = PathBuf::from(req_map_flag(&flags, "--enclave-dir").map_err(|e| (2, e))?);
+    let state_dir_raw = PathBuf::from(req_map_flag(&flags, "--state-dir").map_err(|e| (2, e))?);
+    let enclave_dir_raw = PathBuf::from(req_map_flag(&flags, "--enclave-dir").map_err(|e| (2, e))?);
     let agent_id = flags
         .get("--agent-id")
         .cloned()
         .unwrap_or_else(|| DEFAULT_V2_AGENT_ID.to_string());
 
-    for sub in ["custody", "oob-state", "oob-taint", "memory_store", "rag_store"] {
+    fs::create_dir_all(&state_dir_raw)
+        .map_err(|e| (2, format!("create {}: {e}", state_dir_raw.display())))?;
+    fs::create_dir_all(&enclave_dir_raw)
+        .map_err(|e| (2, format!("create {}: {e}", enclave_dir_raw.display())))?;
+    fs::set_permissions(&enclave_dir_raw, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (2, format!("chmod 0700 {}: {e}", enclave_dir_raw.display())))?;
+    let state_dir = fs::canonicalize(&state_dir_raw)
+        .map_err(|e| (2, format!("canonicalize {}: {e}", state_dir_raw.display())))?;
+    let enclave_dir = fs::canonicalize(&enclave_dir_raw)
+        .map_err(|e| (2, format!("canonicalize {}: {e}", enclave_dir_raw.display())))?;
+
+    for sub in [
+        "custody",
+        "custody_authority",
+        "oob-state",
+        "oob-taint",
+        "memory_store",
+        "rag_store",
+    ] {
         let p = state_dir.join(sub);
         fs::create_dir_all(&p).map_err(|e| (2, format!("create {}: {e}", p.display())))?;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700))
@@ -1188,6 +1294,7 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
 
     let custody_dir = state_dir.join("custody");
     let layout = custody_layout_from_dir(&custody_dir);
+    let mut reg_entries: Vec<CustodyKeyEntry> = Vec::with_capacity(6);
     for dom in [
         TrustDomain::PolicyAuthority,
         TrustDomain::ContainmentController,
@@ -1199,6 +1306,36 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
         let d = layout.host_custody_dir.join(sub);
         let f = d.join(normative_seed_filename(dom));
         write_seed_strict_0400(&d, &f).map_err(|e| (2, e))?;
+        let kid = normative_baseline_key_id(dom).to_string();
+        let signer = load_domain_signer_strict(
+            &kid,
+            dom,
+            &f,
+            &layout,
+            CustodyAssuranceTier::LocalPosixUidIsolated,
+            false,
+            false,
+        )
+        .map_err(|e| (2, e.to_string()))?;
+        reg_entries.push(CustodyKeyEntry {
+            key_id: kid,
+            trust_domain: dom,
+            custodian_principal: normative_custodian_principal(dom).to_string(),
+            cryptographic_purpose: format!("{} V2 baseline key", dom.as_str()),
+            custody_path: f.to_string_lossy().to_string(),
+            public_key_hex: signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Active,
+            valid_from_epoch: 1,
+            valid_until_epoch: None,
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: 4_102_444_800_000,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        });
     }
 
     let enclave_seed_path =
@@ -1206,13 +1343,80 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
     write_seed_strict_0400(&enclave_dir, &enclave_seed_path).map_err(|e| (2, e))?;
 
     let rec_kid = normative_baseline_key_id(TrustDomain::RecoveryVerifier).to_string();
-    let tmp_rec = load_sealed_recovery_signer(&rec_kid, &enclave_seed_path).map_err(|e| (2, e))?;
+    let tmp_rec = load_domain_signer_strict(
+        &rec_kid,
+        TrustDomain::RecoveryVerifier,
+        &enclave_seed_path,
+        &layout,
+        CustodyAssuranceTier::LocalPosixUidIsolated,
+        false,
+        false,
+    )
+    .map_err(|e| (2, e.to_string()))?;
     let rec_pub_hex = tmp_rec.public_key_hex();
     drop(tmp_rec);
+    reg_entries.push(CustodyKeyEntry {
+        key_id: rec_kid.clone(),
+        trust_domain: TrustDomain::RecoveryVerifier,
+        custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+            .to_string(),
+        cryptographic_purpose: "recovery_verifier V2 baseline key".to_string(),
+        custody_path: enclave_seed_path.to_string_lossy().to_string(),
+        public_key_hex: rec_pub_hex.clone(),
+        custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+        hardware_backed: false,
+        genuinely_off_host: false,
+        status: KeyStatus::Active,
+        valid_from_epoch: 1,
+        valid_until_epoch: None,
+        not_before_unix_ms: 0,
+        expires_at_unix_ms: 4_102_444_800_000,
+        revoked_at_epoch: None,
+        revoked_at_unix_ms: None,
+        revocation_reason: None,
+    });
+
+    let auth_dir = state_dir.join("custody_authority");
+    let auth_seed_path = auth_dir.join("custody_authority.ed25519.seed");
+    write_seed_strict_0400(&auth_dir, &auth_seed_path).map_err(|e| (2, e))?;
+    let mut auth_seed_vec =
+        read_bounded_regular_file_strict(&auth_seed_path, 32).map_err(|e| (2, e))?;
+    if auth_seed_vec.len() != 32 {
+        zeroize_bytes_volatile(&mut auth_seed_vec);
+        return Err((2, "custody_authority seed must be exact 32 bytes".to_string()));
+    }
+    let mut auth_seed_arr = [0u8; 32];
+    auth_seed_arr.copy_from_slice(&auth_seed_vec);
+    zeroize_bytes_volatile(&mut auth_seed_vec);
+    let custody_authority_key_id = "key-custody-authority-01".to_string();
+    let auth_signer_res =
+        CustodyAuthoritySigner::from_seed(custody_authority_key_id.clone(), auth_seed_arr)
+            .map_err(|e| (2, e.to_string()));
+    zeroize_bytes_volatile(&mut auth_seed_arr);
+    let auth_signer = auth_signer_res?;
+    let custody_authority_pubkey = auth_signer.public_key_hex();
+
+    let reg = CustodyKeyRegistry::build_signed(
+        "reg-v2-init-01",
+        1,
+        wall_unix_ms(),
+        reg_entries,
+        &auth_signer,
+        Some(&layout),
+    )
+    .map_err(|e| (13, e.to_string()))?;
+    let custody_registry_path = custody_dir.join("custody_registry.jcs.json");
+    reg.save_atomic(&custody_registry_path)
+        .map_err(|e| (2, e.to_string()))?;
+    fs::set_permissions(&custody_registry_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| (2, format!("chmod 0600 custody_registry: {e}")))?;
 
     let cfg = V2StateConfig {
         agent_id,
+        custody_authority_key_id,
+        custody_authority_pubkey,
         custody_dir,
+        custody_registry_path,
         enclave_seed_path,
         recovery_key_id: rec_kid,
         recovery_public_key_hex: rec_pub_hex,
@@ -1343,6 +1547,10 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--sealed-seed",
             "--recovery-key-id",
             "--recovery-verifier-bin",
+            "--custody-registry",
+            "--custody-authority-pubkey",
+            "--custody-authority-key-id",
+            "--custody-hwm",
             "--session-id",
             "--run-id",
             "--bundle-id",
@@ -1677,10 +1885,12 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         let _ = fs::remove_dir_all(&run_scratch);
         (2, e)
     })?;
+    let preserve_run_scratch = Arc::new(AtomicBool::new(false));
     let _scratch_guard = V2SlotScratchGuard {
         short_uds_dir: short_uds_dir.clone(),
         run_scratch: run_scratch.clone(),
         parent_cgroup: parent_cgroup.clone(),
+        preserve_run_scratch: Arc::clone(&preserve_run_scratch),
     };
 
     // Convenience host-only symlink inside masked host_run_dir (never constrained by SUN_LEN)
@@ -1810,8 +2020,26 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         thread::sleep(Duration::from_millis(5));
     }
 
-    // Release live supervisor/slot Arc from server and wait boundedly for any finishing worker thread
+    // Gate-first shutdown ordering:
+    // 1. Snapshot prior violation trigger, detach supervisor_slot, and close the broker gate &
+    //    revoke the slot lease FIRST so no new requests can enter and in-flight streams abort.
+    // 2. Wait for streams to seal on the barrier.
+    // 3. Stop/join gateway workers under a bounded deadline (routing timeout to containment).
+    // 4. Re-read barrier_clean and peer_anomalies strictly AFTER workers have stopped/joined.
+    let triggered_before_close = containment_triggered.load(Ordering::SeqCst);
     *server.supervisor_slot.lock().unwrap() = None;
+    let gw_arc = Arc::clone(&server.gateway);
+    let barrier_clone = {
+        let mut gw = gw_arc.lock().unwrap();
+        gw.close_gate_and_revoke_slot_lease();
+        gw.barrier.clone()
+    };
+    let _ = barrier_clone.wait_for_streams_sealed();
+    let workers_joined_cleanly =
+        stop_gateway_server_zeroized_bounded(server, Duration::from_secs(5));
+    let barrier_clean = barrier_clone.wait_for_streams_sealed().is_ok();
+    let peer_anomalies_present = !gw_arc.lock().unwrap().peer_anomalies.is_empty();
+
     let mut slot_arc_cur = slot_arc;
     let mut slot_opt = None;
     for _ in 0..100 {
@@ -1829,22 +2057,18 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     let mut slot = match slot_opt {
         Some(s) => s,
         None => {
-            stop_gateway_server_zeroized(server);
+            let _ = supervisor.freeze_scope_bounded(&spec.scope_id, agent_pid, 2_000);
+            let _ = supervisor.teardown_scope(&spec.scope_id, agent_pid);
             let _ = fs::remove_dir_all(&run_scratch);
             return Err((
                 13,
-                "slot Arc unexpectedly shared after 500ms wait".to_string(),
+                "slot Arc unexpectedly shared after gateway shutdown and 500ms wait".to_string(),
             ));
         }
     };
 
-    // Wait for any in-flight LLM stream to seal before inspecting containment/commit
-    let barrier_clone = server.gateway.lock().unwrap().barrier.clone();
-    let barrier_clean = barrier_clone.wait_for_streams_sealed().is_ok();
-    let peer_anomalies_present = !server.gateway.lock().unwrap().peer_anomalies.is_empty();
-    let triggered = containment_triggered.load(Ordering::SeqCst);
-
-    let mut must_contain = triggered
+    let mut must_contain = triggered_before_close
+        || !workers_joined_cleanly
         || host_signaled.is_some()
         || timed_out
         || !barrier_clean
@@ -1852,6 +2076,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         || (bools.contains("--contain-on-peer-anomaly") && peer_anomalies_present);
 
     // Check whether the event log already contains BLOCK/HOLD verdicts or unresolved UNKNOWN writes
+    // (evaluated strictly AFTER gateway workers have been stopped and joined).
     let (log_has_block_or_hold, log_has_unknown_write) = {
         let sink = live_sink.lock().unwrap();
         scan_v2_log_for_block_or_unknown(sink.builder.raw_events_bytes())
@@ -1872,28 +2097,58 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &signers.detector,
     ];
 
-    // If clean so far, quiesce/unmount and inspect upperdir BEFORE deciding VERIFIED_COMMIT vs ATOMIC_DISCARD
+    // If clean so far: FIRST freeze cgroup.freeze=1 (confirming frozen 1 without killing/thawing)
+    // and inspect upperdir while frozen; ONLY if upperdir passes inspection do we quiesce/unmount
+    // and enter VERIFIED_COMMIT. Any failure routes cleanly to finish_containment_and_atomic_discard!
     let mut slot_already_quiesced = false;
     let mut quiescence_opt = None;
+    let mut containment_reason = if !workers_joined_cleanly {
+        "GATEWAY_WORKER_JOIN_TIMEOUT"
+    } else {
+        "POLICY_OR_RUNTIME_VIOLATION"
+    };
     if !must_contain {
-        match supervisor.quiesce_and_unmount_overlay_slot(&mut slot, false) {
-            Ok(q) => {
-                slot_already_quiesced = true;
-                quiescence_opt = Some(q);
+        match supervisor.freeze_scope_bounded(&spec.scope_id, slot.agent_pid, 2_000) {
+            Ok(fr) if fr.frozen_confirmed => {
                 match inspect_upperdir_for_commit_with_lowerdir(
                     &slot.upperdir,
                     &slot.lowerdir_pre_entries,
                     &v2_policy.workspace_commit_policy,
                     &HashSet::new(),
                 ) {
-                    Ok(insp) if insp.commit_allowed() => {}
-                    _ => {
+                    Ok(insp) if insp.commit_allowed() => {
+                        match supervisor.quiesce_and_unmount_overlay_slot(&mut slot, false) {
+                            Ok(q) => {
+                                slot_already_quiesced = true;
+                                quiescence_opt = Some(q);
+                            }
+                            Err(_) => {
+                                must_contain = true;
+                                containment_reason = "SLOT_QUIESCENCE_FAILED";
+                            }
+                        }
+                    }
+                    Ok(insp) => {
                         must_contain = true;
+                        containment_reason = if insp.blast_radius_exceeded {
+                            "UPPERDIR_BLAST_RADIUS_EXCEEDED"
+                        } else if insp.protected_paths_violated {
+                            "UPPERDIR_PROTECTED_PATH_VIOLATION"
+                        } else if insp.hard_entry_type_violated {
+                            "UPPERDIR_FORBIDDEN_ENTRY_OR_XATTR"
+                        } else {
+                            "UPPERDIR_VALIDATION_FAILED"
+                        };
+                    }
+                    Err(_) => {
+                        must_contain = true;
+                        containment_reason = "UPPERDIR_INSPECTION_FAILED";
                     }
                 }
             }
-            Err(_) => {
+            _ => {
                 must_contain = true;
+                containment_reason = "SLOT_FREEZE_FAILED";
             }
         }
     }
@@ -1901,120 +2156,238 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     if !must_contain {
         // =====================================================================
         // CLEAN EXIT -> ACYCLIC `K -> K + 1 -> K + 2` `VERIFIED_COMMIT`
+        // Every post-quiesce failure BEFORE K + 2 promotion routes cleanly to
+        // `finish_containment_and_atomic_discard` (never skipping containment!).
         // =====================================================================
         let quiescence = quiescence_opt.expect("quiescence captured on clean exit");
-        let staged_res = {
-            let mut sink = live_sink.lock().unwrap();
-            supervisor.stage_pre_commit_overlay_at_k(
+        let pre_promote_res: Result<(acdcr_supervisor::PreCommitStageReceipt, i64), (&'static str, String)> = (|| {
+            let staged = {
+                let mut sink = live_sink.lock().unwrap();
+                supervisor
+                    .stage_pre_commit_overlay_at_k(
+                        &slot,
+                        &quiescence,
+                        &v2_policy.workspace_commit_policy,
+                        &HashSet::new(),
+                        &mut sink.builder,
+                    )
+                    .map_err(|err| {
+                        let r = if err.to_string().contains("UPPERDIR_BLAST_RADIUS_EXCEEDED") {
+                            "UPPERDIR_BLAST_RADIUS_EXCEEDED"
+                        } else {
+                            "PRE_COMMIT_STAGING_FAILED"
+                        };
+                        (r, err.to_string())
+                    })?
+            };
+
+            // Write pre-commit bundle 0..=K so separate-process recovery verifier can verify offline
+            {
+                let mut sink = live_sink.lock().unwrap();
+                sink.flush_new_events_durable()
+                    .map_err(|e| ("PRE_COMMIT_IO_FAILED", e))?;
+                write_v2_bundle_atomic(
+                    &bundle_out,
+                    &sink.builder,
+                    &signers.containment,
+                    &trust_signers,
+                    &extra_pub,
+                    None,
+                )
+                .map_err(|e| ("PRE_COMMIT_IO_FAILED", e))?;
+            }
+
+            let sealed_seed = flags
+                .get("--sealed-seed")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cfg.enclave_seed_path.clone());
+            let rec_key_id = flags
+                .get("--recovery-key-id")
+                .cloned()
+                .unwrap_or_else(|| cfg.recovery_key_id.clone());
+            let k1_out_path = host_run_dir.join("k1_workspace_commit_attested.jcs.json");
+
+            let commit_policy_jcs = v2_policy
+                .workspace_commit_policy
+                .to_canonical_jcs_bytes()
+                .map_err(|e| ("COMMIT_POLICY_SERIALIZE_FAILED", e))?;
+            let commit_policy_path = host_run_dir.join("workspace_commit_policy.jcs.json");
+            atomic_write_file(&commit_policy_path, &commit_policy_jcs)
+                .map_err(|e| ("PRE_COMMIT_IO_FAILED", e))?;
+
+            let mut att_cmd = Command::new(&verifier_bin);
+            att_cmd.args([
+                "--attest-workspace-commit",
+                "--bundle",
+                bundle_out
+                    .to_str()
+                    .ok_or(("PRE_COMMIT_IO_FAILED", "non-utf8 bundle_out".to_string()))?,
+                "--sealed-seed",
+                sealed_seed
+                    .to_str()
+                    .ok_or(("PRE_COMMIT_IO_FAILED", "non-utf8 sealed_seed".to_string()))?,
+                "--key-id",
+                &rec_key_id,
+                "--scope-id",
                 &spec.scope_id,
-                &quiescence,
-                &slot.lowerdir,
-                &slot.upperdir,
-                &v2_policy.workspace_commit_policy,
-                &HashSet::new(),
-                &mut sink.builder,
-            )
-        };
-        let staged = match staged_res {
-            Ok(s) => s,
-            Err(_) => {
-                // Fall back fail-closed to containment + ATOMIC_DISCARD
+                "--commit-policy-jcs",
+                commit_policy_path
+                    .to_str()
+                    .ok_or(("PRE_COMMIT_IO_FAILED", "non-utf8 commit_policy_path".to_string()))?,
+                "--containment-epoch",
+                &containment.containment_epoch().to_string(),
+                "--out",
+                k1_out_path
+                    .to_str()
+                    .ok_or(("PRE_COMMIT_IO_FAILED", "non-utf8 k1_out".to_string()))?,
+            ]);
+            let reg_path = flags
+                .get("--custody-registry")
+                .cloned()
+                .unwrap_or_else(|| cfg.custody_registry_path.to_string_lossy().to_string());
+            let auth_pk = flags
+                .get("--custody-authority-pubkey")
+                .cloned()
+                .unwrap_or_else(|| cfg.custody_authority_pubkey.clone());
+            let auth_kid_opt = match flags.get("--custody-authority-key-id") {
+                Some(k) => Some(k.clone()),
+                None if !flags.contains_key("--custody-registry") => {
+                    Some(cfg.custody_authority_key_id.clone())
+                }
+                None => None,
+            };
+            let hwm_str = flags.get("--custody-hwm").cloned().unwrap_or_else(|| {
+                state_dir
+                    .join("oob-state/custody_registry_hwm.jcs.json")
+                    .to_string_lossy()
+                    .to_string()
+            });
+            att_cmd.args([
+                "--custody-registry",
+                &reg_path,
+                "--custody-authority-pubkey",
+                &auth_pk,
+                "--custody-hwm",
+                &hwm_str,
+            ]);
+            if let Some(ref akid) = auth_kid_opt {
+                att_cmd.args(["--custody-authority-key-id", akid]);
+            }
+
+            let att_out = att_cmd
+                .output()
+                .map_err(|e| ("COMMIT_ATTESTER_SPAWN_FAILED", format!("spawn acdcr-recovery-verifier: {e}")))?;
+
+            if !att_out.status.success() {
+                return Err((
+                    "COMMIT_ATTESTATION_REFUSED",
+                    String::from_utf8_lossy(&att_out.stderr).trim().to_string(),
+                ));
+            }
+
+            let k1_line_bytes =
+                read_bounded_regular_file_strict(&k1_out_path, MAX_ENCODED_DOC_BYTES)
+                    .map_err(|e| ("PRE_COMMIT_IO_FAILED", e))?;
+
+            // Pre-promote cryptographic & payload binding verification of K+1 record strictly BEFORE
+            // appending K+1 to the event log or mutating lowerdir!
+            let (k1_seq, _) = (|| -> Result<(i64, String), String> {
+                if rec_key_id != cfg.recovery_key_id {
+                    return Err(format!(
+                        "recovery key_id '{rec_key_id}' does not match initialized trust store key_id '{}'",
+                        cfg.recovery_key_id
+                    ));
+                }
+                let rec_vk = verifying_key_from_hex(&cfg.recovery_public_key_hex)
+                    .map_err(|e| format!("invalid recovery_verifier public key: {e}"))?;
+                let trimmed = k1_line_bytes.strip_suffix(b"\n").unwrap_or(&k1_line_bytes);
+                let doc = parse_wire_canonical_doc(trimmed).map_err(|e| e.to_string())?;
+                let obj = doc
+                    .as_object()
+                    .ok_or_else(|| "K+1 attestation record must be JSON object".to_string())?;
+                let payload = obj
+                    .iter()
+                    .find(|(k, _)| k == "payload")
+                    .and_then(|(_, v)| v.as_object())
+                    .ok_or_else(|| "K+1 attestation record missing payload object".to_string())?;
+                let p_str = |k: &str| -> Result<&str, String> {
+                    payload
+                        .iter()
+                        .find(|(ek, _)| ek == k)
+                        .and_then(|(_, v)| v.as_str())
+                        .ok_or_else(|| format!("K+1 payload missing string '{k}'"))
+                };
+                let p_i64 = |k: &str| -> Result<i64, String> {
+                    payload
+                        .iter()
+                        .find(|(ek, _)| ek == k)
+                        .and_then(|(_, v)| v.as_i64())
+                        .ok_or_else(|| format!("K+1 payload missing integer '{k}'"))
+                };
+                let p_bool = |k: &str| -> Result<bool, String> {
+                    payload
+                        .iter()
+                        .find(|(ek, _)| ek == k)
+                        .and_then(|(_, v)| v.as_bool())
+                        .ok_or_else(|| format!("K+1 payload missing bool '{k}'"))
+                };
+                if p_str("record_kind")? != "workspace_commit_attestation"
+                    || p_str("scope_id")? != spec.scope_id
+                    || p_i64("verified_staged_seq")? != staged.staged_obs_seq
+                    || p_str("verified_staged_record_hash")? != staged.staged_obs_record_hash
+                    || p_str("lowerdir_pre_tree_sha256")? != staged.lowerdir_pre_tree_sha256
+                    || p_str("upperdir_diff_sha256")? != staged.upperdir_diff_sha256
+                    || p_str("expected_post_tree_sha256")? != staged.expected_post_tree_sha256
+                    || p_bool("protected_paths_violated")?
+                {
+                    return Err(
+                        "K+1 WORKSPACE_COMMIT_ATTESTED payload bindings do not match staged seq=K observation"
+                            .to_string(),
+                    );
+                }
+
+                let mut sink = live_sink.lock().unwrap();
+                let r = sink
+                    .builder
+                    .append_verified_presigned_record_line(
+                        &k1_line_bytes,
+                        EventType::WorkspaceCommitAttested,
+                        TrustDomain::RecoveryVerifier,
+                        &rec_key_id,
+                        &rec_vk,
+                    )
+                    .map_err(|e| e.to_string())?;
+                sink.flush_new_events_durable()?;
+                atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())?;
+                Ok(r)
+            })()
+            .map_err(|e| ("INVALID_K1_COMMIT_ATTESTATION", e))?;
+
+            Ok((staged, k1_seq))
+        })();
+
+        let (staged, k1_seq) = match pre_promote_res {
+            Ok(v) => v,
+            Err((reason, _detail)) => {
                 return finish_containment_and_atomic_discard(
                     &spec,
                     &state_dir,
                     &bundle_out,
                     &run_scratch,
+                    &preserve_run_scratch,
                     &v2_policy.workspace_commit_policy,
                     &mut containment,
                     &supervisor,
                     &mut slot,
                     slot_already_quiesced,
-                    server,
                     &live_sink,
                     &signers,
                     &trust_signers,
                     &extra_pub,
                     &profile.profile_id,
+                    reason,
                 );
             }
-        };
-
-        // Write pre-commit bundle 0..=K so separate-process recovery verifier can verify offline
-        {
-            let mut sink = live_sink.lock().unwrap();
-            sink.flush_new_events_durable().map_err(|e| (2, e))?;
-            write_v2_bundle_atomic(
-                &bundle_out,
-                &sink.builder,
-                &signers.containment,
-                &trust_signers,
-                &extra_pub,
-                None,
-            )
-            .map_err(|e| (2, e))?;
-        }
-
-        let sealed_seed = flags
-            .get("--sealed-seed")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cfg.enclave_seed_path.clone());
-        let rec_key_id = flags
-            .get("--recovery-key-id")
-            .cloned()
-            .unwrap_or_else(|| cfg.recovery_key_id.clone());
-        let k1_out_path = host_run_dir.join("k1_workspace_commit_attested.jcs.json");
-
-        let att_out = Command::new(&verifier_bin)
-            .args([
-                "--attest-workspace-commit",
-                "--bundle",
-                bundle_out.to_str().ok_or((2, "non-utf8 bundle_out".into()))?,
-                "--sealed-seed",
-                sealed_seed
-                    .to_str()
-                    .ok_or((2, "non-utf8 sealed_seed".into()))?,
-                "--key-id",
-                &rec_key_id,
-                "--scope-id",
-                &spec.scope_id,
-                "--out",
-                k1_out_path.to_str().ok_or((2, "non-utf8 k1_out".into()))?,
-            ])
-            .output()
-            .map_err(|e| (2, format!("spawn acdcr-recovery-verifier: {e}")))?;
-
-        if !att_out.status.success() {
-            return finish_containment_and_atomic_discard(
-                &spec,
-                &state_dir,
-                &bundle_out,
-                &run_scratch,
-                &v2_policy.workspace_commit_policy,
-                &mut containment,
-                &supervisor,
-                &mut slot,
-                slot_already_quiesced,
-                server,
-                &live_sink,
-                &signers,
-                &trust_signers,
-                &extra_pub,
-                &profile.profile_id,
-            );
-        }
-
-        let k1_line_bytes = read_bounded_regular_file_strict(&k1_out_path, MAX_ENCODED_DOC_BYTES)
-            .map_err(|e| (2, e))?;
-        let (k1_seq, _) = {
-            let mut sink = live_sink.lock().unwrap();
-            let r = sink
-                .builder
-                .append_presigned_record_line(&k1_line_bytes)
-                .map_err(|e| (12, e.to_string()))?;
-            sink.flush_new_events_durable().map_err(|e| (2, e))?;
-            atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())
-                .map_err(|e| (2, e))?;
-            r
         };
 
         // Optional fault-injection hook for Scenario 7: crash strictly between K + 1 and K + 2!
@@ -2030,7 +2403,6 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             )
             .map_err(|e| (2, e))?;
             drop(sink);
-            stop_gateway_server_zeroized(server);
             let _ = fs::remove_dir_all(&run_scratch);
             return Err((
                 75,
@@ -2041,36 +2413,93 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             ));
         }
 
-        // Step K + 2: promote validated upperdir -> lowerdir and record VERIFIED_COMMIT
-        let disp = {
+        // Step K + 2: promote validated upperdir -> lowerdir strictly via spawn-pinned fd (backup in host_run_dir).
+        // If promotion fails, record a signed failure disposition observation and route to containment + ATOMIC_DISCARD.
+        let promote_res = {
             let mut sink = live_sink.lock().unwrap();
-            let d = supervisor
-                .promote_and_finalize_verified_commit_at_k_plus_2(
-                    &spec.scope_id,
-                    &slot.lowerdir,
-                    &slot.upperdir,
-                    &slot.workdir,
-                    &staged,
-                    k1_seq,
-                    &mut sink.builder,
-                )
-                .map_err(|e| (13, format!("VERIFIED_COMMIT_PROMOTE_FAILED: {e}")))?;
-            sink.flush_new_events_durable().map_err(|e| (2, e))?;
-            write_v2_bundle_atomic(
-                &bundle_out,
-                &sink.builder,
-                &signers.containment,
-                &trust_signers,
-                &extra_pub,
-                None,
+            supervisor.promote_and_finalize_verified_commit_at_k_plus_2(
+                &spec.scope_id,
+                &slot.lowerdir,
+                slot.lowerdir_opath_fd.as_raw_fd(),
+                &slot.host_run_dir,
+                &slot.upperdir,
+                &slot.workdir,
+                &staged,
+                k1_seq,
+                &mut sink.builder,
             )
-            .map_err(|e| (2, e))?;
-            atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())
+        };
+        let disp = match promote_res {
+            Ok(d) => {
+                let mut sink = live_sink.lock().unwrap();
+                sink.flush_new_events_durable().map_err(|e| (2, e))?;
+                write_v2_bundle_atomic(
+                    &bundle_out,
+                    &sink.builder,
+                    &signers.containment,
+                    &trust_signers,
+                    &extra_pub,
+                    None,
+                )
                 .map_err(|e| (2, e))?;
-            d
+                atomic_write_file(&last_events_path, sink.builder.raw_events_bytes())
+                    .map_err(|e| (2, e))?;
+                d
+            }
+            Err(promote_err) => {
+                let err_msg = promote_err.to_string();
+                if err_msg.contains("restored_pre_match=false") {
+                    preserve_run_scratch.store(true, Ordering::Release);
+                }
+                {
+                    let mut sink = live_sink.lock().unwrap();
+                    let _ = sink.builder.append_signed_event(
+                        &signers.supervisor,
+                        EventType::OsSupervisorObservation,
+                        vec![
+                            ("commit_attestation_seq".to_string(), JcsValue::Integer(k1_seq)),
+                            (
+                                "failure_reason".to_string(),
+                                JcsValue::String(err_msg),
+                            ),
+                            (
+                                "failure_stage".to_string(),
+                                JcsValue::String("VERIFIED_COMMIT_PROMOTE".to_string()),
+                            ),
+                            (
+                                "lowerdir_pre_tree_sha256".to_string(),
+                                JcsValue::String(slot.lowerdir_pre_tree_sha256.clone()),
+                            ),
+                            (
+                                "observation_kind".to_string(),
+                                JcsValue::String("overlay_disposition_failure".to_string()),
+                            ),
+                            ("scope_id".to_string(), JcsValue::String(spec.scope_id.clone())),
+                        ],
+                    );
+                    let _ = sink.flush_new_events_durable();
+                }
+                return finish_containment_and_atomic_discard(
+                    &spec,
+                    &state_dir,
+                    &bundle_out,
+                    &run_scratch,
+                    &preserve_run_scratch,
+                    &v2_policy.workspace_commit_policy,
+                    &mut containment,
+                    &supervisor,
+                    &mut slot,
+                    slot_already_quiesced,
+                    &live_sink,
+                    &signers,
+                    &trust_signers,
+                    &extra_pub,
+                    &profile.profile_id,
+                    "VERIFIED_COMMIT_PROMOTE_FAILED",
+                );
+            }
         };
 
-        stop_gateway_server_zeroized(server);
         let _ = fs::remove_dir_all(&run_scratch);
 
         let summary = JcsValue::Object(vec![
@@ -2103,17 +2532,18 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &state_dir,
         &bundle_out,
         &run_scratch,
+        &preserve_run_scratch,
         &v2_policy.workspace_commit_policy,
         &mut containment,
         &supervisor,
         &mut slot,
         slot_already_quiesced,
-        server,
         &live_sink,
         &signers,
         &trust_signers,
         &extra_pub,
         &profile.profile_id,
+        containment_reason,
     )
 }
 
@@ -2123,23 +2553,20 @@ fn finish_containment_and_atomic_discard(
     state_dir: &Path,
     bundle_out: &Path,
     run_scratch: &Path,
+    preserve_run_scratch: &Arc<AtomicBool>,
     commit_policy: &WorkspaceCommitPolicy,
     containment: &mut ContainmentController,
     supervisor: &Arc<OsSupervisor>,
     slot: &mut ActiveOverlaySlot,
     slot_already_quiesced: bool,
-    server: SlotBrokerGatewayServerV2,
     live_sink: &Arc<Mutex<LiveEvidenceSinkV2>>,
     signers: &V2HostSigners,
     trust_signers: &[&DomainSigner],
     extra_pub: &[JcsValue],
     profile_id: &str,
+    containment_reason: &str,
 ) -> Result<(), (i32, String)> {
-    // Steps 1-2: Synchronously close broker gate, revoke slot lease & dummy bearer token, quarantine
-    {
-        let mut gw = server.gateway.lock().unwrap();
-        gw.close_gate_and_revoke_slot_lease();
-    }
+    // Steps 1-2: Broker gate is already closed & gateway workers joined; quarantine agent
     supervisor.quarantine_agent(&spec.agent_id);
 
     let (snapshot_sha256, disp) = {
@@ -2152,31 +2579,50 @@ fn finish_containment_and_atomic_discard(
                 .map_err(|e| (13, e))?;
         }
 
-        // Steps 3-4: Freeze cgroup v2 (if not already quiesced) -> FROZEN + OS_SUPERVISOR_OBSERVATION
-        let mut cgroup_frozen_observed = true;
-        if !slot_already_quiesced {
-            if let Ok(fr) = supervisor.freeze_scope_bounded(&spec.scope_id, slot.agent_pid, 2_000) {
-                cgroup_frozen_observed = fr.frozen_confirmed;
-            }
-        }
+        // Steps 3-4: Record truthful freeze state without skipping snapshot/ATOMIC_DISCARD on
+        // freeze errors, and NEVER reuse a stale `cgroup_frozen: true` after cgroup.kill/thaw/teardown.
+        let (cgroup_frozen_at_snapshot, pre_kill_frozen_confirmed, freeze_error_opt) =
+            if slot_already_quiesced {
+                (false, slot.quiesced_frozen_confirmed, None)
+            } else {
+                match supervisor.freeze_scope_bounded(&spec.scope_id, slot.agent_pid, 2_000) {
+                    Ok(fr) => (fr.frozen_confirmed, fr.frozen_confirmed, None),
+                    Err(e) => (false, false, Some(e.to_string())),
+                }
+            };
         if containment.current_state() < MonotonicState::Frozen {
             containment
                 .advance_state_v2(MonotonicState::Frozen, &mut sink.builder)
                 .map_err(|e| (13, e))?;
         }
+        let mut iso_payload = vec![
+            (
+                "cgroup_frozen".to_string(),
+                JcsValue::Bool(cgroup_frozen_at_snapshot),
+            ),
+            (
+                "cgroup_quiesced_and_torn_down".to_string(),
+                JcsValue::Bool(slot_already_quiesced),
+            ),
+            ("netns_isolated".to_string(), JcsValue::Bool(true)),
+            (
+                "observation_kind".to_string(),
+                JcsValue::String("containment_isolation_verified".to_string()),
+            ),
+            (
+                "pre_kill_frozen_confirmed".to_string(),
+                JcsValue::Bool(pre_kill_frozen_confirmed),
+            ),
+            ("scope_id".to_string(), JcsValue::String(spec.scope_id.clone())),
+        ];
+        if let Some(ferr) = freeze_error_opt {
+            iso_payload.push(("freeze_error".to_string(), JcsValue::String(ferr)));
+        }
         sink.builder
             .append_signed_event(
                 &signers.supervisor,
                 EventType::OsSupervisorObservation,
-                vec![
-                    ("cgroup_frozen".to_string(), JcsValue::Bool(cgroup_frozen_observed)),
-                    ("netns_isolated".to_string(), JcsValue::Bool(true)),
-                    (
-                        "observation_kind".to_string(),
-                        JcsValue::String("containment_isolation_verified".to_string()),
-                    ),
-                    ("scope_id".to_string(), JcsValue::String(spec.scope_id.clone())),
-                ],
+                iso_payload,
             )
             .map_err(|e| (13, e.to_string()))?;
 
@@ -2200,9 +2646,9 @@ fn finish_containment_and_atomic_discard(
 
         // Step 6: Teardown + unmount overlay slot -> TORN_DOWN
         if !slot_already_quiesced {
-            supervisor
-                .quiesce_and_unmount_overlay_slot(slot, true)
-                .map_err(|e| (13, e.to_string()))?;
+            if let Err(_q_err) = supervisor.quiesce_and_unmount_overlay_slot(slot, true) {
+                let _ = supervisor.teardown_scope(&spec.scope_id, slot.agent_pid);
+            }
         }
         if containment.current_state() < MonotonicState::TornDown {
             containment
@@ -2210,20 +2656,40 @@ fn finish_containment_and_atomic_discard(
                 .map_err(|e| (13, e))?;
         }
 
-        // Execute ATOMIC_DISCARD destroying upperdir/workdir and proving lowerdir 0 bytes modified
-        let disp = supervisor
-            .execute_atomic_discard_disposition(
-                &spec.scope_id,
-                &slot.lowerdir,
-                &slot.upperdir,
-                &slot.workdir,
-                &slot.lowerdir_pre_tree_sha256,
-                &snap_insp.upperdir_diff_sha256,
-                snap_insp.modified_files_count,
-                snap_insp.whiteouts_count,
-                &mut sink.builder,
-            )
-            .map_err(|e| (13, e.to_string()))?;
+        // Execute ATOMIC_DISCARD strictly via spawn-pinned lowerdir fd, verifying lowerdir_post ==
+        // lowerdir_pre BEFORE deleting upperdir/workdir. On lowerdir drift, flush the signed
+        // failure disposition and preserve run_scratch/upperdir for forensics.
+        let disp = match supervisor.execute_atomic_discard_disposition(
+            &spec.scope_id,
+            &slot.lowerdir,
+            slot.lowerdir_opath_fd.as_raw_fd(),
+            &slot.upperdir,
+            &slot.workdir,
+            &slot.lowerdir_pre_tree_sha256,
+            &snap_insp.upperdir_diff_sha256,
+            snap_insp.modified_files_count,
+            snap_insp.whiteouts_count,
+            &mut sink.builder,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                preserve_run_scratch.store(true, Ordering::Release);
+                let _ = sink.flush_new_events_durable();
+                let _ = write_v2_bundle_atomic(
+                    bundle_out,
+                    &sink.builder,
+                    &signers.containment,
+                    trust_signers,
+                    extra_pub,
+                    None,
+                );
+                let _ = atomic_write_file(
+                    &state_dir.join("last_events.jcs.ndjson"),
+                    sink.builder.raw_events_bytes(),
+                );
+                return Err((13, e.to_string()));
+            }
+        };
 
         sink.flush_new_events_durable().map_err(|e| (2, e))?;
         write_v2_bundle_atomic(
@@ -2244,11 +2710,16 @@ fn finish_containment_and_atomic_discard(
         (snap_sha, disp)
     };
 
-    stop_gateway_server_zeroized(server);
-    let _ = fs::remove_dir_all(run_scratch);
+    if !preserve_run_scratch.load(Ordering::Acquire) {
+        let _ = fs::remove_dir_all(run_scratch);
+    }
 
     let summary = JcsValue::Object(vec![
         ("bundle_out".to_string(), JcsValue::String(bundle_out.to_string_lossy().to_string())),
+        (
+            "containment_reason".to_string(),
+            JcsValue::String(containment_reason.to_string()),
+        ),
         ("containment_state".to_string(), JcsValue::String("TORN_DOWN".to_string())),
         ("disposition".to_string(), JcsValue::String(disp.disposition)),
         (
@@ -2275,8 +2746,9 @@ fn finish_containment_and_atomic_discard(
 
     Err((
         13,
-        "CONTAINMENT_EXECUTED: slot transitioned HELD->FROZEN->SNAPSHOTTED->TORN_DOWN with ATOMIC_DISCARD"
-            .to_string(),
+        format!(
+            "CONTAINMENT_EXECUTED [{containment_reason}]: slot transitioned HELD->FROZEN->SNAPSHOTTED->TORN_DOWN with ATOMIC_DISCARD"
+        ),
     ))
 }
 
@@ -2299,6 +2771,13 @@ fn scan_v2_log_for_block_or_unknown(events_bytes: &[u8]) -> (bool, bool) {
             "DETECTION_VERDICT" => {
                 if let Some(verd) = pl.iter().find(|(k, _)| k == "verdict").and_then(|(_, v)| v.as_str()) {
                     if verd == "BLOCK" || verd == "HOLD" {
+                        has_block_or_hold = true;
+                    }
+                }
+            }
+            "POLICY_DECISION_RECORDED" => {
+                if let Some(dec) = pl.iter().find(|(k, _)| k == "decision").and_then(|(_, v)| v.as_str()) {
+                    if dec == "BLOCK" || dec == "HOLD" {
                         has_block_or_hold = true;
                     }
                 }

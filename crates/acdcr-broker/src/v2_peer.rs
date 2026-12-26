@@ -44,6 +44,24 @@ pub struct VerifiedSlotPeer {
     _pinned_pidfd: Option<OwnedFd>,
 }
 
+#[cfg(test)]
+impl VerifiedSlotPeer {
+    pub(crate) fn dummy_for_unit_test() -> Self {
+        Self {
+            session_id: "s-ut".to_string(),
+            run_id: "r-ut".to_string(),
+            slot_id: "slot-ut".to_string(),
+            agent_id: "agent-ut".to_string(),
+            peer_pid: std::process::id() as i64,
+            peer_uid: 0,
+            peer_gid: 0,
+            peer_pidfd_verified: true,
+            peer_cgroup_verified: true,
+            _pinned_pidfd: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAttributionError {
     pub code: &'static str,

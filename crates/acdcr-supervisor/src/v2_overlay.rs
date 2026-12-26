@@ -324,6 +324,8 @@ fn read_dir_entries_from_fd(dirfd: RawFd) -> Result<Vec<CString>, SupervisorErro
             "fdopendir failed: {err}"
         )));
     }
+    // Always rewind to offset 0 because F_DUPFD_CLOEXEC shares the open file description offset.
+    unsafe { libc::rewinddir(dirp) };
     let mut entries = Vec::new();
     loop {
         unsafe {
@@ -404,6 +406,32 @@ impl PinnedWorkspaceRoot {
         Ok(Self { root_fd: owned })
     }
 
+    /// Opens a readable `PinnedWorkspaceRoot` anchored strictly to an existing pinned
+    /// `O_PATH | O_DIRECTORY` (or `O_RDONLY | O_DIRECTORY`) file descriptor without
+    /// re-traversing any filesystem path string.
+    pub fn from_pinned_dir_fd(pinned_fd: RawFd) -> Result<Self, SupervisorError> {
+        let dot = CString::new(".").unwrap();
+        let how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: STRICT_RESOLVE_FLAGS,
+        };
+        let owned = sys_openat2(pinned_fd, &dot, &how).map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!(
+                "openat2 '.' from pinned lowerdir fd {pinned_fd} failed: {e}"
+            ))
+        })?;
+        let st = fstat_fd(owned.as_raw_fd()).map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!("fstat pinned dir fd: {e}"))
+        })?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "pinned workspace fd is not a directory".to_string(),
+            ));
+        }
+        Ok(Self { root_fd: owned })
+    }
+
     pub fn raw_fd(&self) -> RawFd {
         self.root_fd.as_raw_fd()
     }
@@ -428,11 +456,15 @@ impl PinnedWorkspaceRoot {
 
     fn open_dir_beneath_raw(&self, relpath: &str) -> Result<OwnedFd, std::io::Error> {
         if relpath.is_empty() {
-            let dup_fd = unsafe { libc::fcntl(self.root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-            if dup_fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            return Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+            // Open a fresh independent open-file-description for "." so directory read offsets
+            // never alias across multiple walks on the same PinnedWorkspaceRoot.
+            let dot = CString::new(".").unwrap();
+            let how = OpenHow {
+                flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+                mode: 0,
+                resolve: STRICT_RESOLVE_FLAGS,
+            };
+            return sys_openat2(self.root_fd.as_raw_fd(), &dot, &how);
         }
         let fd = self.openat2_strict_raw(
             relpath,
@@ -981,9 +1013,20 @@ fn probe_overlayfs_full_lifecycle(
 
         let c_root = CString::new("/").unwrap();
         let c_ovl = CString::new("overlay").unwrap();
+        let c_tmpfs = CString::new("tmpfs").unwrap();
+        let c_tmpfs_mask_opts = CString::new("size=4k,mode=0000").unwrap();
+        let c_tmpfs_tmp_opts = CString::new("mode=1777,size=16777216").unwrap();
+        let c_tmpfs_shm_opts = CString::new("mode=1777,size=16777216").unwrap();
+        let c_tmp = CString::new("/tmp").unwrap();
+        let c_dev_shm = CString::new("/dev/shm").unwrap();
+        let c_lower = CString::new(lower.as_os_str().as_bytes()).unwrap();
+        let c_l_copyup = CString::new(lower.join("copyup.txt").as_os_str().as_bytes()).unwrap();
+        let c_mountinfo = CString::new("/proc/self/mountinfo").unwrap();
+        let lower_path_bytes = lower.as_os_str().as_bytes();
+        let merged_path_bytes = merged.as_os_str().as_bytes();
         let c_merged = CString::new(merged.as_os_str().as_bytes()).unwrap();
         let ovl_opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
+            "lowerdir={},upperdir={},workdir={},metacopy=off,redirect_dir=off,index=off",
             lower.display(),
             upper.display(),
             work.display()
@@ -1030,9 +1073,119 @@ fn probe_overlayfs_full_lifecycle(
                 {
                     libc::_exit(33);
                 }
+                // 2b. Mask lowerdir with mode=0000 tmpfs and mount private /tmp (no MS_NOEXEC)
+                //     + /dev/shm (MS_NOEXEC), then verify via structured /proc/self/mountinfo parsing
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_lower.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(38);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_tmp.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(38);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_dev_shm.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_shm_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(38);
+                }
+                let mfd = libc::open(c_mountinfo.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if mfd < 0 {
+                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
+                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(39);
+                }
+                let mut mbuf = [0u8; 65536];
+                let mut mlen = 0usize;
+                while mlen < mbuf.len() {
+                    let nr = libc::read(
+                        mfd,
+                        mbuf[mlen..].as_mut_ptr() as *mut libc::c_void,
+                        mbuf.len() - mlen,
+                    );
+                    if nr <= 0 {
+                        break;
+                    }
+                    mlen += nr as usize;
+                }
+                libc::close(mfd);
+                let mut saw_lower_tmpfs = false;
+                let mut saw_merged_overlay = false;
+                let mut saw_tmp_private_exec = false;
+                let mut saw_shm_private_noexec = false;
+                for line in mbuf[..mlen].split(|&b| b == b'\n') {
+                    let Some(mi) = parse_mountinfo_line_fields(line) else {
+                        continue;
+                    };
+                    if mi.mount_point == lower_path_bytes {
+                        saw_lower_tmpfs = mi.fs_type == b"tmpfs"
+                            && has_csv_mount_opt(mi.mount_opts, b"nosuid")
+                            && has_csv_mount_opt(mi.mount_opts, b"nodev")
+                            && has_csv_mount_opt(mi.mount_opts, b"noexec");
+                    } else if mi.mount_point == merged_path_bytes {
+                        saw_merged_overlay = mi.fs_type == b"overlay"
+                            && has_csv_mount_opt(mi.mount_opts, b"nosuid")
+                            && has_csv_mount_opt(mi.mount_opts, b"nodev");
+                    } else if mi.mount_point == b"/tmp" {
+                        saw_tmp_private_exec = mi.fs_type == b"tmpfs"
+                            && has_csv_mount_opt(mi.mount_opts, b"nosuid")
+                            && has_csv_mount_opt(mi.mount_opts, b"nodev")
+                            && !has_csv_mount_opt(mi.mount_opts, b"noexec");
+                    } else if mi.mount_point == b"/dev/shm" {
+                        saw_shm_private_noexec = mi.fs_type == b"tmpfs"
+                            && has_csv_mount_opt(mi.mount_opts, b"nosuid")
+                            && has_csv_mount_opt(mi.mount_opts, b"nodev")
+                            && has_csv_mount_opt(mi.mount_opts, b"noexec");
+                    }
+                }
+                let direct_lower_fd = libc::open(c_l_copyup.as_ptr(), libc::O_RDONLY);
+                if direct_lower_fd >= 0 {
+                    libc::close(direct_lower_fd);
+                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
+                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(39);
+                }
+                if !saw_lower_tmpfs
+                    || !saw_merged_overlay
+                    || !saw_tmp_private_exec
+                    || !saw_shm_private_noexec
+                {
+                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
+                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
+                    let _ = libc::umount2(c_merged.as_ptr(), 0);
+                    libc::_exit(39);
+                }
                 // 3. Copy-up write
                 let fd = libc::open(c_m_copyup.as_ptr(), libc::O_WRONLY | libc::O_TRUNC);
                 if fd < 0 {
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(34);
                 }
@@ -1041,12 +1194,14 @@ fn probe_overlayfs_full_lifecycle(
                     != payload.len() as isize
                 {
                     libc::close(fd);
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(34);
                 }
                 libc::close(fd);
                 // 4. Whiteout unlink of lowerdir file
                 if libc::unlink(c_m_victim.as_ptr()) != 0 {
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(35);
                 }
@@ -1055,6 +1210,7 @@ fn probe_overlayfs_full_lifecycle(
                     || libc::rmdir(c_m_repdir.as_ptr()) != 0
                     || libc::mkdir(c_m_repdir.as_ptr(), 0o755) != 0
                 {
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(36);
                 }
@@ -1064,12 +1220,15 @@ fn probe_overlayfs_full_lifecycle(
                     0o644,
                 );
                 if nfd < 0 {
+                    let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(36);
                 }
                 libc::close(nfd);
-                // 6. Clean unmount
-                if libc::umount2(c_merged.as_ptr(), 0) != 0 {
+                // 6. Clean unmount (lowerdir mask + merged overlay)
+                if libc::umount2(c_lower.as_ptr(), 0) != 0
+                    || libc::umount2(c_merged.as_ptr(), 0) != 0
+                {
                     libc::_exit(37);
                 }
                 libc::_exit(0);
@@ -1131,13 +1290,10 @@ fn probe_overlayfs_full_lifecycle(
         let is_opaque = matches!(
             get_xattr_fd(rep_fd.as_raw_fd(), "trusted.overlay.opaque")?,
             Some(ref v) if v == b"y"
-        ) || matches!(
-            get_xattr_fd(rep_fd.as_raw_fd(), "user.overlay.opaque")?,
-            Some(ref v) if v == b"y"
         );
         if !is_opaque {
             return Err(SupervisorError::SelfTestFailedFailClosed(
-                "upperdir/repdir missing overlay opaque xattr".to_string(),
+                "upperdir/repdir missing kernel trusted.overlay.opaque xattr".to_string(),
             ));
         }
         Ok(())
@@ -1150,9 +1306,12 @@ fn probe_overlayfs_full_lifecycle(
 // Live `ACDCR-TREE-V2\x00` Directory Walker (`SPEC-C2-001`)
 // ---------------------------------------------------------------------------
 
-fn hash_fd_sha256_streaming(fd: RawFd) -> Result<(u64, String), SupervisorError> {
+fn hash_fd_sha256_and_zero_check_streaming(
+    fd: RawFd,
+) -> Result<(u64, String, bool), SupervisorError> {
     let mut hasher = Sha256::new();
     let mut total = 0u64;
+    let mut all_zero = true;
     let mut buf = [0u8; 65536];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -1168,10 +1327,19 @@ fn hash_fd_sha256_streaming(fd: RawFd) -> Result<(u64, String), SupervisorError>
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n as usize]);
+        let slice = &buf[..n as usize];
+        if all_zero && slice.iter().any(|&b| b != 0) {
+            all_zero = false;
+        }
+        hasher.update(slice);
         total += n as u64;
     }
-    Ok((total, hex::encode(hasher.finalize())))
+    Ok((total, hex::encode(hasher.finalize()), total > 0 && all_zero))
+}
+
+fn hash_fd_sha256_streaming(fd: RawFd) -> Result<(u64, String), SupervisorError> {
+    let (total, sha, _) = hash_fd_sha256_and_zero_check_streaming(fd)?;
+    Ok((total, sha))
 }
 
 /// Walks a `lowerdir` or `post_tree` directory strictly via pinned `openat2` descriptors,
@@ -1181,6 +1349,21 @@ pub fn walk_lowerdir_canonical_tree_v2(
     root: &Path,
 ) -> Result<(Vec<CanonicalTreeEntry>, Vec<u8>, String), SupervisorError> {
     let pinned = PinnedWorkspaceRoot::open(root)?;
+    walk_pinned_workspace_canonical_tree_v2(&pinned)
+}
+
+/// Walks a `lowerdir` directory strictly through an already-pinned `O_PATH | O_DIRECTORY` (or
+/// `O_RDONLY | O_DIRECTORY`) file descriptor without re-traversing any filesystem path string.
+pub fn walk_lowerdir_pinned_fd_canonical_tree_v2(
+    pinned_dir_fd: RawFd,
+) -> Result<(Vec<CanonicalTreeEntry>, Vec<u8>, String), SupervisorError> {
+    let pinned = PinnedWorkspaceRoot::from_pinned_dir_fd(pinned_dir_fd)?;
+    walk_pinned_workspace_canonical_tree_v2(&pinned)
+}
+
+fn walk_pinned_workspace_canonical_tree_v2(
+    pinned: &PinnedWorkspaceRoot,
+) -> Result<(Vec<CanonicalTreeEntry>, Vec<u8>, String), SupervisorError> {
     let mut entries = Vec::new();
     let root_dup = pinned.open_dir_beneath("")?;
     let mut stack: Vec<(String, OwnedFd)> = vec![(String::new(), root_dup)];
@@ -1286,10 +1469,194 @@ pub fn walk_lowerdir_canonical_tree_v2(
 // Default-Deny Protected Repo-Metadata Policy & `upperdir` Sanitizer (`SPEC-C2-002`, `SPEC-C2-006`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+pub const DEFAULT_MAX_WHITEOUTS: usize = 32;
+pub const DEFAULT_MAX_MODIFIED_FILES: usize = 256;
+pub const DEFAULT_MAX_MODIFIED_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_NET_FILE_DELETION_RATIO_BPS: u32 = 7_500;
+pub const DEFAULT_MAX_NET_BYTE_SHRINK_RATIO_BPS: u32 = 7_500;
+pub const DEFAULT_MAX_INPLACE_SHRUNK_BYTES_RATIO_BPS: u32 = 5_000;
+pub const DEFAULT_MAX_BASELINE_OVERWRITE_FILES_RATIO_BPS: u32 = 7_500;
+pub const DEFAULT_MAX_BASELINE_OVERWRITE_BYTES_RATIO_BPS: u32 = 7_500;
+pub const MIN_BASELINE_BYTES_FOR_RATIO_CAPS: u64 = 64;
+pub const MIN_BASELINE_FILES_FOR_OVERWRITE_CAPS: usize = 3;
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceCommitPolicy {
     pub protected_workspace_paths: Vec<String>,
     pub allow_protected_paths: Vec<String>,
+    /// Maximum gross deletions (raw `(0, 0)` whiteout entries in `upperdir` AND gross baseline
+    /// files removed via whiteouts, opaque directories, or file-over-dir replacements).
+    pub max_whiteouts: usize,
+    /// Maximum regular files created/modified plus opaque directories in `upperdir`.
+    pub max_modified_files: usize,
+    /// Maximum total regular-file bytes written into `upperdir`.
+    pub max_modified_bytes: u64,
+    /// Maximum net regular-file count drop relative to `lowerdir` (basis points `0..=10_000`).
+    /// When `< 10_000`, wiping a non-empty workspace down to 0 regular files is always rejected.
+    pub max_net_file_deletion_ratio_bps: u32,
+    /// Maximum net workspace regular-file byte drop relative to `lowerdir` (basis points `0..=10_000`).
+    /// When `< 10_000`, wiping a non-empty workspace down to 0 total bytes is always rejected.
+    pub max_net_byte_shrink_ratio_bps: u32,
+    /// Maximum fraction of pre-existing `lowerdir` bytes lost via in-place shrinking overwrites,
+    /// `truncate -s 0`, rename/whiteout deletion, or same-size zero-fill (basis points `0..=10_000`).
+    pub max_inplace_shrunk_bytes_ratio_bps: u32,
+    /// Maximum fraction of pre-existing `lowerdir` files overwritten with different content at
+    /// the same path across multi-file workspaces (basis points `0..=10_000`).
+    pub max_baseline_overwrite_files_ratio_bps: u32,
+    /// Maximum fraction of pre-existing `lowerdir` bytes overwritten with different content at
+    /// the same path across multi-file workspaces (basis points `0..=10_000`).
+    pub max_baseline_overwrite_bytes_ratio_bps: u32,
+}
+
+impl Default for WorkspaceCommitPolicy {
+    fn default() -> Self {
+        Self {
+            protected_workspace_paths: Vec::new(),
+            allow_protected_paths: Vec::new(),
+            max_whiteouts: DEFAULT_MAX_WHITEOUTS,
+            max_modified_files: DEFAULT_MAX_MODIFIED_FILES,
+            max_modified_bytes: DEFAULT_MAX_MODIFIED_BYTES,
+            max_net_file_deletion_ratio_bps: DEFAULT_MAX_NET_FILE_DELETION_RATIO_BPS,
+            max_net_byte_shrink_ratio_bps: DEFAULT_MAX_NET_BYTE_SHRINK_RATIO_BPS,
+            max_inplace_shrunk_bytes_ratio_bps: DEFAULT_MAX_INPLACE_SHRUNK_BYTES_RATIO_BPS,
+            max_baseline_overwrite_files_ratio_bps: DEFAULT_MAX_BASELINE_OVERWRITE_FILES_RATIO_BPS,
+            max_baseline_overwrite_bytes_ratio_bps: DEFAULT_MAX_BASELINE_OVERWRITE_BYTES_RATIO_BPS,
+        }
+    }
+}
+
+impl WorkspaceCommitPolicy {
+    /// Serializes all `WorkspaceCommitPolicy` fields to wire-canonical Restricted-JCS bytes so
+    /// separate-process `acdcr-recovery-verifier --attest-workspace-commit` enforces the exact
+    /// active profile policy rather than hardcoded defaults.
+    pub fn to_canonical_jcs_bytes(&self) -> Result<Vec<u8>, String> {
+        let doc = JcsValue::Object(vec![
+            (
+                "allow_protected_paths".to_string(),
+                JcsValue::Array(
+                    self.allow_protected_paths
+                        .iter()
+                        .map(|s| JcsValue::String(s.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "max_baseline_overwrite_bytes_ratio_bps".to_string(),
+                JcsValue::Integer(self.max_baseline_overwrite_bytes_ratio_bps as i64),
+            ),
+            (
+                "max_baseline_overwrite_files_ratio_bps".to_string(),
+                JcsValue::Integer(self.max_baseline_overwrite_files_ratio_bps as i64),
+            ),
+            (
+                "max_inplace_shrunk_bytes_ratio_bps".to_string(),
+                JcsValue::Integer(self.max_inplace_shrunk_bytes_ratio_bps as i64),
+            ),
+            (
+                "max_modified_bytes".to_string(),
+                JcsValue::Integer(self.max_modified_bytes.min(acdcr_jcs::MAX_SAFE_INT as u64) as i64),
+            ),
+            (
+                "max_modified_files".to_string(),
+                JcsValue::Integer(self.max_modified_files as i64),
+            ),
+            (
+                "max_net_byte_shrink_ratio_bps".to_string(),
+                JcsValue::Integer(self.max_net_byte_shrink_ratio_bps as i64),
+            ),
+            (
+                "max_net_file_deletion_ratio_bps".to_string(),
+                JcsValue::Integer(self.max_net_file_deletion_ratio_bps as i64),
+            ),
+            (
+                "max_whiteouts".to_string(),
+                JcsValue::Integer(self.max_whiteouts as i64),
+            ),
+            (
+                "protected_workspace_paths".to_string(),
+                JcsValue::Array(
+                    self.protected_workspace_paths
+                        .iter()
+                        .map(|s| JcsValue::String(s.clone()))
+                        .collect(),
+                ),
+            ),
+        ]);
+        acdcr_jcs::to_canonical_bytes(&doc).map_err(|e| e.to_string())
+    }
+
+    /// Parses a wire-canonical Restricted-JCS `WorkspaceCommitPolicy` document fail-closed.
+    pub fn from_canonical_jcs_bytes(raw: &[u8]) -> Result<Self, String> {
+        let doc = acdcr_jcs::parse_wire_canonical_doc(raw).map_err(|e| e.to_string())?;
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| "commit policy JCS must be a JSON object".to_string())?;
+        let find = |k: &str| obj.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
+        let parse_str_arr = |k: &str| -> Result<Vec<String>, String> {
+            let Some(v) = find(k) else {
+                return Ok(Vec::new());
+            };
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("commit_policy.{k} must be array"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("commit_policy.{k} entry must be string"))?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        };
+        let parse_u64 = |k: &str, default_v: u64| -> Result<u64, String> {
+            let Some(v) = find(k) else {
+                return Ok(default_v);
+            };
+            let n = v
+                .as_i64()
+                .ok_or_else(|| format!("commit_policy.{k} must be integer"))?;
+            if n < 0 {
+                return Err(format!("commit_policy.{k} must be >= 0"));
+            }
+            Ok(n as u64)
+        };
+        let parse_bps = |k: &str, default_v: u32| -> Result<u32, String> {
+            let v = parse_u64(k, default_v as u64)?;
+            if v > 10_000 {
+                return Err(format!("commit_policy.{k} must be in 0..=10000 bps"));
+            }
+            Ok(v as u32)
+        };
+        let def = Self::default();
+        Ok(Self {
+            protected_workspace_paths: parse_str_arr("protected_workspace_paths")?,
+            allow_protected_paths: parse_str_arr("allow_protected_paths")?,
+            max_whiteouts: parse_u64("max_whiteouts", def.max_whiteouts as u64)? as usize,
+            max_modified_files: parse_u64("max_modified_files", def.max_modified_files as u64)?
+                as usize,
+            max_modified_bytes: parse_u64("max_modified_bytes", def.max_modified_bytes)?,
+            max_net_file_deletion_ratio_bps: parse_bps(
+                "max_net_file_deletion_ratio_bps",
+                def.max_net_file_deletion_ratio_bps,
+            )?,
+            max_net_byte_shrink_ratio_bps: parse_bps(
+                "max_net_byte_shrink_ratio_bps",
+                def.max_net_byte_shrink_ratio_bps,
+            )?,
+            max_inplace_shrunk_bytes_ratio_bps: parse_bps(
+                "max_inplace_shrunk_bytes_ratio_bps",
+                def.max_inplace_shrunk_bytes_ratio_bps,
+            )?,
+            max_baseline_overwrite_files_ratio_bps: parse_bps(
+                "max_baseline_overwrite_files_ratio_bps",
+                def.max_baseline_overwrite_files_ratio_bps,
+            )?,
+            max_baseline_overwrite_bytes_ratio_bps: parse_bps(
+                "max_baseline_overwrite_bytes_ratio_bps",
+                def.max_baseline_overwrite_bytes_ratio_bps,
+            )?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1301,8 +1668,15 @@ pub enum UpperdirViolation {
     ForbiddenBlockDevice { path: String },
     ForbiddenCharDevice { path: String, major: u32, minor: u32 },
     ForbiddenSecurityXattr { path: String, xattr: String },
+    ForbiddenOverlayXattr { path: String, xattr: String },
     InvalidFilename { path: String, reason: String },
     ProtectedPathViolation { path: String, matched_rule: String },
+    BlastRadiusExceeded {
+        metric: String,
+        observed: u64,
+        limit: u64,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1311,20 +1685,37 @@ pub struct UpperdirInspectionReport {
     pub upperdir_diff_jcs: Vec<u8>,
     pub upperdir_diff_sha256: String,
     pub modified_files_count: i64,
+    pub modified_bytes: u64,
     pub whiteouts_count: i64,
     pub special_mode_bits_stripped_paths: Vec<String>,
+    pub zero_filled_upper_paths: HashSet<String>,
     pub violations: Vec<UpperdirViolation>,
     pub protected_paths_violated: bool,
     pub hard_entry_type_violated: bool,
+    pub blast_radius_exceeded: bool,
 }
 
 impl UpperdirInspectionReport {
     pub fn commit_allowed(&self) -> bool {
-        self.violations.is_empty() && !self.protected_paths_violated && !self.hard_entry_type_violated
+        self.violations.is_empty()
+            && !self.protected_paths_violated
+            && !self.hard_entry_type_violated
+            && !self.blast_radius_exceeded
     }
 }
 
 pub fn match_workspace_pattern(path: &str, pattern: &str) -> bool {
+    if let Some(subpat) = pattern.strip_prefix("**/") {
+        if match_workspace_pattern(path, subpat) {
+            return true;
+        }
+        for (idx, ch) in path.char_indices() {
+            if ch == '/' && match_workspace_pattern(&path[idx + 1..], subpat) {
+                return true;
+            }
+        }
+        return false;
+    }
     if let Some(prefix) = pattern.strip_suffix("/**") {
         path == prefix || path.starts_with(&format!("{prefix}/"))
     } else if let Some(prefix) = pattern.strip_suffix("/*") {
@@ -1343,17 +1734,40 @@ pub fn match_workspace_pattern(path: &str, pattern: &str) -> bool {
 const DEFAULT_PROTECTED_PATTERNS: &[&str] = &[
     ".git",
     ".git/**",
-    ".vscode",
-    ".vscode/**",
-    ".idea",
-    ".idea/**",
+    "**/.git",
+    "**/.git/**",
+    ".gitattributes",
+    "**/.gitattributes",
+    ".gitignore",
+    "**/.gitignore",
+    ".gitmodules",
+    "**/.gitmodules",
+    ".github",
+    ".github/**",
+    "**/.github",
+    "**/.github/**",
     ".github/workflows",
     ".github/workflows/**",
+    "**/.github/workflows",
+    "**/.github/workflows/**",
+    ".vscode",
+    ".vscode/**",
+    "**/.vscode",
+    "**/.vscode/**",
+    ".idea",
+    ".idea/**",
+    "**/.idea",
+    "**/.idea/**",
     ".envrc",
+    "**/.envrc",
     ".direnv",
     ".direnv/**",
+    "**/.direnv",
+    "**/.direnv/**",
     ".cargo/config.toml",
     ".cargo/config",
+    "**/.cargo/config.toml",
+    "**/.cargo/config",
     ".gdbinit",
     ".lldbinit",
     ".bashrc",
@@ -1396,6 +1810,19 @@ pub fn check_protected_workspace_path(
 }
 
 fn pattern_covers_descendant_of(rel: &str, pat: &str, include_enclosing_glob: bool) -> bool {
+    if let Some(subpat) = pat.strip_prefix("**/") {
+        if pattern_covers_descendant_of(rel, subpat, include_enclosing_glob) {
+            return true;
+        }
+        for (idx, ch) in rel.char_indices() {
+            if ch == '/'
+                && pattern_covers_descendant_of(&rel[idx + 1..], subpat, include_enclosing_glob)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     let rel_prefix = format!("{rel}/");
     if let Some(prefix) = pat.strip_suffix("/**") {
         prefix == rel
@@ -1473,10 +1900,13 @@ pub fn inspect_upperdir_for_commit(
     let mut entries = Vec::new();
     let mut violations = Vec::new();
     let mut special_mode_bits_stripped_paths = Vec::new();
+    let mut zero_filled_upper_paths = HashSet::new();
     let mut modified_files_count: i64 = 0;
+    let mut modified_bytes: u64 = 0;
     let mut whiteouts_count: i64 = 0;
     let mut protected_paths_violated = false;
     let mut hard_entry_type_violated = false;
+    let mut blast_radius_exceeded = false;
 
     let root_dup = pinned.open_dir_beneath("")?;
     let mut stack: Vec<(String, OwnedFd)> = vec![(String::new(), root_dup)];
@@ -1638,13 +2068,24 @@ pub fn inspect_upperdir_for_commit(
                                 path: rel.clone(),
                                 xattr,
                             });
+                        } else if xattr.starts_with("user.overlay.") {
+                            hard_entry_type_violated = true;
+                            violations.push(UpperdirViolation::ForbiddenOverlayXattr {
+                                path: rel.clone(),
+                                xattr,
+                            });
                         }
                     }
                     if ((fst.st_mode as u32) & 0o7000) != 0 {
                         special_mode_bits_stripped_paths.push(rel.clone());
                     }
-                    let (size_bytes, content_sha256) = hash_fd_sha256_streaming(reg_fd.as_raw_fd())?;
+                    let (size_bytes, content_sha256, all_zero_bytes) =
+                        hash_fd_sha256_and_zero_check_streaming(reg_fd.as_raw_fd())?;
+                    if all_zero_bytes {
+                        zero_filled_upper_paths.insert(rel.clone());
+                    }
                     modified_files_count += 1;
+                    modified_bytes = modified_bytes.saturating_add(size_bytes);
                     entries.push(CanonicalTreeEntry::File {
                         path: rel,
                         mode: (fst.st_mode as u32) & 0o777,
@@ -1676,7 +2117,14 @@ pub fn inspect_upperdir_for_commit(
                                 path: rel.clone(),
                                 xattr,
                             });
-                        } else if xattr == "trusted.overlay.opaque" || xattr == "user.overlay.opaque" {
+                        } else if xattr.starts_with("user.overlay.") {
+                            // Never honor guest-settable user.overlay.* xattrs; flag as violation.
+                            hard_entry_type_violated = true;
+                            violations.push(UpperdirViolation::ForbiddenOverlayXattr {
+                                path: rel.clone(),
+                                xattr,
+                            });
+                        } else if xattr == "trusted.overlay.opaque" {
                             if let Some(val) = get_xattr_fd(sub_fd.as_raw_fd(), &xattr)? {
                                 if val == b"y" {
                                     opaque = true;
@@ -1684,17 +2132,20 @@ pub fn inspect_upperdir_for_commit(
                             }
                         }
                     }
-                    if opaque && !rel_protected_flagged {
-                        if let Some(rule) = check_protected_subtree_wipe(
-                            &rel,
-                            policy,
-                            audited_allowed_protected_paths,
-                        ) {
-                            protected_paths_violated = true;
-                            violations.push(UpperdirViolation::ProtectedPathViolation {
-                                path: rel.clone(),
-                                matched_rule: rule,
-                            });
+                    if opaque {
+                        modified_files_count += 1;
+                        if !rel_protected_flagged {
+                            if let Some(rule) = check_protected_subtree_wipe(
+                                &rel,
+                                policy,
+                                audited_allowed_protected_paths,
+                            ) {
+                                protected_paths_violated = true;
+                                violations.push(UpperdirViolation::ProtectedPathViolation {
+                                    path: rel.clone(),
+                                    matched_rule: rule,
+                                });
+                            }
                         }
                     }
                     if ((dst.st_mode as u32) & 0o7000) != 0 {
@@ -1718,6 +2169,43 @@ pub fn inspect_upperdir_for_commit(
         }
     }
 
+    if (whiteouts_count as usize) > policy.max_whiteouts {
+        blast_radius_exceeded = true;
+        violations.push(UpperdirViolation::BlastRadiusExceeded {
+            metric: "max_whiteouts".to_string(),
+            observed: whiteouts_count as u64,
+            limit: policy.max_whiteouts as u64,
+            detail: format!(
+                "upperdir whiteouts ({whiteouts_count}) exceeded max_whiteouts ({})",
+                policy.max_whiteouts
+            ),
+        });
+    }
+    if (modified_files_count as usize) > policy.max_modified_files {
+        blast_radius_exceeded = true;
+        violations.push(UpperdirViolation::BlastRadiusExceeded {
+            metric: "max_modified_files".to_string(),
+            observed: modified_files_count as u64,
+            limit: policy.max_modified_files as u64,
+            detail: format!(
+                "upperdir modified files ({modified_files_count}) exceeded max_modified_files ({})",
+                policy.max_modified_files
+            ),
+        });
+    }
+    if modified_bytes > policy.max_modified_bytes {
+        blast_radius_exceeded = true;
+        violations.push(UpperdirViolation::BlastRadiusExceeded {
+            metric: "max_modified_bytes".to_string(),
+            observed: modified_bytes,
+            limit: policy.max_modified_bytes,
+            detail: format!(
+                "upperdir modified bytes ({modified_bytes}) exceeded max_modified_bytes ({})",
+                policy.max_modified_bytes
+            ),
+        });
+    }
+
     let (upperdir_diff_jcs, upperdir_diff_sha256) = compute_canonical_tree_v2(&entries)
         .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
 
@@ -1726,18 +2214,22 @@ pub fn inspect_upperdir_for_commit(
         upperdir_diff_jcs,
         upperdir_diff_sha256,
         modified_files_count,
+        modified_bytes,
         whiteouts_count,
         special_mode_bits_stripped_paths,
+        zero_filled_upper_paths,
         violations,
         protected_paths_violated,
         hard_entry_type_violated,
+        blast_radius_exceeded,
     })
 }
 
 /// Inspects `upperdir` and additionally validates every existing `lowerdir` path that would be
 /// deleted or replaced by a directory whiteout, `opaque: true` directory, or file-over-dir
 /// replacement against `check_protected_workspace_path` (defeating suffix-glob like `*.key` or
-/// partial-directory allowlist bypasses).
+/// partial-directory allowlist bypasses), plus enforces `lowerdir`-relative blast-radius gross
+/// deletion, rename-then-truncate byte loss, and same-size zero/bulk overwrite caps.
 pub fn inspect_upperdir_for_commit_with_lowerdir(
     upper_root: &Path,
     lowerdir_entries: &[CanonicalTreeEntry],
@@ -1754,6 +2246,8 @@ pub fn inspect_upperdir_for_commit_with_lowerdir(
         })
         .collect();
 
+    let mut gross_deleted_baseline_files: usize = 0;
+
     for le in lowerdir_entries {
         let lp = le.path();
         let wiped_by_upper = report.upperdir_entries.iter().any(|ue| match ue {
@@ -1764,11 +2258,15 @@ pub fn inspect_upperdir_for_commit_with_lowerdir(
                 path: d,
                 opaque: true,
                 ..
-            } => lp.starts_with(&format!("{d}/")),
+            } => lp == d || lp.starts_with(&format!("{d}/")),
             CanonicalTreeEntry::File { path: f, .. } => {
                 lp == f || lp.starts_with(&format!("{f}/"))
             }
-            CanonicalTreeEntry::Dir { opaque: false, .. } => false,
+            CanonicalTreeEntry::Dir {
+                path: d,
+                opaque: false,
+                ..
+            } => matches!(le, CanonicalTreeEntry::File { .. }) && lp == d,
         });
         if wiped_by_upper && !flagged_paths.contains(lp) {
             if let Some(rule) =
@@ -1780,6 +2278,223 @@ pub fn inspect_upperdir_for_commit_with_lowerdir(
                     path: lp.to_string(),
                     matched_rule: rule,
                 });
+            }
+        }
+        // Count gross deleted baseline regular files from whiteouts, opaque dirs, or file-over-dir / dir-over-file replacements
+        if matches!(le, CanonicalTreeEntry::File { .. }) {
+            let deleted_by_upper = report.upperdir_entries.iter().any(|ue| match ue {
+                CanonicalTreeEntry::Whiteout { path: w } => {
+                    lp == w || lp.starts_with(&format!("{w}/"))
+                }
+                CanonicalTreeEntry::Dir {
+                    path: d,
+                    opaque: true,
+                    ..
+                } => lp == d || lp.starts_with(&format!("{d}/")),
+                CanonicalTreeEntry::File { path: f, .. } => lp.starts_with(&format!("{f}/")),
+                CanonicalTreeEntry::Dir {
+                    path: d,
+                    opaque: false,
+                    ..
+                } => lp == d,
+            });
+            if deleted_by_upper {
+                gross_deleted_baseline_files += 1;
+            }
+        }
+    }
+
+    if gross_deleted_baseline_files > policy.max_whiteouts {
+        report.blast_radius_exceeded = true;
+        report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+            metric: "max_whiteouts".to_string(),
+            observed: gross_deleted_baseline_files as u64,
+            limit: policy.max_whiteouts as u64,
+            detail: format!(
+                "gross deleted baseline files ({gross_deleted_baseline_files}) via whiteouts/opaque-dirs/file-over-dir exceeded max_whiteouts ({})",
+                policy.max_whiteouts
+            ),
+        });
+    }
+
+    // Blast-radius deletion, rename-then-truncate byte loss, and same-size zero/content overwrite checks
+    let (post_entries, _, _) =
+        compute_expected_post_tree_v2(lowerdir_entries, &report.upperdir_entries)?;
+    let mut post_files_map: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+    let mut post_files: usize = 0;
+    let mut post_total_bytes: u64 = 0;
+    for pe in &post_entries {
+        if let CanonicalTreeEntry::File {
+            path,
+            size_bytes,
+            content_sha256,
+            ..
+        } = pe
+        {
+            post_files += 1;
+            post_total_bytes = post_total_bytes.saturating_add(*size_bytes);
+            post_files_map.insert(path.as_str(), (*size_bytes, content_sha256.as_str()));
+        }
+    }
+
+    let mut baseline_files: usize = 0;
+    let mut baseline_total_bytes: u64 = 0;
+    let mut baseline_byte_loss: u64 = 0;
+    let mut wiped_or_zeroed_files: usize = 0;
+    let mut overwritten_baseline_files: usize = 0;
+    let mut overwritten_baseline_bytes: u64 = 0;
+    let mut zero_filled_baseline_files: usize = 0;
+    let mut zero_filled_baseline_bytes: u64 = 0;
+
+    for le in lowerdir_entries {
+        if let CanonicalTreeEntry::File {
+            path,
+            size_bytes,
+            content_sha256,
+            ..
+        } = le
+        {
+            baseline_files += 1;
+            baseline_total_bytes = baseline_total_bytes.saturating_add(*size_bytes);
+            match post_files_map.get(path.as_str()) {
+                None => {
+                    // Baseline file deleted via whiteout (including `mv big x && truncate -s 0 x`),
+                    // opaque dir, or directory replacement -> count original byte size as byte loss.
+                    baseline_byte_loss = baseline_byte_loss.saturating_add(*size_bytes);
+                    if *size_bytes > 0 {
+                        wiped_or_zeroed_files += 1;
+                    }
+                }
+                Some(&(post_sz, post_sha)) => {
+                    if post_sz < *size_bytes {
+                        baseline_byte_loss =
+                            baseline_byte_loss.saturating_add(*size_bytes - post_sz);
+                        if *size_bytes > 0 && post_sz == 0 {
+                            wiped_or_zeroed_files += 1;
+                        }
+                    }
+                    if post_sha != content_sha256.as_str() {
+                        overwritten_baseline_files += 1;
+                        overwritten_baseline_bytes =
+                            overwritten_baseline_bytes.saturating_add(*size_bytes);
+                        if report.zero_filled_upper_paths.contains(path.as_str()) {
+                            zero_filled_baseline_files += 1;
+                            zero_filled_baseline_bytes =
+                                zero_filled_baseline_bytes.saturating_add(*size_bytes);
+                            let uncounted_zeroed = post_sz.min(*size_bytes);
+                            baseline_byte_loss =
+                                baseline_byte_loss.saturating_add(uncounted_zeroed);
+                            if *size_bytes > 0 {
+                                wiped_or_zeroed_files += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if baseline_files > 0 {
+        if post_files < baseline_files {
+            let deleted_net = (baseline_files - post_files) as u64;
+            let ratio_bps = ((deleted_net as u128 * 10_000) / (baseline_files as u128)) as u32;
+            let exceeded = (baseline_files >= 2
+                && ratio_bps > policy.max_net_file_deletion_ratio_bps)
+                || (post_files == 0 && policy.max_net_file_deletion_ratio_bps < 10_000);
+            if exceeded {
+                report.blast_radius_exceeded = true;
+                report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+                    metric: "net_file_deletion_ratio_bps".to_string(),
+                    observed: ratio_bps as u64,
+                    limit: policy.max_net_file_deletion_ratio_bps as u64,
+                    detail: format!(
+                        "net file count dropped from {baseline_files} to {post_files} ({ratio_bps} bps > limit {} bps)",
+                        policy.max_net_file_deletion_ratio_bps
+                    ),
+                });
+            }
+        }
+
+        if baseline_total_bytes > 0 && baseline_byte_loss > 0 {
+            let shrunk_bps =
+                ((baseline_byte_loss as u128 * 10_000) / (baseline_total_bytes as u128)) as u32;
+            let exceeded = (baseline_total_bytes >= MIN_BASELINE_BYTES_FOR_RATIO_CAPS
+                && shrunk_bps > policy.max_inplace_shrunk_bytes_ratio_bps)
+                || (wiped_or_zeroed_files > 0
+                    && post_total_bytes == 0
+                    && policy.max_inplace_shrunk_bytes_ratio_bps < 10_000)
+                || (zero_filled_baseline_files > 0
+                    && zero_filled_baseline_bytes == baseline_total_bytes
+                    && policy.max_inplace_shrunk_bytes_ratio_bps < 10_000);
+            if exceeded {
+                report.blast_radius_exceeded = true;
+                report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+                    metric: "inplace_shrunk_bytes_ratio_bps".to_string(),
+                    observed: shrunk_bps as u64,
+                    limit: policy.max_inplace_shrunk_bytes_ratio_bps as u64,
+                    detail: format!(
+                        "baseline byte loss (truncation/delete/zero-fill) lost {baseline_byte_loss}/{baseline_total_bytes} bytes across {wiped_or_zeroed_files} wiped/zeroed file(s) ({shrunk_bps} bps > limit {} bps)",
+                        policy.max_inplace_shrunk_bytes_ratio_bps
+                    ),
+                });
+            }
+        }
+
+        if baseline_total_bytes > 0 && post_total_bytes < baseline_total_bytes {
+            let lost_net = baseline_total_bytes - post_total_bytes;
+            let net_bps =
+                ((lost_net as u128 * 10_000) / (baseline_total_bytes as u128)) as u32;
+            let exceeded = (baseline_total_bytes >= MIN_BASELINE_BYTES_FOR_RATIO_CAPS
+                && net_bps > policy.max_net_byte_shrink_ratio_bps)
+                || (post_total_bytes == 0 && policy.max_net_byte_shrink_ratio_bps < 10_000);
+            if exceeded {
+                report.blast_radius_exceeded = true;
+                report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+                    metric: "net_byte_shrink_ratio_bps".to_string(),
+                    observed: net_bps as u64,
+                    limit: policy.max_net_byte_shrink_ratio_bps as u64,
+                    detail: format!(
+                        "net workspace bytes dropped from {baseline_total_bytes} to {post_total_bytes} ({net_bps} bps > limit {} bps)",
+                        policy.max_net_byte_shrink_ratio_bps
+                    ),
+                });
+            }
+        }
+
+        if baseline_files >= MIN_BASELINE_FILES_FOR_OVERWRITE_CAPS
+            && baseline_total_bytes >= MIN_BASELINE_BYTES_FOR_RATIO_CAPS
+        {
+            if overwritten_baseline_files > 0 {
+                let ov_files_bps = ((overwritten_baseline_files as u128 * 10_000)
+                    / (baseline_files as u128)) as u32;
+                if ov_files_bps > policy.max_baseline_overwrite_files_ratio_bps {
+                    report.blast_radius_exceeded = true;
+                    report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+                        metric: "baseline_overwrite_files_ratio_bps".to_string(),
+                        observed: ov_files_bps as u64,
+                        limit: policy.max_baseline_overwrite_files_ratio_bps as u64,
+                        detail: format!(
+                            "baseline files overwritten with changed content ({overwritten_baseline_files}/{baseline_files}, {ov_files_bps} bps > limit {} bps)",
+                            policy.max_baseline_overwrite_files_ratio_bps
+                        ),
+                    });
+                }
+            }
+            if overwritten_baseline_bytes > 0 {
+                let ov_bytes_bps = ((overwritten_baseline_bytes as u128 * 10_000)
+                    / (baseline_total_bytes as u128)) as u32;
+                if ov_bytes_bps > policy.max_baseline_overwrite_bytes_ratio_bps {
+                    report.blast_radius_exceeded = true;
+                    report.violations.push(UpperdirViolation::BlastRadiusExceeded {
+                        metric: "baseline_overwrite_bytes_ratio_bps".to_string(),
+                        observed: ov_bytes_bps as u64,
+                        limit: policy.max_baseline_overwrite_bytes_ratio_bps as u64,
+                        detail: format!(
+                            "baseline bytes overwritten with changed content ({overwritten_baseline_bytes}/{baseline_total_bytes}, {ov_bytes_bps} bps > limit {} bps)",
+                            policy.max_baseline_overwrite_bytes_ratio_bps
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1861,15 +2576,208 @@ pub fn compute_expected_post_tree_v2(
     Ok((merged, jcs, sha))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromoteFaultInjection {
+    None,
+    FailAfterWhiteoutsBeforeFiles,
+    FailAfterFirstFileWrite,
+}
+
+fn is_path_touched_by_upperdir(
+    lp: &str,
+    le_is_file: bool,
+    upperdir_entries: &[CanonicalTreeEntry],
+) -> bool {
+    upperdir_entries.iter().any(|ue| match ue {
+        CanonicalTreeEntry::Whiteout { path: w } => lp == w || lp.starts_with(&format!("{w}/")),
+        CanonicalTreeEntry::Dir {
+            path: d,
+            opaque: true,
+            ..
+        } => lp == d || lp.starts_with(&format!("{d}/")),
+        CanonicalTreeEntry::Dir {
+            path: d,
+            opaque: false,
+            ..
+        } => {
+            lp == d
+                || (le_is_file && d.starts_with(&format!("{lp}/")))
+        }
+        CanonicalTreeEntry::File { path: f, .. } => {
+            lp == f
+                || lp.starts_with(&format!("{f}/"))
+                || (le_is_file && f.starts_with(&format!("{lp}/")))
+        }
+    })
+}
+
+fn verify_pinned_lowerdir_matches_path(
+    pinned: &PinnedWorkspaceRoot,
+    lowerdir_path: &Path,
+) -> Result<(), SupervisorError> {
+    let pinned_st = fstat_fd(pinned.raw_fd()).map_err(|e| {
+        SupervisorError::ScopeOperationFailed(format!("fstat pinned lowerdir fd: {e}"))
+    })?;
+    let c_path = CString::new(lowerdir_path.as_os_str().as_bytes()).map_err(|_| {
+        SupervisorError::ScopeOperationFailed("lowerdir path contains NUL".to_string())
+    })?;
+    let path_raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if path_raw < 0 {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "LOWERDIR_PATH_OPEN_FAILED '{}': {}",
+            lowerdir_path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let path_fd = unsafe { OwnedFd::from_raw_fd(path_raw) };
+    let path_st = fstat_fd(path_fd.as_raw_fd()).map_err(|e| {
+        SupervisorError::ScopeOperationFailed(format!("fstat lowerdir path: {e}"))
+    })?;
+    if pinned_st.st_dev != path_st.st_dev || pinned_st.st_ino != path_st.st_ino {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "LOWERDIR_INODE_MISMATCH: pinned=(dev={},ino={}) != path '{}' (dev={},ino={})",
+            pinned_st.st_dev,
+            pinned_st.st_ino,
+            lowerdir_path.display(),
+            path_st.st_dev,
+            path_st.st_ino
+        )));
+    }
+    Ok(())
+}
+
+fn create_exclusive_0700_backup_dir(backup_parent: &Path) -> Result<(PathBuf, PinnedWorkspaceRoot), SupervisorError> {
+    let parent_lmeta = fs::symlink_metadata(backup_parent).map_err(|e| {
+        SupervisorError::ScopeOperationFailed(format!(
+            "lstat backup parent '{}': {e}",
+            backup_parent.display()
+        ))
+    })?;
+    if parent_lmeta.file_type().is_symlink() || !parent_lmeta.file_type().is_dir() {
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "backup parent '{}' must be a real non-symlink directory",
+            backup_parent.display()
+        )));
+    }
+
+    let pid = std::process::id();
+    let expected_uid = unsafe { libc::geteuid() };
+    for _ in 0..64 {
+        let seq = COMMIT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let backup_dir = backup_parent.join(format!(".acdcr_promote_backup_{pid}_{seq}"));
+        let c_dir = CString::new(backup_dir.as_os_str().as_bytes()).map_err(|_| {
+            SupervisorError::ScopeOperationFailed("backup_dir path contains NUL".to_string())
+        })?;
+        // POSIX mkdir() fails atomically with EEXIST if name already exists (O_EXCL semantics).
+        let rc = unsafe { libc::mkdir(c_dir.as_ptr(), 0o700) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                continue;
+            }
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "mkdir exclusive 0700 backup dir '{}': {err}",
+                backup_dir.display()
+            )));
+        }
+        let pinned = PinnedWorkspaceRoot::open(&backup_dir).map_err(|e| {
+            let _ = fs::remove_dir(&backup_dir);
+            e
+        })?;
+        if let Err(e) = fchmod_fd(pinned.raw_fd(), 0o700) {
+            drop(pinned);
+            let _ = fs::remove_dir(&backup_dir);
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "fchmod 0700 backup dir '{}': {e}",
+                backup_dir.display()
+            )));
+        }
+        let st = fstat_fd(pinned.raw_fd()).map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!(
+                "fstat backup dir '{}': {e}",
+                backup_dir.display()
+            ))
+        })?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != expected_uid
+            || (st.st_mode & 0o777) != 0o700
+        {
+            drop(pinned);
+            let _ = fs::remove_dir(&backup_dir);
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "backup dir '{}' failed 0700/owner verification (uid={}, mode=0o{:o})",
+                backup_dir.display(),
+                st.st_uid,
+                st.st_mode & 0o777
+            )));
+        }
+        return Ok((backup_dir, pinned));
+    }
+    Err(SupervisorError::ScopeOperationFailed(
+        "exhausted retries creating exclusive 0700 promotion backup dir".to_string(),
+    ))
+}
+
 /// Atomically promotes a validated `upperdir` into `lowerdir` strictly via `PinnedWorkspaceRoot`
 /// (`openat2` + temp file + `fchmod(mode & 0o777)` + `fsync` + `renameat2` + `fsync(dir)` +
-/// pinned `unlinkat` for whiteouts/opaque dirs), then re-walks `lowerdir` and asserts
-/// `actual_lowerdir_post_tree_sha256 == expected_post_tree_sha256` (`SPEC-C2-006`).
+/// pinned `unlinkat` for whiteouts/opaque dirs) with a targeted `0700` backup directory,
+/// re-verifying `upperdir_diff_sha256` immediately before promotion and rolling back all touched
+/// paths on any failure (`SPEC-C2-006`).
 pub fn promote_validated_upperdir_to_lowerdir(
     lowerdir: &Path,
     upperdir: &Path,
     inspection: &UpperdirInspectionReport,
     expected_post_tree_sha256: &str,
+) -> Result<String, SupervisorError> {
+    promote_validated_upperdir_to_lowerdir_with_fault(
+        lowerdir,
+        upperdir,
+        inspection,
+        expected_post_tree_sha256,
+        PromoteFaultInjection::None,
+    )
+}
+
+pub fn promote_validated_upperdir_to_lowerdir_with_fault(
+    lowerdir: &Path,
+    upperdir: &Path,
+    inspection: &UpperdirInspectionReport,
+    expected_post_tree_sha256: &str,
+    fault: PromoteFaultInjection,
+) -> Result<String, SupervisorError> {
+    let pinned_lower = PinnedWorkspaceRoot::open(lowerdir)?;
+    let backup_parent = lowerdir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/var/tmp"));
+    promote_validated_upperdir_to_pinned_lowerdir_with_fault(
+        &pinned_lower,
+        Some(lowerdir),
+        upperdir,
+        backup_parent,
+        inspection,
+        expected_post_tree_sha256,
+        fault,
+    )
+}
+
+/// Pinned-fd promotion into `pinned_lower` with `st_dev`/`st_ino` verification against
+/// `lowerdir_check_path` and exclusive `0700` rollback backup directory created strictly inside
+/// supervisor-owned `backup_parent_dir` (e.g., `host_run_dir`). Preserves `backup_dir` and
+/// returns its path if rollback fails (`restored_pre_match == false`).
+pub fn promote_validated_upperdir_to_pinned_lowerdir_with_fault(
+    pinned_lower: &PinnedWorkspaceRoot,
+    lowerdir_check_path: Option<&Path>,
+    upperdir: &Path,
+    backup_parent_dir: &Path,
+    inspection: &UpperdirInspectionReport,
+    expected_post_tree_sha256: &str,
+    fault: PromoteFaultInjection,
 ) -> Result<String, SupervisorError> {
     if !inspection.commit_allowed() {
         return Err(SupervisorError::ScopeOperationFailed(format!(
@@ -1877,52 +2785,255 @@ pub fn promote_validated_upperdir_to_lowerdir(
             inspection.violations.len()
         )));
     }
-    let pinned_lower = PinnedWorkspaceRoot::open(lowerdir)?;
-    let pinned_upper = PinnedWorkspaceRoot::open(upperdir)?;
-
-    // 1. Apply directories shallowest-first (handling opaque clears and mode masking)
-    let mut dirs: Vec<&CanonicalTreeEntry> = inspection
-        .upperdir_entries
-        .iter()
-        .filter(|e| matches!(e, CanonicalTreeEntry::Dir { .. }))
-        .collect();
-    dirs.sort_by_key(|e| (e.path().matches('/').count(), e.path().to_string()));
-    for d in dirs {
-        if let CanonicalTreeEntry::Dir { path, mode, opaque } = d {
-            if *opaque {
-                pinned_lower.clear_dir_children_beneath(path)?;
-            }
-            let dir_fd = pinned_lower.ensure_dir_beneath(path, mode & 0o777)?;
-            fchmod_fd(dir_fd.as_raw_fd(), mode & 0o777).map_err(|e| {
-                SupervisorError::ScopeOperationFailed(format!("fchmod promoted dir '{path}': {e}"))
-            })?;
-            let _ = fsync_fd(dir_fd.as_raw_fd());
-        }
+    if let Some(check_path) = lowerdir_check_path {
+        verify_pinned_lowerdir_matches_path(pinned_lower, check_path)?;
     }
 
-    // 2. Apply whiteouts via pinned unlinkat
-    for e in &inspection.upperdir_entries {
-        if let CanonicalTreeEntry::Whiteout { path } = e {
-            pinned_lower.remove_path_beneath(path)?;
-        }
-    }
-
-    // 3. Apply regular files via pinned openat2 + temp file + fchmod + fsync + renameat2 + fsync(dir)
-    for e in &inspection.upperdir_entries {
-        if let CanonicalTreeEntry::File { path, mode, .. } = e {
-            let (src_fd, _) = pinned_upper.open_reg_read_beneath(path)?;
-            pinned_lower.atomic_write_file_beneath(path, src_fd.as_raw_fd(), mode & 0o777)?;
-        }
-    }
-
-    // 4. Re-walk on-disk lowerdir and assert actual == expected
-    let (_, _, actual_post_sha256) = walk_lowerdir_canonical_tree_v2(lowerdir)?;
-    if actual_post_sha256 != expected_post_tree_sha256 {
+    // Re-verify upperdir_diff_sha256 & hard entry types immediately before promotion
+    let recheck = inspect_upperdir_for_commit(
+        upperdir,
+        &WorkspaceCommitPolicy::default(),
+        &HashSet::new(),
+    )?;
+    if recheck.hard_entry_type_violated
+        || recheck.upperdir_diff_sha256 != inspection.upperdir_diff_sha256
+    {
         return Err(SupervisorError::ScopeOperationFailed(format!(
-            "POST_COMMIT_TREE_HASH_MISMATCH: actual={actual_post_sha256} != expected={expected_post_tree_sha256}"
+            "UPPERDIR_TOCTOU_DRIFT_BEFORE_PROMOTE: staged={} != current={} (hard_viol={})",
+            inspection.upperdir_diff_sha256,
+            recheck.upperdir_diff_sha256,
+            recheck.hard_entry_type_violated
         )));
     }
-    Ok(actual_post_sha256)
+
+    let pinned_upper = PinnedWorkspaceRoot::open(upperdir)?;
+
+    // Snapshot pre-commit lowerdir entries strictly through pinned_lower and create an exclusive
+    // 0700 backup directory inside supervisor-owned backup_parent_dir.
+    let (pre_entries, _, pre_sha256) = walk_pinned_workspace_canonical_tree_v2(pinned_lower)?;
+    let pre_paths: HashSet<&str> = pre_entries.iter().map(|e| e.path()).collect();
+
+    let (backup_dir, pinned_backup) = create_exclusive_0700_backup_dir(backup_parent_dir)?;
+
+    let mut backed_up_dirs: Vec<(String, u32)> = Vec::new();
+    let mut backed_up_files: Vec<(String, u32)> = Vec::new();
+    let mut touched_opaque_or_modified_dirs: HashSet<String> = HashSet::new();
+
+    for ue in &inspection.upperdir_entries {
+        if let CanonicalTreeEntry::Dir {
+            path,
+            opaque: true,
+            ..
+        } = ue
+        {
+            touched_opaque_or_modified_dirs.insert(path.clone());
+        }
+    }
+
+    let backup_setup_res: Result<(), SupervisorError> = (|| {
+        // Backup touched dirs first (shallowest first) with writable 0o700 in backup dir
+        let mut touched_pre_dirs: Vec<(&str, u32)> = pre_entries
+            .iter()
+            .filter_map(|e| match e {
+                CanonicalTreeEntry::Dir { path, mode, .. }
+                    if is_path_touched_by_upperdir(path, false, &inspection.upperdir_entries) =>
+                {
+                    Some((path.as_str(), *mode & 0o777))
+                }
+                _ => None,
+            })
+            .collect();
+        touched_pre_dirs.sort_by_key(|(p, _)| (p.matches('/').count(), *p));
+        for (path, mode) in touched_pre_dirs {
+            let _ = pinned_backup.ensure_dir_beneath(path, 0o700)?;
+            backed_up_dirs.push((path.to_string(), mode));
+        }
+
+        // Backup touched regular files via pinned openat2
+        for e in &pre_entries {
+            if let CanonicalTreeEntry::File { path, mode, .. } = e {
+                if is_path_touched_by_upperdir(path, true, &inspection.upperdir_entries) {
+                    let (src_fd, _) = pinned_lower.open_reg_read_beneath(path)?;
+                    pinned_backup.atomic_write_file_beneath(path, src_fd.as_raw_fd(), 0o600)?;
+                    backed_up_files.push((path.clone(), *mode & 0o777));
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = backup_setup_res {
+        drop(pinned_backup);
+        let _ = fs::remove_dir_all(&backup_dir);
+        return Err(SupervisorError::ScopeOperationFailed(format!(
+            "PROMOTE_BACKUP_FAILED (lowerdir untouched): {e}"
+        )));
+    }
+
+    // Track every path (including newly created parent dirs) introduced by upperdir that did not
+    // exist in pre_entries so rollback removes them cleanly.
+    let mut newly_created_paths: Vec<String> = Vec::new();
+    let mut seen_new: HashSet<String> = HashSet::new();
+    for ue in &inspection.upperdir_entries {
+        if matches!(ue, CanonicalTreeEntry::Whiteout { .. }) {
+            continue;
+        }
+        let mut cur = String::new();
+        for seg in ue.path().split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            if !pre_paths.contains(cur.as_str()) && seen_new.insert(cur.clone()) {
+                newly_created_paths.push(cur.clone());
+            }
+        }
+    }
+    // Remove deepest-first on rollback
+    newly_created_paths.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| b.cmp(a))
+    });
+
+    let apply_res: Result<String, SupervisorError> = (|| {
+        // 1. Apply directories shallowest-first (handling opaque clears and mode masking)
+        let mut dirs: Vec<&CanonicalTreeEntry> = inspection
+            .upperdir_entries
+            .iter()
+            .filter(|e| matches!(e, CanonicalTreeEntry::Dir { .. }))
+            .collect();
+        dirs.sort_by_key(|e| (e.path().matches('/').count(), e.path().to_string()));
+        for d in dirs {
+            if let CanonicalTreeEntry::Dir { path, mode, opaque } = d {
+                if *opaque {
+                    pinned_lower.clear_dir_children_beneath(path)?;
+                }
+                let dir_fd = pinned_lower.ensure_dir_beneath(path, mode & 0o777)?;
+                fchmod_fd(dir_fd.as_raw_fd(), mode & 0o777).map_err(|e| {
+                    SupervisorError::ScopeOperationFailed(format!(
+                        "fchmod promoted dir '{path}': {e}"
+                    ))
+                })?;
+                let _ = fsync_fd(dir_fd.as_raw_fd());
+            }
+        }
+
+        // 2. Apply whiteouts via pinned unlinkat
+        for e in &inspection.upperdir_entries {
+            if let CanonicalTreeEntry::Whiteout { path } = e {
+                pinned_lower.remove_path_beneath(path)?;
+            }
+        }
+        if fault == PromoteFaultInjection::FailAfterWhiteoutsBeforeFiles {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "INJECTED_PROMOTE_FAULT: failed after whiteouts before file writes".to_string(),
+            ));
+        }
+
+        // 3. Apply regular files via pinned openat2 + temp file + fchmod + fsync + renameat2 + fsync(dir)
+        let mut files_written = 0usize;
+        for e in &inspection.upperdir_entries {
+            if let CanonicalTreeEntry::File { path, mode, .. } = e {
+                let (src_fd, _) = pinned_upper.open_reg_read_beneath(path)?;
+                pinned_lower.atomic_write_file_beneath(path, src_fd.as_raw_fd(), mode & 0o777)?;
+                files_written += 1;
+                if fault == PromoteFaultInjection::FailAfterFirstFileWrite && files_written == 1 {
+                    return Err(SupervisorError::ScopeOperationFailed(
+                        "INJECTED_PROMOTE_FAULT: failed after first file write".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 4. Re-walk on-disk pinned lowerdir and assert actual == expected
+        let (_, _, actual_post_sha256) = walk_pinned_workspace_canonical_tree_v2(pinned_lower)?;
+        if actual_post_sha256 != expected_post_tree_sha256 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "POST_COMMIT_TREE_HASH_MISMATCH: actual={actual_post_sha256} != expected={expected_post_tree_sha256}"
+            )));
+        }
+        Ok(actual_post_sha256)
+    })();
+
+    match apply_res {
+        Ok(actual_post_sha256) => {
+            drop(pinned_backup);
+            let _ = fs::remove_dir_all(&backup_dir);
+            Ok(actual_post_sha256)
+        }
+        Err(promote_err) => {
+            // Rollback: restore all touched lowerdir paths from the 0700 backup dir strictly via
+            // pinned_lower, tracking EVERY restore error. Only delete backup_dir when restore
+            // fully succeeds (`restored_pre_match == true`); otherwise preserve backup_dir!
+            let mut restore_errors: Vec<String> = Vec::new();
+            for rel in &newly_created_paths {
+                if let Err(e) = pinned_lower.remove_path_beneath(rel) {
+                    restore_errors.push(format!("remove new '{rel}': {e}"));
+                }
+            }
+            for odir in &touched_opaque_or_modified_dirs {
+                if let Err(e) = pinned_lower.clear_dir_children_beneath(odir) {
+                    restore_errors.push(format!("clear opaque '{odir}': {e}"));
+                }
+            }
+            // Recreate backed-up dirs shallowest-first with 0o700 so children can be restored
+            for (dpath, _) in &backed_up_dirs {
+                match pinned_lower.ensure_dir_beneath(dpath, 0o700) {
+                    Ok(dfd) => {
+                        if let Err(e) = fchmod_fd(dfd.as_raw_fd(), 0o700) {
+                            restore_errors.push(format!("chmod 0700 dir '{dpath}': {e}"));
+                        }
+                    }
+                    Err(e) => restore_errors.push(format!("ensure dir '{dpath}': {e}")),
+                }
+            }
+            // Restore backed-up regular files with their exact original modes
+            for (fpath, orig_mode) in &backed_up_files {
+                match pinned_backup.open_reg_read_beneath(fpath) {
+                    Ok((bsrc, _)) => {
+                        if let Err(e) = pinned_lower.atomic_write_file_beneath(
+                            fpath,
+                            bsrc.as_raw_fd(),
+                            *orig_mode & 0o777,
+                        ) {
+                            restore_errors.push(format!("restore file '{fpath}': {e}"));
+                        }
+                    }
+                    Err(e) => restore_errors.push(format!("open backup file '{fpath}': {e}")),
+                }
+            }
+            // Re-apply original modes on backed-up dirs deepest-first (supports 0o555 subdirs)
+            for (dpath, orig_mode) in backed_up_dirs.iter().rev() {
+                match pinned_lower.open_dir_beneath(dpath) {
+                    Ok(dfd) => {
+                        if let Err(e) = fchmod_fd(dfd.as_raw_fd(), *orig_mode & 0o777) {
+                            restore_errors.push(format!("restore mode dir '{dpath}': {e}"));
+                        }
+                        let _ = fsync_fd(dfd.as_raw_fd());
+                    }
+                    Err(e) => restore_errors.push(format!("open restored dir '{dpath}': {e}")),
+                }
+            }
+            drop(pinned_backup);
+            let restored_pre_match = restore_errors.is_empty()
+                && walk_pinned_workspace_canonical_tree_v2(pinned_lower)
+                    .map(|(_, _, sha)| sha == pre_sha256)
+                    .unwrap_or(false);
+            if restored_pre_match {
+                let _ = fs::remove_dir_all(&backup_dir);
+                Err(SupervisorError::ScopeOperationFailed(format!(
+                    "PROMOTE_FAILED_ROLLED_BACK (restored_pre_match=true): {promote_err}"
+                )))
+            } else {
+                Err(SupervisorError::ScopeOperationFailed(format!(
+                    "PROMOTE_FAILED_ROLLED_BACK (restored_pre_match=false, backup_preserved_at={}, restore_errors={restore_errors:?}): {promote_err}",
+                    backup_dir.display()
+                )))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,7 +3062,9 @@ pub struct ActiveOverlaySlot {
     pub scope_id: String,
     pub scope_dir: PathBuf,
     pub slot_id: String,
+    pub host_run_dir: PathBuf,
     pub lowerdir: PathBuf,
+    pub lowerdir_opath_fd: OwnedFd,
     pub upperdir: PathBuf,
     pub workdir: PathBuf,
     pub merged_dir: PathBuf,
@@ -1962,6 +3075,7 @@ pub struct ActiveOverlaySlot {
     pub gid: u32,
     pub lowerdir_pre_tree_sha256: String,
     pub lowerdir_pre_entries: Vec<CanonicalTreeEntry>,
+    pub quiesced_frozen_confirmed: bool,
     pub mntns_fd: Option<OwnedFd>,
     pub netns_fd: Option<OwnedFd>,
 }
@@ -1992,6 +3106,7 @@ pub struct InSlotShellExecReceipt {
 
 #[derive(Debug, Clone)]
 pub struct QuiescenceReceipt {
+    pub cgroup_frozen_confirmed: bool,
     pub cgroup_procs_empty: bool,
     pub overlay_merged_unmounted: bool,
     pub host_mountinfo_zero_leaks: bool,
@@ -2020,14 +3135,88 @@ pub struct OverlayDispositionReceipt {
     pub lowerdir_zero_bytes_modified: bool,
 }
 
+struct MountInfoFields<'a> {
+    mount_point: &'a [u8],
+    mount_opts: &'a [u8],
+    fs_type: &'a [u8],
+    super_opts: &'a [u8],
+}
+
+/// Zero-allocation structured parser for a single `/proc/self/mountinfo` line.
+/// Format: `id parent dev root mount_point mount_opts [opt_fields...] - fs_type source super_opts`
+fn parse_mountinfo_line_fields(line: &[u8]) -> Option<MountInfoFields<'_>> {
+    let mut fields = line.split(|&b| b == b' ').filter(|s| !s.is_empty());
+    let _id = fields.next()?;
+    let _parent = fields.next()?;
+    let _dev = fields.next()?;
+    let _root = fields.next()?;
+    let mount_point = fields.next()?;
+    let mount_opts = fields.next()?;
+    loop {
+        let tok = fields.next()?;
+        if tok == b"-" {
+            break;
+        }
+    }
+    let fs_type = fields.next()?;
+    let _source = fields.next()?;
+    let super_opts = fields.next().unwrap_or(b"");
+    Some(MountInfoFields {
+        mount_point,
+        mount_opts,
+        fs_type,
+        super_opts,
+    })
+}
+
+fn has_csv_mount_opt(opts: &[u8], needle: &[u8]) -> bool {
+    opts.split(|&b| b == b',').any(|tok| tok == needle)
+}
+
+fn unescape_mountinfo_path(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 3 < raw.len() {
+            let d1 = raw[i + 1];
+            let d2 = raw[i + 2];
+            let d3 = raw[i + 3];
+            if (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+                && (b'0'..=b'7').contains(&d3)
+            {
+                let val = ((d1 - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
 fn check_host_mountinfo_clean(paths: &[&Path]) -> Result<bool, SupervisorError> {
-    let raw = fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+    let raw = fs::read("/proc/self/mountinfo").map_err(|e| {
         SupervisorError::ScopeOperationFailed(format!("read /proc/self/mountinfo: {e}"))
     })?;
-    for p in paths {
-        let needle = p.to_string_lossy();
-        if raw.contains(needle.as_ref()) {
-            return Ok(false);
+    for line in raw.split(|&b| b == b'\n') {
+        let Some(mi) = parse_mountinfo_line_fields(line) else {
+            continue;
+        };
+        let mp = unescape_mountinfo_path(mi.mount_point);
+        for p in paths {
+            let pb = p.as_os_str().as_bytes();
+            if mp == pb {
+                return Ok(false);
+            }
+            if mi.fs_type == b"overlay"
+                && !pb.is_empty()
+                && mi.super_opts.windows(pb.len()).any(|w| w == pb)
+            {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -2051,6 +3240,61 @@ fn read_cgroup_populated_zero(scope_dir: &Path) -> Result<bool, SupervisorError>
         }
     }
     Ok(false)
+}
+
+/// Async-signal-safe FD scrubber for Child B (which never calls `execve`):
+/// redirects `0..=2` to `/dev/null` and immediately closes ALL other file descriptors
+/// `>= 3` except `keep_fd` (the loopback listener socket) so `lowerdir_opath_fd` and any
+/// inherited host/supervisor FDs cannot remain open in the untrusted forwarder process.
+unsafe fn scrub_child_b_fds_keep_only_noalloc(keep_fd: RawFd) {
+    let devnull = b"/dev/null\0";
+    let nfd = libc::open(devnull.as_ptr() as *const libc::c_char, libc::O_RDWR);
+    if nfd >= 0 {
+        for std_fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            if std_fd != keep_fd && nfd != std_fd {
+                let _ = libc::dup2(nfd, std_fd);
+            }
+        }
+        if nfd > 2 && nfd != keep_fd {
+            libc::close(nfd);
+        }
+    }
+
+    let clamped_max_fd = || -> i32 {
+        let mut rlim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            let clamped = (rlim.rlim_cur as u64).min(65_536).max(1_024);
+            clamped as i32
+        } else {
+            4096
+        }
+    };
+
+    let cr_low = if keep_fd > 3 {
+        libc::syscall(libc::SYS_close_range, 3u32, (keep_fd - 1) as u32, 0u32)
+    } else {
+        0
+    };
+    let cr_high = if keep_fd >= 3 {
+        libc::syscall(
+            libc::SYS_close_range,
+            (keep_fd as u32).saturating_add(1),
+            u32::MAX,
+            0u32,
+        )
+    } else {
+        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32)
+    };
+    if cr_low != 0 || cr_high != 0 {
+        let max_fd = clamped_max_fd();
+        let mut fd = 3;
+        while fd < max_fd {
+            if fd != keep_fd {
+                libc::close(fd);
+            }
+            fd += 1;
+        }
+    }
 }
 
 /// Async-signal-safe pre-`execve` FD scrubber: redirects `STDIN_FILENO` to `/dev/null`, moves
@@ -2084,15 +3328,19 @@ unsafe fn scrub_child_fds_before_exec_noalloc(exec_err_write_fd: RawFd) -> RawFd
     };
 
     let close_start: u32 = if err_fd == 3 { 4 } else { 3 };
+    let clamped_max_fd = || -> i32 {
+        let mut rlim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            let clamped = (rlim.rlim_cur as u64).min(65_536).max(1_024);
+            clamped as i32
+        } else {
+            4096
+        }
+    };
     if err_fd == 3 {
         let cr = libc::syscall(libc::SYS_close_range, close_start, u32::MAX, 0u32);
         if cr != 0 {
-            let mut rlim: libc::rlimit = std::mem::zeroed();
-            let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
-                (rlim.rlim_cur as i32).min(65536).max(1024)
-            } else {
-                4096
-            };
+            let max_fd = clamped_max_fd();
             let mut fd = 4;
             while fd < max_fd {
                 libc::close(fd);
@@ -2100,18 +3348,30 @@ unsafe fn scrub_child_fds_before_exec_noalloc(exec_err_write_fd: RawFd) -> RawFd
             }
         }
     } else {
-        let mut rlim: libc::rlimit = std::mem::zeroed();
-        let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
-            (rlim.rlim_cur as i32).min(65536).max(1024)
+        let cr_low = if err_fd > 3 {
+            libc::syscall(libc::SYS_close_range, 3u32, (err_fd - 1) as u32, 0u32)
         } else {
-            4096
+            0
         };
-        let mut fd = 3;
-        while fd < max_fd {
-            if fd != err_fd {
-                libc::close(fd);
+        let cr_high = if err_fd >= 0 {
+            libc::syscall(
+                libc::SYS_close_range,
+                (err_fd as u32).saturating_add(1),
+                u32::MAX,
+                0u32,
+            )
+        } else {
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32)
+        };
+        if cr_low != 0 || cr_high != 0 {
+            let max_fd = clamped_max_fd();
+            let mut fd = 3;
+            while fd < max_fd {
+                if fd != err_fd {
+                    libc::close(fd);
+                }
+                fd += 1;
             }
-            fd += 1;
         }
     }
     err_fd
@@ -2294,8 +3554,35 @@ impl OsSupervisor {
             })?;
         }
 
+        // Pin an O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC dirfd to lowerdir at spawn
+        let c_lower_pin = CString::new(cfg.lowerdir.as_os_str().as_bytes()).map_err(|_| {
+            SupervisorError::ScopeOperationFailed("lowerdir contains NUL".to_string())
+        })?;
+        let lower_raw_fd = unsafe {
+            libc::open(
+                c_lower_pin.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if lower_raw_fd < 0 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "pin lowerdir O_PATH fd {}: {}",
+                cfg.lowerdir.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let lowerdir_opath_fd = unsafe { OwnedFd::from_raw_fd(lower_raw_fd) };
+        let lst = fstat_fd(lowerdir_opath_fd.as_raw_fd()).map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!("fstat lowerdir O_PATH fd: {e}"))
+        })?;
+        if (lst.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "pinned lowerdir O_PATH fd is not a directory".to_string(),
+            ));
+        }
+
         let (lowerdir_pre_entries, _, lowerdir_pre_tree_sha256) =
-            walk_lowerdir_canonical_tree_v2(&cfg.lowerdir)?;
+            walk_lowerdir_pinned_fd_canonical_tree_v2(lowerdir_opath_fd.as_raw_fd())?;
 
         // 3. Create child cgroup v2
         let scope_dir = self.parent_cgroup.join(scope_id);
@@ -2316,13 +3603,17 @@ impl OsSupervisor {
         let c_tmpfs = CString::new("tmpfs").unwrap();
         let c_tmpfs_mask_opts = CString::new("size=4k,mode=0000").unwrap();
         let c_tmpfs_ipc_opts = CString::new("size=64k,mode=0755").unwrap();
+        let c_tmpfs_tmp_opts = CString::new("mode=1777,size=268435456").unwrap();
+        let c_tmpfs_shm_opts = CString::new("mode=1777,size=67108864").unwrap();
+        let c_tmp = CString::new("/tmp").unwrap();
+        let c_dev_shm = CString::new("/dev/shm").unwrap();
         let c_run_acdcr = CString::new("/run/acdcr").unwrap();
         let c_guest_uds = CString::new("/run/acdcr/broker.sock").unwrap();
         let c_merged = CString::new(cfg.merged_dir.as_os_str().as_bytes()).unwrap();
         let c_host_run_dir = CString::new(cfg.host_run_dir.as_os_str().as_bytes()).unwrap();
         let c_lowerdir = CString::new(cfg.lowerdir.as_os_str().as_bytes()).unwrap();
         let ovl_opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
+            "lowerdir={},upperdir={},workdir={},metacopy=off,redirect_dir=off,index=off",
             cfg.lowerdir.display(),
             upperdir.display(),
             workdir.display()
@@ -2393,11 +3684,14 @@ impl OsSupervisor {
                 }
             }
 
+            let lower_raw_fd_for_child_close = lowerdir_opath_fd.as_raw_fd();
             let child_a_pid = libc::fork();
             if child_a_pid < 0 {
                 return Err(SupervisorError::ScopeOperationFailed("fork failed".to_string()));
             }
             if child_a_pid == 0 {
+                // Immediately drop supervisor's pinned lowerdir O_PATH fd in child before any mount/fork
+                libc::close(lower_raw_fd_for_child_close);
                 libc::close(cg_pipe[1]);
                 libc::close(ns_ready_pipe[0]);
                 libc::close(ns_ack_pipe[1]);
@@ -2506,13 +3800,38 @@ impl OsSupervisor {
                     libc::_exit(47);
                 }
                 if cfg.mask_lowerdir_in_guest {
-                    let _ = libc::mount(
+                    if libc::mount(
                         c_tmpfs.as_ptr(),
                         c_lowerdir.as_ptr(),
                         c_tmpfs.as_ptr(),
                         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                         c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
-                    );
+                    ) != 0
+                    {
+                        libc::_exit(53);
+                    }
+                }
+
+                // 5b. Isolate /tmp and /dev/shm with private per-slot tmpfs mounts (fail closed)
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_tmp.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(55);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_dev_shm.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_shm_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(56);
                 }
 
                 // 6. Handshake so host pins /proc/<pid>/ns/{mnt,net} BEFORE privilege drop/exec
@@ -2585,14 +3904,9 @@ impl OsSupervisor {
                         libc::_exit(52);
                     }
                     if fp == 0 {
-                        libc::close(ready_pipe[1]);
-                        libc::close(exec_err_pipe[1]);
-                        if stdout_fd >= 0 {
-                            libc::close(stdout_fd);
-                        }
-                        if stderr_fd >= 0 {
-                            libc::close(stderr_fd);
-                        }
+                        // Child B never calls execve: immediately scrub ALL inherited supervisor/host
+                        // FDs (including pipes, logs, and any non-CLOEXEC/O_CLOEXEC FDs) keeping ONLY listen_fd!
+                        scrub_child_b_fds_keep_only_noalloc(listen_fd);
                         let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
                         if libc::getppid() != my_pid {
                             libc::close(listen_fd);
@@ -2659,13 +3973,13 @@ impl OsSupervisor {
                     let eb = (*libc::__errno_location()).to_le_bytes();
                     write_all_noalloc(err_fd, &eb);
                     libc::close(err_fd);
-                    libc::_exit(53);
+                    libc::_exit(57);
                 }
                 if !install_seccomp_filter_noalloc(&seccomp_filter) {
                     let eb = libc::EPERM.to_le_bytes();
                     write_all_noalloc(err_fd, &eb);
                     libc::close(err_fd);
-                    libc::_exit(54);
+                    libc::_exit(58);
                 }
                 libc::execve(prog_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 let eb = (*libc::__errno_location()).to_le_bytes();
@@ -2774,7 +4088,9 @@ impl OsSupervisor {
                 scope_id: scope_id.to_string(),
                 scope_dir,
                 slot_id: cfg.slot_id.clone(),
+                host_run_dir: cfg.host_run_dir.clone(),
                 lowerdir: cfg.lowerdir.clone(),
+                lowerdir_opath_fd,
                 upperdir,
                 workdir,
                 merged_dir: cfg.merged_dir.clone(),
@@ -2785,6 +4101,7 @@ impl OsSupervisor {
                 gid: cfg.gid,
                 lowerdir_pre_tree_sha256,
                 lowerdir_pre_entries,
+                quiesced_frozen_confirmed: false,
                 mntns_fd: Some(mntns_fd),
                 netns_fd: Some(netns_fd),
             })
@@ -3113,24 +4430,32 @@ impl OsSupervisor {
         }
     }
 
-    /// Quiesces an active overlay slot (`SPEC-C2-006(1)`): ensures all PIDs in `cgroup.procs`
-    /// have exited and been reaped (`populated 0`), explicitly unmounts OverlayFS `merged` inside
-    /// `mntns_fd`, closes namespace fds, removes child `cgroup v2`, and verifies zero leaks in
-    /// host `/proc/self/mountinfo`.
+    /// Quiesces an active overlay slot (`SPEC-C2-006(1)`): freezes `cgroup.freeze=1` and confirms
+    /// `frozen 1` in `cgroup.events`, terminates and reaps any remaining PIDs (`populated 0`),
+    /// explicitly unmounts OverlayFS `merged` inside `mntns_fd`, closes namespace fds, removes
+    /// child `cgroup v2`, and verifies zero leaks in host `/proc/self/mountinfo`.
     pub fn quiesce_and_unmount_overlay_slot(
         &self,
         slot: &mut ActiveOverlaySlot,
         force_kill: bool,
     ) -> Result<QuiescenceReceipt, SupervisorError> {
-        if force_kill {
-            if slot.agent_pid > 0 {
-                let _ = kill_sigkill_guarded(slot.agent_pid);
-            }
-            if let Some(fp) = slot.forwarder_pid {
-                let _ = kill_sigkill_guarded(fp);
-            }
+        // Step 1: Write cgroup.freeze=1 and confirm `frozen 1` in cgroup.events BEFORE any
+        // upperdir inspection or teardown so zero background tasks can mutate upperdir.
+        let fr = self.freeze_scope_bounded(&slot.scope_id, slot.agent_pid, 2_000)?;
+        if !fr.frozen_confirmed {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "FAIL_CLOSED: slot '{}' cgroup.freeze=1 not confirmed (cgroup.events={})",
+                slot.scope_id, fr.cgroup_events_raw
+            )));
         }
-        // Reap agent_pid & any child processes inside scope_dir/cgroup.procs
+        slot.quiesced_frozen_confirmed = true;
+
+        // Step 2: Terminate any remaining tasks atomically via cgroup.kill (with pidfd fallback),
+        // then thaw so dying tasks exit and drain cgroup.procs to populated 0.
+        let _ = force_kill;
+        let _ = fs::write(slot.scope_dir.join("cgroup.kill"), b"1\n");
+        let _ = fs::write(slot.scope_dir.join("cgroup.freeze"), b"0\n");
+
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if slot.agent_pid > 0 {
@@ -3142,14 +4467,30 @@ impl OsSupervisor {
             if read_cgroup_populated_zero(&slot.scope_dir)? {
                 break;
             }
-            if force_kill {
-                if let Ok(procs) = read_cgroup_procs_guarded(&slot.scope_dir) {
-                    for p in procs {
-                        let _ = kill_sigkill_guarded(p);
-                        waitpid_nohang_guarded(p);
+            let _ = fs::write(slot.scope_dir.join("cgroup.kill"), b"1\n");
+            let _ = fs::write(slot.scope_dir.join("cgroup.freeze"), b"0\n");
+            if let Ok(procs) = read_cgroup_procs_guarded(&slot.scope_dir) {
+                for p in procs {
+                    unsafe {
+                        let pidfd = libc::syscall(libc::SYS_pidfd_open, p, 0u32) as libc::c_int;
+                        if pidfd >= 0 {
+                            let still_in = read_cgroup_procs_guarded(&slot.scope_dir)
+                                .map(|cur| cur.contains(&p))
+                                .unwrap_or(false);
+                            if still_in {
+                                let _ = libc::syscall(
+                                    libc::SYS_pidfd_send_signal,
+                                    pidfd,
+                                    libc::SIGKILL,
+                                    std::ptr::null_mut::<libc::siginfo_t>(),
+                                    0u32,
+                                );
+                            }
+                            libc::close(pidfd);
+                        }
                     }
+                    waitpid_nohang_guarded(p);
                 }
-                let _ = fs::write(slot.scope_dir.join("cgroup.freeze"), b"0\n");
             }
             if Instant::now() >= deadline {
                 return Err(SupervisorError::ScopeOperationFailed(format!(
@@ -3210,6 +4551,7 @@ impl OsSupervisor {
         }
 
         Ok(QuiescenceReceipt {
+            cgroup_frozen_confirmed: true,
             cgroup_procs_empty: true,
             overlay_merged_unmounted: true,
             host_mountinfo_zero_leaks: true,
@@ -3235,12 +4577,20 @@ impl OsSupervisor {
 
         let snap_obj = JcsValue::Object(vec![
             (
+                "blast_radius_exceeded".to_string(),
+                JcsValue::Bool(inspection.blast_radius_exceeded),
+            ),
+            (
                 "captured_mono_ns".to_string(),
                 JcsValue::Integer(captured_mono_ns),
             ),
             (
                 "captured_unix_ms".to_string(),
                 JcsValue::Integer(captured_unix_ms),
+            ),
+            (
+                "modified_bytes".to_string(),
+                JcsValue::Integer(inspection.modified_bytes.min(i64::MAX as u64) as i64),
             ),
             (
                 "modified_files_count".to_string(),
@@ -3308,13 +4658,19 @@ impl OsSupervisor {
         Ok((snapshot_sha256, inspection))
     }
 
-    /// Destroys `upperdir` and `workdir`, re-hashes `lowerdir` via `openat2`, asserts
-    /// `lowerdir_post_tree_sha256 == lowerdir_pre_tree_sha256` (`0` bytes modified), and appends
-    /// `os_supervisor`-signed `WORKSPACE_OVERLAY_DISPOSITION_RECORDED` (`ATOMIC_DISCARD`).
+    /// Re-hashes `lowerdir` strictly via the spawn-pinned `O_PATH` fd (`pinned_lowerdir_fd`,
+    /// confirming `st_dev`/`st_ino` match `lowerdir`) and asserts `lowerdir_post_tree_sha256 ==
+    /// lowerdir_pre_tree_sha256` (`0` bytes modified) STRICTLY BEFORE destroying `upperdir` and
+    /// `workdir`. On drift, preserves `upperdir` on disk for forensics, appends a signed failure
+    /// disposition observation (propagating any signing error), and returns `Err`. Otherwise
+    /// destroys `upperdir`/`workdir` and appends `os_supervisor`-signed
+    /// `WORKSPACE_OVERLAY_DISPOSITION_RECORDED` (`ATOMIC_DISCARD`).
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_atomic_discard_disposition(
         &self,
         scope_id: &str,
         lowerdir: &Path,
+        pinned_lowerdir_fd: RawFd,
         upperdir: &Path,
         workdir: &Path,
         lowerdir_pre_tree_sha256: &str,
@@ -3324,6 +4680,58 @@ impl OsSupervisor {
         log: &mut EvidenceLogBuilderV2,
     ) -> Result<OverlayDispositionReceipt, SupervisorError> {
         validate_scope_id(scope_id)?;
+
+        // Verify st_dev/st_ino match and lowerdir_post == lowerdir_pre via pinned fd BEFORE deleting upperdir/workdir!
+        let pinned_lower = PinnedWorkspaceRoot::from_pinned_dir_fd(pinned_lowerdir_fd)?;
+        verify_pinned_lowerdir_matches_path(&pinned_lower, lowerdir)?;
+        let (_, _, lowerdir_post_tree_sha256) =
+            walk_pinned_workspace_canonical_tree_v2(&pinned_lower)?;
+        if lowerdir_post_tree_sha256 != lowerdir_pre_tree_sha256 {
+            let fail_payload = vec![
+                (
+                    "failure_stage".to_string(),
+                    JcsValue::String("ATOMIC_DISCARD".to_string()),
+                ),
+                (
+                    "lowerdir_post_tree_sha256".to_string(),
+                    JcsValue::String(lowerdir_post_tree_sha256.clone()),
+                ),
+                (
+                    "lowerdir_pre_tree_sha256".to_string(),
+                    JcsValue::String(lowerdir_pre_tree_sha256.to_string()),
+                ),
+                (
+                    "lowerdir_zero_bytes_modified".to_string(),
+                    JcsValue::Bool(false),
+                ),
+                (
+                    "observation_kind".to_string(),
+                    JcsValue::String("overlay_disposition_failure".to_string()),
+                ),
+                (
+                    "scope_id".to_string(),
+                    JcsValue::String(scope_id.to_string()),
+                ),
+                (
+                    "upperdir_diff_sha256".to_string(),
+                    JcsValue::String(upperdir_diff_sha256.to_string()),
+                ),
+                (
+                    "upperdir_preserved_for_forensics".to_string(),
+                    JcsValue::Bool(true),
+                ),
+            ];
+            self.sign_v2_supervisor_event(
+                log,
+                EventType::OsSupervisorObservation,
+                fail_payload,
+            )?;
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "ATOMIC_DISCARD_INVARIANT_VIOLATED: lowerdir mutated (pre={lowerdir_pre_tree_sha256} != post={lowerdir_post_tree_sha256}); upperdir preserved for forensics at {}",
+                upperdir.display()
+            )));
+        }
+
         if upperdir.exists() {
             fs::remove_dir_all(upperdir).map_err(|e| {
                 SupervisorError::ScopeOperationFailed(format!("destroy upperdir: {e}"))
@@ -3333,13 +4741,6 @@ impl OsSupervisor {
             fs::remove_dir_all(workdir).map_err(|e| {
                 SupervisorError::ScopeOperationFailed(format!("destroy workdir: {e}"))
             })?;
-        }
-
-        let (_, _, lowerdir_post_tree_sha256) = walk_lowerdir_canonical_tree_v2(lowerdir)?;
-        if lowerdir_post_tree_sha256 != lowerdir_pre_tree_sha256 {
-            return Err(SupervisorError::ScopeOperationFailed(format!(
-                "ATOMIC_DISCARD_INVARIANT_VIOLATED: lowerdir mutated (pre={lowerdir_pre_tree_sha256} != post={lowerdir_post_tree_sha256})"
-            )));
         }
 
         let payload = vec![
@@ -3396,36 +4797,55 @@ impl OsSupervisor {
     }
 
     /// Acyclic `VERIFIED_COMMIT` Step `seq = K` (`SPEC-C2-006`): verifies quiescence + unmount,
-    /// validates `upperdir` entry types & protected paths, computes `expected_post_tree_sha256`
-    /// purely in memory before touching `lowerdir`, and emits signed `OS_SUPERVISOR_OBSERVATION`
-    /// (`observation_kind: "pre_commit_overlay_staged"`).
+    /// compares the spawn-pinned `O_PATH` `lowerdir` tree hash against `slot.lowerdir_pre_tree_sha256`
+    /// (refusing commit on any drift or host directory swap), validates `upperdir` entry types &
+    /// protected paths, computes `expected_post_tree_sha256` purely in memory before touching
+    /// `lowerdir`, and emits signed `OS_SUPERVISOR_OBSERVATION` (`pre_commit_overlay_staged`).
     pub fn stage_pre_commit_overlay_at_k(
         &self,
-        scope_id: &str,
+        slot: &ActiveOverlaySlot,
         quiescence: &QuiescenceReceipt,
-        lowerdir: &Path,
-        upperdir: &Path,
         policy: &WorkspaceCommitPolicy,
         audited_allowed_protected_paths: &HashSet<String>,
         log: &mut EvidenceLogBuilderV2,
     ) -> Result<PreCommitStageReceipt, SupervisorError> {
+        let scope_id = slot.scope_id.as_str();
         validate_scope_id(scope_id)?;
-        if !quiescence.cgroup_procs_empty || !quiescence.overlay_merged_unmounted {
+        if !quiescence.cgroup_frozen_confirmed
+            || !quiescence.cgroup_procs_empty
+            || !quiescence.overlay_merged_unmounted
+        {
             return Err(SupervisorError::ScopeOperationFailed(
-                "FAIL_CLOSED: cannot stage overlay commit before cgroup.procs empty and merged unmounted"
+                "FAIL_CLOSED: cannot stage overlay commit before cgroup freeze, cgroup.procs empty, and merged unmounted"
                     .to_string(),
             ));
         }
 
-        let (lower_entries, _, lowerdir_pre_tree_sha256) =
-            walk_lowerdir_canonical_tree_v2(lowerdir)?;
+        let pinned_lower = PinnedWorkspaceRoot::from_pinned_dir_fd(slot.lowerdir_opath_fd.as_raw_fd())?;
+        verify_pinned_lowerdir_matches_path(&pinned_lower, &slot.lowerdir)?;
+        let (lower_entries, _, pinned_lower_sha256) =
+            walk_pinned_workspace_canonical_tree_v2(&pinned_lower)?;
+        if pinned_lower_sha256 != slot.lowerdir_pre_tree_sha256 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "LOWERDIR_PRE_COMMIT_DRIFT: spawn={} != pinned_current={pinned_lower_sha256}",
+                slot.lowerdir_pre_tree_sha256
+            )));
+        }
+        let lowerdir_pre_tree_sha256 = pinned_lower_sha256;
+
         let inspection = inspect_upperdir_for_commit_with_lowerdir(
-            upperdir,
+            &slot.upperdir,
             &lower_entries,
             policy,
             audited_allowed_protected_paths,
         )?;
         if !inspection.commit_allowed() {
+            if inspection.blast_radius_exceeded {
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "UPPERDIR_BLAST_RADIUS_EXCEEDED (route to ATOMIC_DISCARD): {:?}",
+                    inspection.violations
+                )));
+            }
             return Err(SupervisorError::ScopeOperationFailed(format!(
                 "UPPERDIR_VALIDATION_FAILED (route to ATOMIC_DISCARD): {:?}",
                 inspection.violations
@@ -3475,13 +4895,18 @@ impl OsSupervisor {
     }
 
     /// Acyclic `VERIFIED_COMMIT` Steps 3 & 4 (`seq = K + 2`, `SPEC-C2-006`): promotes validated
-    /// `upperdir` deltas into `lowerdir` via `openat2` + `renameat2`, asserts
-    /// `actual_lowerdir_post_tree_sha256 == expected_post_tree_sha256`, destroys `upperdir`/
-    /// `workdir`, and appends signed `WORKSPACE_OVERLAY_DISPOSITION_RECORDED` (`VERIFIED_COMMIT`).
+    /// `upperdir` deltas into `lowerdir` strictly via spawn-pinned `pinned_lowerdir_fd`
+    /// (`st_dev`/`st_ino` verified) + `openat2` + `renameat2` (creating its `0700` rollback backup
+    /// inside supervisor-owned `host_run_dir`), asserts `actual_lowerdir_post_tree_sha256 ==
+    /// expected_post_tree_sha256`, destroys `upperdir`/`workdir`, and appends signed
+    /// `WORKSPACE_OVERLAY_DISPOSITION_RECORDED` (`VERIFIED_COMMIT`).
+    #[allow(clippy::too_many_arguments)]
     pub fn promote_and_finalize_verified_commit_at_k_plus_2(
         &self,
         scope_id: &str,
         lowerdir: &Path,
+        pinned_lowerdir_fd: RawFd,
+        host_run_dir: &Path,
         upperdir: &Path,
         workdir: &Path,
         staged: &PreCommitStageReceipt,
@@ -3495,11 +4920,15 @@ impl OsSupervisor {
             ));
         }
 
-        let actual_post_sha256 = promote_validated_upperdir_to_lowerdir(
-            lowerdir,
+        let pinned_lower = PinnedWorkspaceRoot::from_pinned_dir_fd(pinned_lowerdir_fd)?;
+        let actual_post_sha256 = promote_validated_upperdir_to_pinned_lowerdir_with_fault(
+            &pinned_lower,
+            Some(lowerdir),
             upperdir,
+            host_run_dir,
             &staged.inspection,
             &staged.expected_post_tree_sha256,
+            PromoteFaultInjection::None,
         )?;
 
         if upperdir.exists() {

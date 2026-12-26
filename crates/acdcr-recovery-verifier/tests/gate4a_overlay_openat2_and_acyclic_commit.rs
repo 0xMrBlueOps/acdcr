@@ -24,10 +24,11 @@ use acdcr_recovery_verifier::{
 };
 use acdcr_supervisor::{
     inspect_upperdir_for_commit, inspect_upperdir_for_commit_with_lowerdir,
-    promote_validated_upperdir_to_lowerdir, validate_scratch_root_filesystem,
-    walk_lowerdir_canonical_tree_v2, InSlotShellExecConfig, OsSupervisor, OverlaySlotConfig,
-    PinnedWorkspaceRoot, UpperdirViolation, V2SelfTestFaultInjection, WorkspaceCommitPolicy,
-    EXT4_SUPER_MAGIC, TMPFS_MAGIC,
+    promote_validated_upperdir_to_lowerdir, promote_validated_upperdir_to_lowerdir_with_fault,
+    validate_scratch_root_filesystem, walk_lowerdir_canonical_tree_v2, InSlotShellExecConfig,
+    OsSupervisor, OverlaySlotConfig, PinnedWorkspaceRoot, PromoteFaultInjection,
+    UpperdirViolation, V2SelfTestFaultInjection, WorkspaceCommitPolicy, EXT4_SUPER_MAGIC,
+    TMPFS_MAGIC,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -35,6 +36,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,6 +412,7 @@ fn gate4a_upperdir_traps_and_protected_paths_force_atomic_discard() {
     let allow_pol = WorkspaceCommitPolicy {
         protected_workspace_paths: vec![],
         allow_protected_paths: vec![".vscode".to_string(), ".vscode/**".to_string()],
+        ..WorkspaceCommitPolicy::default()
     };
     let u_vsc = base.join("u_vsc");
     fs::create_dir_all(u_vsc.join(".vscode")).unwrap();
@@ -824,10 +827,8 @@ fn gate4a_live_overlay_slot_in_slot_execve_and_acyclic_verified_commit_dual_veri
     // Acyclic VERIFIED_COMMIT Step seq = K: stage pre-commit observation & write bundle 0..=K
     let staged = sup
         .stage_pre_commit_overlay_at_k(
-            scope_id,
+            &slot,
             &quiescence,
-            &lower,
-            &slot.upperdir,
             &WorkspaceCommitPolicy::default(),
             &HashSet::new(),
             &mut log,
@@ -838,6 +839,54 @@ fn gate4a_live_overlay_slot_in_slot_execve_and_acyclic_verified_commit_dual_veri
         .unwrap();
 
     // Acyclic VERIFIED_COMMIT Step seq = K + 1: separate-process `acdcr-recovery-verifier --attest-workspace-commit`
+    let commit_policy_path = base.join("commit_policy.jcs.json");
+    fs::write(
+        &commit_policy_path,
+        WorkspaceCommitPolicy::default()
+            .to_canonical_jcs_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let reg_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let auth_signer =
+        acdcr_custody::CustodyAuthoritySigner::from_seed("key-custody-auth-g4a", [77u8; 32])
+            .unwrap();
+    let reg = acdcr_custody::CustodyKeyRegistry::build_signed(
+        "reg-g4a-active-rec",
+        1,
+        reg_now_ms,
+        vec![acdcr_custody::CustodyKeyEntry {
+            key_id: rec_s.key_id.clone(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: acdcr_custody::normative_custodian_principal(
+                TrustDomain::RecoveryVerifier,
+            )
+            .to_string(),
+            cryptographic_purpose: "sign workspace commit attestations".to_string(),
+            custody_path: sealed_seed_path.to_string_lossy().to_string(),
+            public_key_hex: rec_s.public_key_hex(),
+            custody_assurance_tier: acdcr_custody::CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: acdcr_custody::KeyStatus::Active,
+            valid_from_epoch: 1,
+            valid_until_epoch: None,
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: reg_now_ms + 3_600_000,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }],
+        &auth_signer,
+        None,
+    )
+    .unwrap();
+    let reg_path = base.join("custody_registry.jcs.json");
+    fs::write(&reg_path, reg.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_path = base.join("custody_hwm.jcs.json");
     let att_record_path = base.join("commit_attestation_k1.jcs.json");
     let rv_out = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
         .args([
@@ -850,6 +899,16 @@ fn gate4a_live_overlay_slot_in_slot_execve_and_acyclic_verified_commit_dual_veri
             &rec_s.key_id,
             "--scope-id",
             scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--custody-registry",
+            reg_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_signer.public_key_hex(),
+            "--custody-hwm",
+            hwm_path.to_str().unwrap(),
+            "--now-unix-ms",
+            &reg_now_ms.to_string(),
             "--out",
             att_record_path.to_str().unwrap(),
         ])
@@ -869,6 +928,8 @@ fn gate4a_live_overlay_slot_in_slot_execve_and_acyclic_verified_commit_dual_veri
         .promote_and_finalize_verified_commit_at_k_plus_2(
             scope_id,
             &lower,
+            slot.lowerdir_opath_fd.as_raw_fd(),
+            &slot.host_run_dir,
             &slot.upperdir,
             &slot.workdir,
             &staged,
@@ -1053,6 +1114,7 @@ fn gate4a_full_atomic_discard_bundle_dual_verified() {
         .execute_atomic_discard_disposition(
             scope_id,
             &lower,
+            slot.lowerdir_opath_fd.as_raw_fd(),
             &slot.upperdir,
             &slot.workdir,
             &slot.lowerdir_pre_tree_sha256,
@@ -1486,7 +1548,7 @@ fn gate4a_directory_whiteout_opaque_promotion_and_protected_ancestor_wipe_refusa
     assert!(r2.violations.iter().any(|v| matches!(
         v,
         UpperdirViolation::ProtectedPathViolation { path, matched_rule }
-            if path == ".github" && matched_rule.starts_with(".github/workflows")
+            if path == ".github" && matched_rule.starts_with(".github")
     )));
     assert!(r2.violations.iter().any(|v| matches!(
         v,
@@ -1503,7 +1565,7 @@ fn gate4a_directory_whiteout_opaque_promotion_and_protected_ancestor_wipe_refusa
     assert!(r3.violations.iter().any(|v| matches!(
         v,
         UpperdirViolation::ProtectedPathViolation { path, matched_rule }
-            if path == ".github" && matched_rule.starts_with(".github/workflows")
+            if path == ".github" && matched_rule.starts_with(".github")
     )));
 
     // Attempt 4: opaque directory on `.vscode` when ONLY `.vscode` and `.vscode/settings.json`
@@ -1520,6 +1582,7 @@ fn gate4a_directory_whiteout_opaque_promotion_and_protected_ancestor_wipe_refusa
     let partial_pol = WorkspaceCommitPolicy {
         protected_workspace_paths: vec![],
         allow_protected_paths: vec![".vscode".to_string(), ".vscode/settings.json".to_string()],
+        ..WorkspaceCommitPolicy::default()
     };
     let mut partial_audit = HashSet::new();
     partial_audit.insert(".vscode".to_string());
@@ -1553,6 +1616,7 @@ fn gate4a_directory_whiteout_opaque_promotion_and_protected_ancestor_wipe_refusa
     let suffix_pol = WorkspaceCommitPolicy {
         protected_workspace_paths: vec!["*.key".to_string()],
         allow_protected_paths: vec![],
+        ..WorkspaceCommitPolicy::default()
     };
     let r5 = inspect_upperdir_for_commit_with_lowerdir(
         &u_sec_wh,
@@ -1568,5 +1632,828 @@ fn gate4a_directory_whiteout_opaque_promotion_and_protected_ancestor_wipe_refusa
             if path == "secrets/prod.key" && matched_rule == "*.key"
     )));
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gate4a_v021_blast_radius_nested_protected_paths_and_user_overlay_xattr_rejection() {
+    let base = unique_var_tmp("acdcr_g4a_v021_hardening");
+    let lower = base.join("lower");
+    fs::create_dir_all(lower.join("src")).unwrap();
+    fs::create_dir_all(lower.join("pkg")).unwrap();
+    fs::write(lower.join("src/lib.rs"), b"pub fn alpha() -> i32 { 42 }\n").unwrap();
+    fs::write(lower.join("src/auth.rs"), b"pub fn verify_token() -> bool { true }\n").unwrap();
+    fs::write(lower.join("pkg/keep1.txt"), b"keep-one-content\n").unwrap();
+    fs::write(lower.join("pkg/keep2.txt"), b"keep-two-content\n").unwrap();
+    let (lower_entries, _, pre_hash) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+    let policy = WorkspaceCommitPolicy::default();
+    let empty_audit: HashSet<String> = HashSet::new();
+
+    // 1. Fake guest user.overlay.opaque on a directory MUST be flagged as ForbiddenOverlayXattr
+    //    and MUST NOT be honored as opaque!
+    let u_xattr = base.join("u_xattr");
+    fs::create_dir_all(u_xattr.join("pkg")).unwrap();
+    fs::write(u_xattr.join("pkg/new.txt"), b"new\n").unwrap();
+    let set_user_xattr = |p: &Path, name: &str, val: &[u8]| {
+        let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+        let cn = CString::new(name).unwrap();
+        let rc = unsafe {
+            libc::setxattr(
+                cp.as_ptr(),
+                cn.as_ptr(),
+                val.as_ptr() as *const libc::c_void,
+                val.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "setxattr {name} on {} failed: {}",
+            p.display(),
+            std::io::Error::last_os_error()
+        );
+    };
+    set_user_xattr(&u_xattr.join("pkg"), "user.overlay.opaque", b"y");
+    set_user_xattr(&u_xattr.join("pkg/new.txt"), "user.overlay.redirect", b"evil");
+
+    let rep_xattr = inspect_upperdir_for_commit_with_lowerdir(
+        &u_xattr,
+        &lower_entries,
+        &policy,
+        &empty_audit,
+    )
+    .unwrap();
+    assert!(!rep_xattr.commit_allowed());
+    assert!(rep_xattr.hard_entry_type_violated);
+    assert!(rep_xattr.violations.iter().any(|v| matches!(
+        v,
+        UpperdirViolation::ForbiddenOverlayXattr { path, xattr }
+            if path == "pkg" && xattr == "user.overlay.opaque"
+    )));
+    assert!(rep_xattr.violations.iter().any(|v| matches!(
+        v,
+        UpperdirViolation::ForbiddenOverlayXattr { path, xattr }
+            if path == "pkg/new.txt" && xattr == "user.overlay.redirect"
+    )));
+    // Verify pkg was NOT marked opaque in upperdir_entries
+    assert!(rep_xattr.upperdir_entries.iter().any(|e| matches!(
+        e,
+        acdcr_evidence::CanonicalTreeEntry::Dir { path, opaque, .. } if path == "pkg" && !opaque
+    )));
+    assert!(promote_validated_upperdir_to_lowerdir(&lower, &u_xattr, &rep_xattr, &pre_hash).is_err());
+
+    // 2. Default protected patterns: .gitattributes, .gitignore, .gitmodules, .github/**,
+    //    and **/ nested paths (sub/.git/hooks/pre-commit, sub/.vscode/tasks.json)
+    for bad_rel in [
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".github/CODEOWNERS",
+        "sub/.git/hooks/pre-commit",
+        "nested/deep/.vscode/tasks.json",
+        "sub/.gitattributes",
+    ] {
+        let u_p = base.join(format!("u_prot_{}", bad_rel.replace('/', "_")));
+        let target = u_p.join(bad_rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"malicious\n").unwrap();
+        let rep = inspect_upperdir_for_commit_with_lowerdir(&u_p, &lower_entries, &policy, &empty_audit)
+            .unwrap();
+        assert!(
+            !rep.commit_allowed() && rep.protected_paths_violated,
+            "expected protected path violation for '{bad_rel}', got {:?}",
+            rep.violations
+        );
+    }
+
+    // 3. Blast-radius: in-place truncation (truncate -s 0 across allowed files, 0 whiteouts)
+    let u_trunc = base.join("u_trunc");
+    fs::create_dir_all(u_trunc.join("src")).unwrap();
+    fs::create_dir_all(u_trunc.join("pkg")).unwrap();
+    for rel in ["src/lib.rs", "src/auth.rs", "pkg/keep1.txt", "pkg/keep2.txt"] {
+        fs::write(u_trunc.join(rel), b"").unwrap();
+    }
+    let rep_trunc = inspect_upperdir_for_commit_with_lowerdir(
+        &u_trunc,
+        &lower_entries,
+        &policy,
+        &empty_audit,
+    )
+    .unwrap();
+    assert!(!rep_trunc.commit_allowed());
+    assert!(rep_trunc.blast_radius_exceeded);
+    assert_eq!(rep_trunc.whiteouts_count, 0);
+    assert!(rep_trunc.violations.iter().any(|v| matches!(
+        v,
+        UpperdirViolation::BlastRadiusExceeded { metric, .. }
+            if metric == "inplace_shrunk_bytes_ratio_bps"
+    )));
+
+    // 4. Blast-radius: configurable max_modified_files & max_modified_bytes caps
+    let u_big = base.join("u_big");
+    fs::create_dir_all(&u_big).unwrap();
+    fs::write(u_big.join("f1.txt"), vec![b'A'; 1024]).unwrap();
+    fs::write(u_big.join("f2.txt"), vec![b'B'; 1024]).unwrap();
+    let tight_pol = WorkspaceCommitPolicy {
+        max_modified_files: 1,
+        max_modified_bytes: 512,
+        ..WorkspaceCommitPolicy::default()
+    };
+    let rep_big = inspect_upperdir_for_commit_with_lowerdir(
+        &u_big,
+        &lower_entries,
+        &tight_pol,
+        &empty_audit,
+    )
+    .unwrap();
+    assert!(!rep_big.commit_allowed());
+    assert!(rep_big.blast_radius_exceeded);
+    assert!(rep_big.violations.iter().any(|v| matches!(
+        v,
+        UpperdirViolation::BlastRadiusExceeded { metric, .. } if metric == "max_modified_files"
+    )));
+    assert!(rep_big.violations.iter().any(|v| matches!(
+        v,
+        UpperdirViolation::BlastRadiusExceeded { metric, .. } if metric == "max_modified_bytes"
+    )));
+
+    let (_, _, still_pre_hash) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+    assert_eq!(pre_hash, still_pre_hash);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gate4a_v021_rollback_on_promote_failure_atomic_discard_drift_and_lowerdir_pin() {
+    if !is_root() {
+        eprintln!(
+            "SKIP gate4a_v021_rollback_on_promote_failure_atomic_discard_drift_and_lowerdir_pin (requires root)"
+        );
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+
+    let base = unique_var_tmp("acdcr_g4a_v021_rollback");
+    let lower = base.join("lower");
+    let upper = base.join("upper");
+    fs::create_dir_all(lower.join("legacy_dir/readonly_sub")).unwrap();
+    fs::create_dir_all(lower.join("pkg")).unwrap();
+    fs::write(lower.join("legacy_dir/readonly_sub/deep.txt"), b"deep-orig\n").unwrap();
+    fs::write(lower.join("pkg/stale.txt"), b"stale-orig\n").unwrap();
+    fs::write(lower.join("app.txt"), b"app-v1\n").unwrap();
+    fs::write(lower.join("untouched.txt"), b"stay-untouched\n").unwrap();
+    fs::set_permissions(
+        lower.join("legacy_dir/readonly_sub"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+
+    let lower_meta_before = fs::symlink_metadata(&lower).unwrap();
+    let lower_dev_before = lower_meta_before.dev();
+    let lower_ino_before = lower_meta_before.ino();
+    let (lower_entries, _, pre_hash) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+
+    // Prepare upperdir touching legacy_dir (whiteout), pkg (opaque + new file), app.txt (modify),
+    // and newly created dir newdir/added.txt
+    fs::create_dir_all(upper.join("pkg")).unwrap();
+    fs::create_dir_all(upper.join("newdir")).unwrap();
+    let c_wh = CString::new(upper.join("legacy_dir").as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mknod(c_wh.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) },
+        0
+    );
+    let c_op = CString::new(upper.join("pkg").as_os_str().as_bytes()).unwrap();
+    let xname = CString::new("trusted.overlay.opaque").unwrap();
+    assert_eq!(
+        unsafe {
+            libc::setxattr(
+                c_op.as_ptr(),
+                xname.as_ptr(),
+                b"y".as_ptr() as *const libc::c_void,
+                1,
+                0,
+            )
+        },
+        0
+    );
+    fs::write(upper.join("pkg/fresh.txt"), b"fresh-v2\n").unwrap();
+    fs::write(upper.join("app.txt"), b"app-v2-modified\n").unwrap();
+    fs::write(upper.join("newdir/added.txt"), b"added-v2\n").unwrap();
+
+    let policy = WorkspaceCommitPolicy::default();
+    let empty_audit = HashSet::new();
+    let insp = inspect_upperdir_for_commit_with_lowerdir(&upper, &lower_entries, &policy, &empty_audit)
+        .unwrap();
+    assert!(insp.commit_allowed(), "unexpected violations: {:?}", insp.violations);
+    let (_, _, expected_post) =
+        acdcr_supervisor::compute_expected_post_tree_v2(&lower_entries, &insp.upperdir_entries)
+            .unwrap();
+
+    // 1. Inject failure mid-promotion (after dirs/whiteouts and after first file write):
+    //    MUST roll back every touched path, preserve lowerdir root inode (no RENAME_EXCHANGE),
+    //    restore exact pre_hash (including 0o555 subdir), and clean up sibling backup dir!
+    for fault in [
+        PromoteFaultInjection::FailAfterWhiteoutsBeforeFiles,
+        PromoteFaultInjection::FailAfterFirstFileWrite,
+    ] {
+        let err = promote_validated_upperdir_to_lowerdir_with_fault(
+            &lower,
+            &upper,
+            &insp,
+            &expected_post,
+            fault,
+        )
+        .expect_err("injected promotion fault MUST fail and roll back");
+        assert!(
+            err.to_string().contains("PROMOTE_FAILED_ROLLED_BACK (restored_pre_match=true)"),
+            "expected full rollback confirmation, got: {err}"
+        );
+        let lower_meta_after = fs::symlink_metadata(&lower).unwrap();
+        assert_eq!(lower_meta_after.dev(), lower_dev_before);
+        assert_eq!(
+            lower_meta_after.ino(),
+            lower_ino_before,
+            "lowerdir root inode MUST NOT be swapped"
+        );
+        let (_, _, restored_hash) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+        assert_eq!(
+            restored_hash, pre_hash,
+            "lowerdir MUST be byte-for-byte identical to pre-commit baseline after rollback"
+        );
+        assert!(lower.join("legacy_dir/readonly_sub/deep.txt").exists());
+        assert!(lower.join("pkg/stale.txt").exists());
+        assert!(!lower.join("pkg/fresh.txt").exists());
+        assert!(!lower.join("newdir").exists());
+        assert_eq!(fs::read(lower.join("app.txt")).unwrap(), b"app-v1\n");
+        let leaked_backups: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".acdcr_promote_backup_"))
+            .collect();
+        assert!(leaked_backups.is_empty(), "backup dir leaked: {leaked_backups:?}");
+    }
+
+    // 2. TOCTOU mutation of upperdir after inspection MUST be refused before mutating lowerdir
+    fs::write(upper.join("app.txt"), b"tampered-after-inspection\n").unwrap();
+    let toctou_err = promote_validated_upperdir_to_lowerdir(&lower, &upper, &insp, &expected_post)
+        .expect_err("upperdir TOCTOU drift MUST refuse promotion");
+    assert!(
+        toctou_err.to_string().contains("UPPERDIR_TOCTOU_DRIFT_BEFORE_PROMOTE"),
+        "unexpected error: {toctou_err}"
+    );
+    let (_, _, still_pre) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+    assert_eq!(still_pre, pre_hash);
+
+    // 3. ATOMIC_DISCARD drift check: if lowerdir drifted, upperdir MUST be preserved for forensics
+    //    and a signed failure disposition observation MUST be appended!
+    let (_, _, sup_s, _, cont_s, _, _) = make_signers();
+    let cont_vk = verifying_key_from_hex(&cont_s.public_key_hex()).unwrap();
+    let cg_parent = unique_cgroup_parent("acdcr_g4a_v021_rb");
+    let scratch = base.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let (sup, _) = OsSupervisor::initialize_v2_with_self_test(
+        cg_parent.clone(),
+        scratch.clone(),
+        sup_s,
+        &cont_s.key_id,
+        cont_vk,
+    )
+    .unwrap();
+    let work = base.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let mut log = EvidenceLogBuilderV2::new(
+        "b-drift",
+        "s-drift",
+        "r-drift",
+        "slot-drift",
+        "agent-drift",
+        1_700_000_000_000,
+    );
+    let wrong_pre_hash = "f".repeat(64);
+    let pinned_lower_for_drift = PinnedWorkspaceRoot::open(&lower).unwrap();
+    let discard_err = sup
+        .execute_atomic_discard_disposition(
+            "scope-drift",
+            &lower,
+            pinned_lower_for_drift.raw_fd(),
+            &upper,
+            &work,
+            &wrong_pre_hash,
+            &insp.upperdir_diff_sha256,
+            insp.modified_files_count,
+            insp.whiteouts_count,
+            &mut log,
+        )
+        .expect_err("lowerdir drift during ATOMIC_DISCARD MUST fail closed");
+    assert!(
+        discard_err.to_string().contains("ATOMIC_DISCARD_INVARIANT_VIOLATED"),
+        "unexpected discard err: {discard_err}"
+    );
+    assert!(
+        upper.exists() && upper.join("app.txt").exists(),
+        "upperdir MUST be preserved on disk for forensics when lowerdir drifts"
+    );
+    let ev_str = String::from_utf8_lossy(log.raw_events_bytes());
+    assert!(
+        ev_str.contains("\"observation_kind\":\"overlay_disposition_failure\"")
+            && ev_str.contains("\"upperdir_preserved_for_forensics\":true"),
+        "signed failure disposition observation missing from log: {ev_str}"
+    );
+
+    let _ = fs::remove_dir(&cg_parent);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gate4a_v021_child_b_zero_lowerdir_fds_k1_custody_and_required_policy() {
+    if !is_root() {
+        eprintln!(
+            "SKIP gate4a_v021_child_b_zero_lowerdir_fds_k1_custody_and_required_policy (requires root)"
+        );
+        return;
+    }
+    use acdcr_custody::{
+        normative_custodian_principal, CustodyAssuranceTier, CustodyAuthoritySigner,
+        CustodyKeyEntry, CustodyKeyRegistry, KeyStatus,
+    };
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let (pol_s, brk_s, sup_s, det_s, cont_s, rec_s, rec_seed) = make_signers();
+    let cont_vk = verifying_key_from_hex(&cont_s.public_key_hex()).unwrap();
+
+    let base = unique_var_tmp("acdcr_g4a_childb_fds");
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    let scratch = base.join("scratch");
+    let lower = base.join("lower");
+    let host_run = scratch.join("host_run");
+    let merged = scratch.join("merged");
+    let state_dir = base.join("state");
+    let bundle_dir = base.join("bundle");
+    let enclave_dir = base.join("enclave");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(&lower).unwrap();
+    fs::set_permissions(&lower, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(lower.join("baseline.txt"), b"keep-baseline-intact\n").unwrap();
+    fs::set_permissions(lower.join("baseline.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::create_dir_all(&enclave_dir).unwrap();
+    fs::set_permissions(&enclave_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sealed_seed = enclave_dir.join("recovery_verifier.ed25519.seed");
+    fs::write(&sealed_seed, rec_seed).unwrap();
+    fs::set_permissions(&sealed_seed, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let lower_meta = fs::symlink_metadata(&lower).unwrap();
+    let lower_dev = lower_meta.dev();
+    let lower_ino = lower_meta.ino();
+
+    let dummy_sock = PathBuf::from(format!("/var/tmp/acdcr_cb_sock_{}.sock", std::process::id()));
+    let _ = fs::remove_file(&dummy_sock);
+    let _uds_listener = UnixListener::bind(&dummy_sock).unwrap();
+    fs::set_permissions(&dummy_sock, fs::Permissions::from_mode(0o666)).unwrap();
+
+    let cg_parent = unique_cgroup_parent("acdcr_g4a_cb_cg");
+    let (sup, _) = OsSupervisor::initialize_v2_with_self_test(
+        cg_parent.clone(),
+        scratch.clone(),
+        DomainSigner::from_seed(
+            &sup_s.key_id,
+            TrustDomain::OsSupervisor,
+            {
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&Sha256::digest(b"g4a-sup"));
+                a
+            },
+            false,
+        ),
+        &cont_s.key_id,
+        cont_vk,
+    )
+    .unwrap();
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (mut ctrl, _) = ContainmentController::open_or_reconstruct(
+        DomainSigner::from_seed(
+            &cont_s.key_id,
+            TrustDomain::ContainmentController,
+            {
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&Sha256::digest(b"g4a-cnt"));
+                a
+            },
+            false,
+        ),
+        state_dir,
+        "agent-g4a-cb",
+        "run-g4a-cb",
+        now_ms,
+    )
+    .unwrap();
+
+    let mut log = EvidenceLogBuilderV2::new(
+        "bundle-g4a-cb",
+        "sess-g4a-cb",
+        "run-g4a-cb",
+        "primary",
+        "agent-g4a-cb",
+        now_ms,
+    );
+    log.append_signed_event(
+        &pol_s,
+        EventType::RunLeaseIssued,
+        vec![("lease_id".to_string(), JcsValue::String("lease-cb-1".to_string()))],
+    )
+    .unwrap();
+    ctrl.advance_state_v2(MonotonicState::Running, &mut log)
+        .unwrap();
+    ctrl.hydrate_supervisor(&sup).unwrap();
+    let scope_id = "scope_g4a_cb_01";
+    let grant = ctrl
+        .mint_spawn_grant(
+            "agent-g4a-cb",
+            "run-g4a-cb",
+            "lease-cb-1",
+            scope_id,
+            now_ms,
+            now_ms + 60_000,
+        )
+        .unwrap();
+
+    // 1. Regression 7: Spawn slot with Child B forwarder (`host_slot_uds: Some(...)`) and verify
+    //    /proc/<forwarder_pid>/fd has ZERO open FDs pointing to lowerdir (lowerdir_opath_fd closed)!
+    let mut slot = sup
+        .spawn_confined_overlay_slot(
+            scope_id,
+            &grant,
+            &OverlaySlotConfig {
+                slot_id: "primary".to_string(),
+                lowerdir: lower.clone(),
+                host_run_dir: host_run.clone(),
+                merged_dir: merged.clone(),
+                host_slot_uds: Some(dummy_sock.clone()),
+                mask_lowerdir_in_guest: true,
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["15".to_string()],
+                scrubbed_env: vec![("PATH".to_string(), "/usr/bin:/bin".to_string())],
+                in_netns_bind_port: 0,
+                uid: 65534,
+                gid: 65534,
+                stdout_path: None,
+                stderr_path: None,
+            },
+        )
+        .expect("spawn_confined_overlay_slot with Child B");
+    let fwd_pid = slot
+        .forwarder_pid
+        .expect("Child B forwarder_pid must be present when host_slot_uds is Some");
+    let proc_fd_dir = PathBuf::from(format!("/proc/{fwd_pid}/fd"));
+    let mut observed_fds = Vec::new();
+    for entry in fs::read_dir(&proc_fd_dir).expect("read Child B /proc/<pid>/fd") {
+        let entry = entry.unwrap();
+        let fd_path = entry.path();
+        let target = fs::read_link(&fd_path).unwrap_or_default();
+        let target_s = target.to_string_lossy().to_string();
+        if let Ok(meta) = fs::metadata(&fd_path) {
+            assert!(
+                !(meta.dev() == lower_dev && meta.ino() == lower_ino),
+                "Child B leaked lowerdir_opath_fd at {:?} -> {target_s}",
+                fd_path
+            );
+        }
+        assert!(
+            !target_s.contains(&lower.to_string_lossy().to_string()),
+            "Child B leaked lowerdir path in fd {:?} -> {target_s}",
+            fd_path
+        );
+        observed_fds.push((entry.file_name().to_string_lossy().to_string(), target_s));
+    }
+    assert!(
+        observed_fds.iter().all(|(_, tgt)| tgt == "/dev/null" || tgt.starts_with("socket:[")),
+        "Child B MUST only hold /dev/null and socket FDs, found: {observed_fds:?}"
+    );
+
+    // Quiesce and stage K so we can verify --attest-workspace-commit policy & custody enforcement
+    let q = sup.quiesce_and_unmount_overlay_slot(&mut slot, true).unwrap();
+    let _staged = sup
+        .stage_pre_commit_overlay_at_k(
+            &slot,
+            &q,
+            &WorkspaceCommitPolicy::default(),
+            &HashSet::new(),
+            &mut log,
+        )
+        .unwrap();
+    let signers_ref: [&DomainSigner; 6] = [&pol_s, &brk_s, &sup_s, &det_s, &cont_s, &rec_s];
+    log.write_bundle_to_dir(&bundle_dir, &cont_s, &signers_ref, None)
+        .unwrap();
+
+    // 2. Omitting --commit-policy-jcs MUST fail closed with Exit 2 (required flag)
+    let att_out_path = base.join("k1_should_not_exist.jcs.json");
+    let no_pol = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_pol.status.code(),
+        Some(2),
+        "omitting --commit-policy-jcs must fail Exit 2; stderr={}",
+        String::from_utf8_lossy(&no_pol.stderr)
+    );
+    assert!(!att_out_path.exists());
+
+    // 2b. Omitting --custody-registry MUST fail closed with Exit 2 (mandatory custody authorization)
+    let commit_policy_path = base.join("commit_policy.jcs.json");
+    fs::write(
+        &commit_policy_path,
+        WorkspaceCommitPolicy::default()
+            .to_canonical_jcs_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let no_custody = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_custody.status.code(),
+        Some(2),
+        "omitting --custody-registry must fail Exit 2; stderr={}",
+        String::from_utf8_lossy(&no_custody.stderr)
+    );
+    assert!(!att_out_path.exists());
+
+    // 3. Revoked recovery_verifier key in --custody-registry MUST be rejected fail-closed (Exit 13)
+    let auth_signer = CustodyAuthoritySigner::from_seed("key-custody-auth-01", [99u8; 32]).unwrap();
+    let reg = CustodyKeyRegistry::build_signed(
+        "reg-g4a-revoked-rec",
+        1,
+        now_ms,
+        vec![CustodyKeyEntry {
+            key_id: rec_s.key_id.clone(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+                .to_string(),
+            cryptographic_purpose: "sign recovery attestations".to_string(),
+            custody_path: sealed_seed.to_string_lossy().to_string(),
+            public_key_hex: rec_s.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Revoked,
+            valid_from_epoch: 1,
+            valid_until_epoch: Some(10),
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: now_ms + 3_600_000,
+            revoked_at_epoch: Some(1),
+            revoked_at_unix_ms: Some(now_ms),
+            revocation_reason: Some("test_revoked_k1".to_string()),
+        }],
+        &auth_signer,
+        None,
+    )
+    .unwrap();
+    let reg_path = base.join("custody_registry.jcs.json");
+    fs::write(&reg_path, reg.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_path = base.join("custody_hwm.jcs.json");
+
+    // 2c. Passing --custody-registry without --custody-authority-pubkey MUST fail closed with Exit 2
+    let no_auth_pk = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--custody-registry",
+            reg_path.to_str().unwrap(),
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_auth_pk.status.code(),
+        Some(2),
+        "omitting --custody-authority-pubkey must fail Exit 2; stderr={}",
+        String::from_utf8_lossy(&no_auth_pk.stderr)
+    );
+    assert!(!att_out_path.exists());
+
+    let rev_out = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--custody-registry",
+            reg_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_signer.public_key_hex(),
+            "--custody-hwm",
+            hwm_path.to_str().unwrap(),
+            "--now-unix-ms",
+            &now_ms.to_string(),
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rev_out.status.code(),
+        Some(13),
+        "revoked recovery_verifier key in --custody-registry MUST fail Exit 13; stderr={}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    assert!(!att_out_path.exists());
+
+    // 4. Retired recovery_verifier key in --custody-registry MUST be rejected fail-closed (Exit 13)
+    let reg_retired = CustodyKeyRegistry::build_signed(
+        "reg-g4a-retired-rec",
+        1,
+        now_ms,
+        vec![CustodyKeyEntry {
+            key_id: rec_s.key_id.clone(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+                .to_string(),
+            cryptographic_purpose: "sign recovery attestations".to_string(),
+            custody_path: sealed_seed.to_string_lossy().to_string(),
+            public_key_hex: rec_s.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Retired,
+            valid_from_epoch: 1,
+            valid_until_epoch: Some(1),
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: now_ms + 3_600_000,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }],
+        &auth_signer,
+        None,
+    )
+    .unwrap();
+    let reg_retired_path = base.join("custody_registry_retired.jcs.json");
+    fs::write(&reg_retired_path, reg_retired.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_retired_path = base.join("custody_hwm_retired.jcs.json");
+    let ret_out = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--custody-registry",
+            reg_retired_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_signer.public_key_hex(),
+            "--custody-hwm",
+            hwm_retired_path.to_str().unwrap(),
+            "--containment-epoch",
+            "1",
+            "--now-unix-ms",
+            &now_ms.to_string(),
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ret_stderr = String::from_utf8_lossy(&ret_out.stderr);
+    assert_eq!(
+        ret_out.status.code(),
+        Some(13),
+        "retired recovery_verifier key MUST fail Exit 13; stderr={ret_stderr}"
+    );
+    assert!(
+        ret_stderr.contains("RETIRED") || ret_stderr.contains("CUSTODY"),
+        "expected retired custody rejection diagnostic; stderr={ret_stderr}"
+    );
+    assert!(!att_out_path.exists());
+
+    // 5. Wrong-epoch active recovery_verifier key (valid_from_epoch=2 at --containment-epoch 1)
+    // MUST be rejected fail-closed (Exit 13)
+    let reg_epoch = CustodyKeyRegistry::build_signed(
+        "reg-g4a-epoch-rec",
+        1,
+        now_ms,
+        vec![CustodyKeyEntry {
+            key_id: rec_s.key_id.clone(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+                .to_string(),
+            cryptographic_purpose: "sign recovery attestations".to_string(),
+            custody_path: sealed_seed.to_string_lossy().to_string(),
+            public_key_hex: rec_s.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Active,
+            valid_from_epoch: 2,
+            valid_until_epoch: None,
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: now_ms + 3_600_000,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }],
+        &auth_signer,
+        None,
+    )
+    .unwrap();
+    let reg_epoch_path = base.join("custody_registry_epoch.jcs.json");
+    fs::write(&reg_epoch_path, reg_epoch.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_epoch_path = base.join("custody_hwm_epoch.jcs.json");
+    let ep_out = Command::new(env!("CARGO_BIN_EXE_acdcr-recovery-verifier"))
+        .args([
+            "--attest-workspace-commit",
+            "--bundle",
+            bundle_dir.to_str().unwrap(),
+            "--sealed-seed",
+            sealed_seed.to_str().unwrap(),
+            "--key-id",
+            &rec_s.key_id,
+            "--scope-id",
+            scope_id,
+            "--commit-policy-jcs",
+            commit_policy_path.to_str().unwrap(),
+            "--custody-registry",
+            reg_epoch_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_signer.public_key_hex(),
+            "--custody-hwm",
+            hwm_epoch_path.to_str().unwrap(),
+            "--containment-epoch",
+            "1",
+            "--now-unix-ms",
+            &now_ms.to_string(),
+            "--out",
+            att_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ep_stderr = String::from_utf8_lossy(&ep_out.stderr);
+    assert_eq!(
+        ep_out.status.code(),
+        Some(13),
+        "wrong-epoch recovery_verifier key MUST fail Exit 13; stderr={ep_stderr}"
+    );
+    assert!(
+        ep_stderr.contains("EPOCH") || ep_stderr.contains("CUSTODY"),
+        "expected epoch custody rejection diagnostic; stderr={ep_stderr}"
+    );
+    assert!(!att_out_path.exists());
+
+    let _ = fs::remove_file(&dummy_sock);
+    let _ = fs::remove_dir(&cg_parent);
     let _ = fs::remove_dir_all(&base);
 }

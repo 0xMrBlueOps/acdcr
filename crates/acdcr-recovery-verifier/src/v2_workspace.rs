@@ -9,6 +9,7 @@ use crate::{
     VerifierRejection, CONSUMED_RECOVERIES_FILE,
 };
 use acdcr_broker::AcdcrBroker;
+use acdcr_custody::{validate_local_seed_assurance, CustodyKeyRegistry};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
 use acdcr_evidence::{
     compute_record_hash, verify_bundle_inputs_with_blobs, BundleRawInputs, EventType,
@@ -593,6 +594,76 @@ pub fn attest_workspace_commit_v2(
         write_summary_compensated: compensated,
         write_summary_unknown: unknown_writes,
     })
+}
+
+/// Custody-registry-enforced variant of `attest_workspace_commit_v2` (`SPEC-CUST-004..006`):
+/// rejects retired, expired, wrong-domain, or revoked `recovery_verifier` seeds before signing
+/// `WORKSPACE_COMMIT_ATTESTED` at `seq = K + 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn attest_workspace_commit_v2_with_registry(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    observed_blobs: &[ObservedBlob],
+    expected_scope_id: &str,
+    policy: &WorkspaceCommitPolicy,
+    attested_at_unix_ms: i64,
+    registry: &CustodyKeyRegistry,
+    containment_epoch: i64,
+    now_unix_ms: i64,
+) -> Result<WorkspaceCommitAttestationResult, VerifierRejection> {
+    if !(0..=MAX_SAFE_INT).contains(&now_unix_ms) {
+        return Err(VerifierRejection::new(
+            11,
+            "now_unix_ms out of safe integer range",
+        ));
+    }
+    CustodyKeyRegistry::verify_monotonic_update(registry, registry)
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let entry_now = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            containment_epoch,
+            now_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_now.custody_assurance_tier,
+        entry_now.hardware_backed,
+        entry_now.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let entry_att = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            containment_epoch,
+            attested_at_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_att.custody_assurance_tier,
+        entry_att.hardware_backed,
+        entry_att.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    attest_workspace_commit_v2(
+        signer,
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        chain_head_bytes,
+        observed_blobs,
+        expected_scope_id,
+        policy,
+        attested_at_unix_ms,
+    )
 }
 
 /// Checks a `v0.2-draft` `events.jcs.ndjson` stream for the `SPEC-C2-006` crash-window

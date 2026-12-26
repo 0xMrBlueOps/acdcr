@@ -7,10 +7,13 @@ use crate::{
     SPEC_VERSION_V2,
 };
 use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+
+pub const MAX_BUNDLE_DISTINCT_BLOBS: usize = 4_096;
 
 const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -426,6 +429,12 @@ pub struct EvidenceLogBuilderV2 {
     last_record_hash: String,
     next_ts_ms: i64,
     blobs: Vec<(String, Vec<u8>)>,
+    known_blobs: HashSet<String>,
+    retained_blob_bytes: u64,
+    max_retained_blob_bytes: u64,
+    total_staged_blob_bytes: u64,
+    max_total_blob_bytes: u64,
+    max_distinct_blobs: usize,
 }
 
 impl EvidenceLogBuilderV2 {
@@ -450,6 +459,12 @@ impl EvidenceLogBuilderV2 {
             last_record_hash: GENESIS_PREV_HASH.to_string(),
             next_ts_ms: created_at_unix_ms + 10,
             blobs: Vec::new(),
+            known_blobs: HashSet::new(),
+            retained_blob_bytes: 0,
+            max_retained_blob_bytes: crate::MAX_BUNDLE_BLOBS_TOTAL_BYTES,
+            total_staged_blob_bytes: 0,
+            max_total_blob_bytes: crate::MAX_BUNDLE_BLOBS_TOTAL_BYTES,
+            max_distinct_blobs: MAX_BUNDLE_DISTINCT_BLOBS,
         }
     }
 
@@ -481,19 +496,122 @@ impl EvidenceLogBuilderV2 {
         hex::encode(Sha256::digest(&self.records_ndjson))
     }
 
-    /// Stages a content-addressed blob for materialization under `<bundle>/blobs/sha256/<hex64>.bin`
-    /// and returns `(sha256_hex, BlobRef JcsValue)`.
-    pub fn stage_blob(&mut self, bytes: Vec<u8>) -> (String, JcsValue) {
+    pub fn retained_blob_bytes(&self) -> u64 {
+        self.retained_blob_bytes
+    }
+
+    pub fn total_staged_blob_bytes(&self) -> u64 {
+        self.total_staged_blob_bytes
+    }
+
+    pub fn distinct_blob_count(&self) -> usize {
+        self.known_blobs.len()
+    }
+
+    pub fn set_max_retained_blob_bytes(&mut self, max_bytes: u64) {
+        self.max_retained_blob_bytes = max_bytes.min(crate::MAX_BUNDLE_BLOBS_TOTAL_BYTES);
+    }
+
+    pub fn set_max_total_blob_bytes(&mut self, max_bytes: u64) {
+        self.max_total_blob_bytes = max_bytes.min(crate::MAX_BUNDLE_BLOBS_TOTAL_BYTES);
+    }
+
+    pub fn set_max_distinct_blobs(&mut self, max_count: usize) {
+        self.max_distinct_blobs = max_count.min(MAX_BUNDLE_DISTINCT_BLOBS);
+    }
+
+    /// Pre-checks single-blob size, distinct-blob count, session total disk blob quota, and
+    /// optional in-RAM retention quota WITHOUT debiting any budget (so failed disk writes never
+    /// consume quota). Returns `Ok(true)` if the blob is new, `Ok(false)` if already staged.
+    pub fn check_can_stage_blob(
+        &self,
+        sha256_hex: &str,
+        blob_len: u64,
+        retain_in_ram: bool,
+    ) -> Result<bool, VerifyError> {
+        if blob_len > crate::MAX_BLOB_BYTES {
+            return Err(VerifyError::new(
+                ExitCode::JcsCanonicalizationError,
+                format!(
+                    "BLOB_SINGLE_TOO_LARGE: blob size {blob_len} exceeds MAX_BLOB_BYTES ({})",
+                    crate::MAX_BLOB_BYTES
+                ),
+            ));
+        }
+        if self.known_blobs.contains(sha256_hex) {
+            return Ok(false);
+        }
+        if self.known_blobs.len() >= self.max_distinct_blobs {
+            return Err(VerifyError::new(
+                ExitCode::JcsCanonicalizationError,
+                format!(
+                    "BLOB_BUDGET_EXCEEDED: distinct blob count {} reached cap {}",
+                    self.known_blobs.len(),
+                    self.max_distinct_blobs
+                ),
+            ));
+        }
+        let new_total = self.total_staged_blob_bytes.saturating_add(blob_len);
+        if new_total > self.max_total_blob_bytes {
+            return Err(VerifyError::new(
+                ExitCode::JcsCanonicalizationError,
+                format!(
+                    "BLOB_BUDGET_EXCEEDED: total session blob bytes {new_total} exceeds cap {}",
+                    self.max_total_blob_bytes
+                ),
+            ));
+        }
+        if retain_in_ram {
+            let new_ram = self.retained_blob_bytes.saturating_add(blob_len);
+            if new_ram > self.max_retained_blob_bytes {
+                return Err(VerifyError::new(
+                    ExitCode::JcsCanonicalizationError,
+                    format!(
+                        "BLOB_BUDGET_EXCEEDED: retained RAM blob bytes {new_ram} exceeds cap {}",
+                        self.max_retained_blob_bytes
+                    ),
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Records a blob that has ALREADY been durably fsynced to disk, debiting only the session
+    /// disk quota (`total_staged_blob_bytes`) and `known_blobs` without retaining `Vec<u8>` in RAM.
+    pub fn commit_disk_flushed_blob(&mut self, sha256_hex: String, blob_len: u64) -> JcsValue {
+        if self.known_blobs.insert(sha256_hex.clone()) {
+            self.total_staged_blob_bytes = self.total_staged_blob_bytes.saturating_add(blob_len);
+        }
+        JcsValue::Object(vec![
+            ("sha256".to_string(), JcsValue::String(sha256_hex)),
+            ("size_bytes".to_string(), JcsValue::Integer(blob_len as i64)),
+        ])
+    }
+
+    /// Bounded content-addressed in-RAM blob staging under `MAX_BLOB_BYTES`, `max_distinct_blobs`,
+    /// `max_total_blob_bytes`, and `max_retained_blob_bytes`. Fails closed before retaining bytes.
+    pub fn try_stage_blob(&mut self, bytes: Vec<u8>) -> Result<(String, JcsValue), VerifyError> {
+        let blob_len = bytes.len() as u64;
         let sha256_hex = hex::encode(Sha256::digest(&bytes));
-        let size_bytes = bytes.len() as i64;
-        if !self.blobs.iter().any(|(h, _)| h == &sha256_hex) {
+        let is_new = self.check_can_stage_blob(&sha256_hex, blob_len, true)?;
+        if is_new {
+            self.known_blobs.insert(sha256_hex.clone());
+            self.retained_blob_bytes = self.retained_blob_bytes.saturating_add(blob_len);
+            self.total_staged_blob_bytes = self.total_staged_blob_bytes.saturating_add(blob_len);
             self.blobs.push((sha256_hex.clone(), bytes));
         }
         let blob_ref = JcsValue::Object(vec![
             ("sha256".to_string(), JcsValue::String(sha256_hex.clone())),
-            ("size_bytes".to_string(), JcsValue::Integer(size_bytes)),
+            ("size_bytes".to_string(), JcsValue::Integer(blob_len as i64)),
         ]);
-        (sha256_hex, blob_ref)
+        Ok((sha256_hex, blob_ref))
+    }
+
+    /// Stages a content-addressed blob for materialization under `<bundle>/blobs/sha256/<hex64>.bin`
+    /// and returns `(sha256_hex, BlobRef JcsValue)`.
+    pub fn stage_blob(&mut self, bytes: Vec<u8>) -> (String, JcsValue) {
+        self.try_stage_blob(bytes)
+            .expect("stage_blob exceeded bundle blob retention cap")
     }
 
     pub fn append_signed_event(
@@ -575,7 +693,8 @@ impl EvidenceLogBuilderV2 {
 
     /// Appends a pre-signed wire-canonical `v0.2-draft` `EvidenceRecord` line produced by an
     /// isolated separate process (e.g., `acdcr-recovery-verifier --attest-workspace-commit`),
-    /// checking exact `seq`, `prev_hash`, `session_id`, `run_id`, and `record_hash` linkage.
+    /// checking exact `seq`, `prev_hash`, `session_id`, `run_id`, `slot_id`, `agent_id`,
+    /// `(event_type, trust_domain)` binding, and recomputing `record_hash` from the unsigned record.
     pub fn append_presigned_record_line(
         &mut self,
         raw_line: &[u8],
@@ -634,13 +753,74 @@ impl EvidenceLogBuilderV2 {
                 "presigned record prev_hash does not match builder head_record_hash",
             ));
         }
-        if find_str("session_id")? != self.session_id || find_str("run_id")? != self.run_id {
+        if find_str("session_id")? != self.session_id
+            || find_str("run_id")? != self.run_id
+            || find_str("slot_id")? != self.slot_id
+            || find_str("agent_id")? != self.agent_id
+        {
             return Err(VerifyError::new(
                 ExitCode::SequenceOrChainError,
-                "presigned record session_id/run_id mismatch",
+                "presigned record session_id/run_id/slot_id/agent_id mismatch",
+            ));
+        }
+        let ev_type = EventType::from_str(find_str("event_type")?).ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record has unrecognized event_type",
+            )
+        })?;
+        let domain = TrustDomain::from_str(find_str("trust_domain")?).ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                "presigned record has unrecognized trust_domain",
+            )
+        })?;
+        if domain != ev_type.required_domain() {
+            return Err(VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                format!(
+                    "presigned record trust_domain '{}' not authorized for event_type '{}'",
+                    domain.as_str(),
+                    ev_type.as_str()
+                ),
             ));
         }
         let rec_hash = find_str("record_hash")?.to_string();
+        if rec_hash.len() != 64
+            || !rec_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record record_hash must be 64-char lowercase hex",
+            ));
+        }
+        let sig_hex = find_str("signature")?;
+        if sig_hex.len() != 128
+            || !sig_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record signature must be 128-char lowercase hex",
+            ));
+        }
+        let unsigned_entries: Vec<(String, JcsValue)> = entries
+            .iter()
+            .filter(|(k, _)| k != "record_hash" && k != "signature")
+            .cloned()
+            .collect();
+        let computed_hash = compute_record_hash(&JcsValue::Object(unsigned_entries))?;
+        if computed_hash != rec_hash {
+            return Err(VerifyError::new(
+                ExitCode::SequenceOrChainError,
+                format!(
+                    "presigned record record_hash mismatch: declared={rec_hash} != computed={computed_hash}"
+                ),
+            ));
+        }
         let ts = entries
             .iter()
             .find(|(ek, _)| ek == "timestamp_unix_ms")
@@ -658,6 +838,140 @@ impl EvidenceLogBuilderV2 {
             self.next_ts_ms = ts + 10;
         }
         Ok((seq, rec_hash))
+    }
+
+    /// Cryptographically verifies a pre-signed wire-canonical `v0.2-draft` record BEFORE appending
+    /// it to the event log: checks expected `event_type`, `trust_domain`, `signer_key_id`,
+    /// recomputed `record_hash`, and strict Ed25519 signature against `expected_vk`.
+    pub fn append_verified_presigned_record_line(
+        &mut self,
+        raw_line: &[u8],
+        expected_event_type: EventType,
+        expected_domain: TrustDomain,
+        expected_signer_key_id: &str,
+        expected_vk: &VerifyingKey,
+    ) -> Result<(i64, String), VerifyError> {
+        let trimmed = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let doc = parse_wire_canonical_doc(trimmed)
+            .map_err(|e| VerifyError::new(ExitCode::JcsCanonicalizationError, e.to_string()))?;
+        let entries = doc.as_object().ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record must be JSON object",
+            )
+        })?;
+        let find_str = |k: &str| -> Result<&str, VerifyError> {
+            entries
+                .iter()
+                .find(|(ek, _)| ek == k)
+                .and_then(|(_, v)| v.as_str())
+                .ok_or_else(|| {
+                    VerifyError::new(
+                        ExitCode::SchemaValidationError,
+                        format!("presigned record missing string field '{k}'"),
+                    )
+                })
+        };
+        let ev_type = EventType::from_str(find_str("event_type")?).ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record has unrecognized event_type",
+            )
+        })?;
+        if ev_type != expected_event_type {
+            return Err(VerifyError::new(
+                ExitCode::SchemaValidationError,
+                format!(
+                    "presigned record event_type '{}' != expected '{}'",
+                    ev_type.as_str(),
+                    expected_event_type.as_str()
+                ),
+            ));
+        }
+        let domain = TrustDomain::from_str(find_str("trust_domain")?).ok_or_else(|| {
+            VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                "presigned record has unrecognized trust_domain",
+            )
+        })?;
+        if domain != expected_domain || domain != ev_type.required_domain() {
+            return Err(VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                format!(
+                    "presigned record trust_domain '{}' != expected '{}'",
+                    domain.as_str(),
+                    expected_domain.as_str()
+                ),
+            ));
+        }
+        let signer_key_id = find_str("signer_key_id")?;
+        if signer_key_id != expected_signer_key_id {
+            return Err(VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                format!(
+                    "presigned record signer_key_id '{signer_key_id}' != expected '{expected_signer_key_id}'"
+                ),
+            ));
+        }
+        let rec_hash = find_str("record_hash")?;
+        if rec_hash.len() != 64
+            || !rec_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record record_hash must be 64-char lowercase hex",
+            ));
+        }
+        let unsigned_entries: Vec<(String, JcsValue)> = entries
+            .iter()
+            .filter(|(k, _)| k != "record_hash" && k != "signature")
+            .cloned()
+            .collect();
+        let computed_hash = compute_record_hash(&JcsValue::Object(unsigned_entries))?;
+        if computed_hash != rec_hash {
+            return Err(VerifyError::new(
+                ExitCode::SequenceOrChainError,
+                format!(
+                    "presigned record record_hash mismatch: declared={rec_hash} != computed={computed_hash}"
+                ),
+            ));
+        }
+        let sig_hex = find_str("signature")?;
+        if sig_hex.len() != 128
+            || !sig_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(VerifyError::new(
+                ExitCode::SchemaValidationError,
+                "presigned record signature must be 128-char lowercase hex",
+            ));
+        }
+        let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+            VerifyError::new(ExitCode::SignatureOrDomainError, "invalid signature hex")
+        })?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                "signature must be 64 bytes",
+            )
+        })?;
+        let sig = Signature::from_bytes(&sig_arr);
+        let mut sig_msg = Vec::with_capacity(120);
+        sig_msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0");
+        sig_msg.extend_from_slice(domain.as_str().as_bytes());
+        sig_msg.push(0);
+        sig_msg.extend_from_slice(rec_hash.as_bytes());
+        expected_vk.verify_strict(&sig_msg, &sig).map_err(|e| {
+            VerifyError::new(
+                ExitCode::SignatureOrDomainError,
+                format!("presigned record Ed25519 verify_strict failed: {e}"),
+            )
+        })?;
+
+        self.append_presigned_record_line(raw_line)
     }
 
     pub fn build_manifest_bytes(&self) -> Result<Vec<u8>, VerifyError> {
@@ -817,5 +1131,128 @@ impl EvidenceLogBuilderV2 {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_verified_presigned_record_rejects_tampered_hash_wrong_domain_and_forged_sig() {
+        let rec_signer =
+            DomainSigner::from_seed("key-rec-ut", TrustDomain::RecoveryVerifier, [9u8; 32], true);
+        let wrong_signer =
+            DomainSigner::from_seed("key-rec-ut", TrustDomain::RecoveryVerifier, [8u8; 32], true);
+        let rec_vk = VerifyingKey::from_bytes(
+            &hex::decode(rec_signer.public_key_hex())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let make_line = |signer: &DomainSigner, ev_type: EventType, prev_hash: &str| -> Vec<u8> {
+            let unsigned = JcsValue::Object(vec![
+                ("agent_id".to_string(), JcsValue::String("a1".to_string())),
+                (
+                    "event_type".to_string(),
+                    JcsValue::String(ev_type.as_str().to_string()),
+                ),
+                ("payload".to_string(), JcsValue::Object(vec![])),
+                ("prev_hash".to_string(), JcsValue::String(prev_hash.to_string())),
+                ("run_id".to_string(), JcsValue::String("r1".to_string())),
+                ("seq".to_string(), JcsValue::Integer(0)),
+                ("session_id".to_string(), JcsValue::String("s1".to_string())),
+                (
+                    "signer_key_id".to_string(),
+                    JcsValue::String(signer.key_id.clone()),
+                ),
+                ("slot_id".to_string(), JcsValue::String("sl1".to_string())),
+                (
+                    "spec_version".to_string(),
+                    JcsValue::String(SPEC_VERSION_V2.to_string()),
+                ),
+                ("timestamp_unix_ms".to_string(), JcsValue::Integer(1_700_000_000_010)),
+                (
+                    "trust_domain".to_string(),
+                    JcsValue::String(signer.trust_domain.as_str().to_string()),
+                ),
+            ]);
+            let rh = compute_record_hash(&unsigned).unwrap();
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"ACDCR-EVENT-SIG-V1\0");
+            msg.extend_from_slice(signer.trust_domain.as_str().as_bytes());
+            msg.push(0);
+            msg.extend_from_slice(rh.as_bytes());
+            let sig = signer.sign_bytes_hex(&msg);
+            let mut entries = unsigned.as_object().unwrap().to_vec();
+            entries.push(("record_hash".to_string(), JcsValue::String(rh)));
+            entries.push(("signature".to_string(), JcsValue::String(sig)));
+            to_canonical_bytes(&JcsValue::Object(entries)).unwrap()
+        };
+
+        let mut builder = EvidenceLogBuilderV2::new("b1", "s1", "r1", "sl1", "a1", 1_700_000_000_000);
+
+        // 1. Forged signature (wrong key) rejected without mutating builder
+        let forged_line = make_line(&wrong_signer, EventType::WorkspaceCommitAttested, GENESIS_PREV_HASH);
+        assert!(builder
+            .append_verified_presigned_record_line(
+                &forged_line,
+                EventType::WorkspaceCommitAttested,
+                TrustDomain::RecoveryVerifier,
+                "key-rec-ut",
+                &rec_vk,
+            )
+            .is_err());
+        assert_eq!(builder.next_seq(), 0);
+        assert!(builder.raw_events_bytes().is_empty());
+
+        // 2. Tampered record_hash rejected without mutating builder
+        let good_line = make_line(&rec_signer, EventType::WorkspaceCommitAttested, GENESIS_PREV_HASH);
+        let mut tampered_doc = parse_wire_canonical_doc(&good_line).unwrap();
+        if let JcsValue::Object(ref mut fields) = tampered_doc {
+            if let Some((_, JcsValue::String(ref mut rh))) =
+                fields.iter_mut().find(|(k, _)| k == "record_hash")
+            {
+                *rh = "0".repeat(64);
+            }
+        }
+        let tampered_line = to_canonical_bytes(&tampered_doc).unwrap();
+        assert!(builder
+            .append_verified_presigned_record_line(
+                &tampered_line,
+                EventType::WorkspaceCommitAttested,
+                TrustDomain::RecoveryVerifier,
+                "key-rec-ut",
+                &rec_vk,
+            )
+            .is_err());
+        assert_eq!(builder.next_seq(), 0);
+
+        // 3. Wrong expected event_type rejected without mutating builder
+        assert!(builder
+            .append_verified_presigned_record_line(
+                &good_line,
+                EventType::RecoveryAttestation,
+                TrustDomain::RecoveryVerifier,
+                "key-rec-ut",
+                &rec_vk,
+            )
+            .is_err());
+        assert_eq!(builder.next_seq(), 0);
+
+        // 4. Genuine K+1 signed line succeeds and advances next_seq to 1
+        let (seq, _) = builder
+            .append_verified_presigned_record_line(
+                &good_line,
+                EventType::WorkspaceCommitAttested,
+                TrustDomain::RecoveryVerifier,
+                "key-rec-ut",
+                &rec_vk,
+            )
+            .unwrap();
+        assert_eq!(seq, 0);
+        assert_eq!(builder.next_seq(), 1);
     }
 }

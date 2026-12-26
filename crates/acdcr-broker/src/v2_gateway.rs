@@ -39,10 +39,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+pub const MAX_STATE_STORE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CONCURRENT_SLOT_UDS_WORKERS: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Out-of-Band Class 2 Persistent Taint Ledger (`SPEC-C2-003`)
@@ -439,6 +442,7 @@ pub struct SlotBrokerGatewayV2 {
     pub sink: Arc<Mutex<LiveEvidenceSinkV2>>,
     pub barrier: SlotStreamBarrier,
     pub gate_mode: BrokerGateMode,
+    pub gate_open_atomic: Arc<AtomicBool>,
     pub lease_revoked: bool,
     pub taint_active: bool,
     pub taint_source_seqs: Vec<i64>,
@@ -491,6 +495,7 @@ impl SlotBrokerGatewayV2 {
                 stream_seal_barrier_max_wait_ms.unwrap_or(DEFAULT_STREAM_SEAL_BARRIER_MAX_WAIT_MS),
             ),
             gate_mode: BrokerGateMode::Open,
+            gate_open_atomic: Arc::new(AtomicBool::new(true)),
             lease_revoked: false,
             taint_active: false,
             taint_source_seqs: Vec::new(),
@@ -551,10 +556,19 @@ impl SlotBrokerGatewayV2 {
         Ok(())
     }
 
+    /// Transitions the broker gate into `BrokerGateMode::Held`, immediately clearing
+    /// `gate_open_atomic` to abort any in-flight streaming requests and flagging containment.
+    pub fn enter_held_gate_mode(&mut self) {
+        self.gate_mode = BrokerGateMode::Held;
+        self.gate_open_atomic.store(false, Ordering::SeqCst);
+        self.containment_triggered.store(true, Ordering::SeqCst);
+    }
+
     /// Synchronously closes the broker gate, revokes the active lease, and invalidates the slot
     /// dummy bearer token (`SPEC-WRAP-004(3)`, `SPEC-C2-004` Steps 1–2).
     pub fn close_gate_and_revoke_slot_lease(&mut self) {
         self.gate_mode = BrokerGateMode::FrozenClosed;
+        self.gate_open_atomic.store(false, Ordering::SeqCst);
         self.lease_revoked = true;
         self.dummy_bearer_token = format!("REVOKED-{}", std::process::id());
         self.containment_triggered.store(true, Ordering::SeqCst);
@@ -761,7 +775,7 @@ impl SlotBrokerGatewayV2 {
 
         if receipt.decision != "ALLOW" {
             if receipt.decision == "HOLD" {
-                self.gate_mode = BrokerGateMode::Held;
+                self.enter_held_gate_mode();
             } else {
                 self.close_gate_and_revoke_slot_lease();
             }
@@ -936,13 +950,33 @@ impl SlotBrokerGatewayV2 {
             Err(e) => return (500, format!(r#"{{"error":"{}"}}"#, escape_json_str(&e.to_string()))),
         };
 
-        // Helper to read existing file bytes strictly via openat2 RESOLVE_BENEATH
+        // Helper to read existing file bytes strictly via openat2 RESOLVE_BENEATH with
+        // fd-level fstat cap check + Read::take bound (defeats huge/growing host memory DoS).
         let read_existing = |key: &str| -> Result<Option<Vec<u8>>, String> {
             match pinned.open_reg_read_beneath(key) {
                 Ok((fd, _)) => {
-                    let mut f = std::fs::File::from(fd);
-                    let mut out = Vec::new();
-                    f.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                    let f = std::fs::File::from(fd);
+                    let meta = f
+                        .metadata()
+                        .map_err(|e| format!("fstat state file '{key}': {e}"))?;
+                    if !meta.is_file() {
+                        return Err(format!("state file '{key}' is not a regular file"));
+                    }
+                    if meta.len() > MAX_STATE_STORE_FILE_BYTES {
+                        return Err(format!(
+                            "STATE_FILE_TOO_LARGE: '{key}' ({} bytes > cap {MAX_STATE_STORE_FILE_BYTES})",
+                            meta.len()
+                        ));
+                    }
+                    let cap = MAX_STATE_STORE_FILE_BYTES as usize;
+                    let mut out = Vec::with_capacity((meta.len() as usize).min(cap));
+                    let mut limited = f.take(MAX_STATE_STORE_FILE_BYTES + 1);
+                    limited.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                    if out.len() > cap {
+                        return Err(format!(
+                            "STATE_FILE_TOO_LARGE: '{key}' exceeded cap {MAX_STATE_STORE_FILE_BYTES} during read"
+                        ));
+                    }
                     Ok(Some(out))
                 }
                 Err(e) => {
@@ -1133,7 +1167,7 @@ impl SlotBrokerGatewayV2 {
 
         if receipt.decision != "ALLOW" {
             if receipt.decision == "HOLD" {
-                self.gate_mode = BrokerGateMode::Held;
+                self.enter_held_gate_mode();
             } else {
                 self.close_gate_and_revoke_slot_lease();
             }
@@ -1457,7 +1491,7 @@ impl SlotBrokerGatewayV2 {
 
         if receipt.decision != "ALLOW" {
             if receipt.decision == "HOLD" {
-                self.gate_mode = BrokerGateMode::Held;
+                self.enter_held_gate_mode();
             } else {
                 self.close_gate_and_revoke_slot_lease();
             }
@@ -1627,8 +1661,10 @@ fn write_http_json_response(stream: &mut UnixStream, status: u16, body: &str) {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -1658,6 +1694,7 @@ fn escape_json_str(s: &str) -> String {
 pub struct SlotBrokerGatewayServerV2 {
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
+    done_pair: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     pub gateway: Arc<Mutex<SlotBrokerGatewayV2>>,
     pub detector: Arc<Mutex<Box<dyn V2PolicyDecisionEngine>>>,
@@ -1691,6 +1728,7 @@ impl SlotBrokerGatewayServerV2 {
             .map_err(|e| format!("set_nonblocking slot UDS: {e}"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let gw_arc = Arc::new(Mutex::new(gateway));
         let det_arc = Arc::new(Mutex::new(detector));
         let peer_arc = Arc::new(Mutex::new(peer_cfg));
@@ -1698,17 +1736,38 @@ impl SlotBrokerGatewayServerV2 {
             Arc::new(Mutex::new(None));
 
         let stop_bg = Arc::clone(&stop);
+        let done_bg = Arc::clone(&done_pair);
         let gw_bg = Arc::clone(&gw_arc);
         let det_bg = Arc::clone(&det_arc);
         let peer_bg = Arc::clone(&peer_arc);
         let sup_slot_bg = Arc::clone(&sup_slot_arc);
         let call_counter = Arc::new(AtomicU64::new(1));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+
+        struct ActiveWorkerGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveWorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+            let mut i = 0;
+            while i < workers.len() {
+                if workers[i].is_finished() {
+                    let _ = workers.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+        }
 
         let handle = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
+                reap_finished_workers(&mut workers);
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         if stream.set_nonblocking(false).is_err()
                             || stream.set_read_timeout(Some(Duration::from_secs(10))).is_err()
                             || stream.set_write_timeout(Some(Duration::from_secs(10))).is_err()
@@ -1716,14 +1775,45 @@ impl SlotBrokerGatewayServerV2 {
                             drop(stream);
                             continue;
                         }
+                        let reserved = active_workers
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                if cur < MAX_CONCURRENT_SLOT_UDS_WORKERS {
+                                    Some(cur + 1)
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_ok();
+                        if !reserved {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            write_http_json_response(
+                                &mut stream,
+                                429,
+                                r#"{"error":"TOO_MANY_CONCURRENT_REQUESTS"}"#,
+                            );
+                            drop(stream);
+                            continue;
+                        }
+                        // Construct decrement guard BEFORE thread::Builder::spawn so any OS spawn
+                        // failure drops slot_guard immediately without leaking active_workers.
+                        let slot_guard = ActiveWorkerGuard(Arc::clone(&active_workers));
                         let gw_w = Arc::clone(&gw_bg);
                         let det_w = Arc::clone(&det_bg);
                         let peer_w = Arc::clone(&peer_bg);
                         let ss_w = Arc::clone(&sup_slot_bg);
                         let cc = Arc::clone(&call_counter);
-                        workers.push(thread::spawn(move || {
-                            handle_slot_uds_connection(stream, gw_w, det_w, peer_w, ss_w, cc);
-                        }));
+                        match thread::Builder::new()
+                            .name("acdcr-slot-uds".to_string())
+                            .spawn(move || {
+                                let _slot_guard = slot_guard;
+                                handle_slot_uds_connection(stream, gw_w, det_w, peer_w, ss_w, cc);
+                            })
+                        {
+                            Ok(jh) => workers.push(jh),
+                            Err(_) => {
+                                // Closure (owning slot_guard & stream) was already dropped by spawn()
+                            }
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -1734,11 +1824,17 @@ impl SlotBrokerGatewayServerV2 {
             for w in workers {
                 let _ = w.join();
             }
+            let (lock, cvar) = &*done_bg;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
         });
 
         Ok(Self {
             sock_path,
             stop,
+            done_pair,
             handle: Some(handle),
             gateway: gw_arc,
             detector: det_arc,
@@ -1763,22 +1859,49 @@ impl SlotBrokerGatewayServerV2 {
         &self.sock_path
     }
 
-    pub fn stop(mut self) {
+    /// Stops accepting connections and waits up to `timeout` for all gateway worker threads to
+    /// join cleanly. Returns `true` if joined within the deadline, or `false` on timeout
+    /// (detaching the accept handle so shutdown/drop cannot hang forever).
+    pub fn stop_bounded(mut self, timeout: Duration) -> bool {
+        self.stop_bounded_inner(timeout)
+    }
+
+    fn stop_bounded_inner(&mut self, timeout: Duration) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
         let _ = fs::remove_file(&self.sock_path);
+        let (lock, cvar) = &*self.done_pair;
+        let finished = match lock.lock() {
+            Ok(guard) => {
+                if *guard {
+                    true
+                } else {
+                    match cvar.wait_timeout_while(guard, timeout, |done| !*done) {
+                        Ok((g, _)) => *g,
+                        Err(_) => false,
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if finished {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        } else {
+            // Detach handle on timeout so Drop never blocks forever on a wedged worker.
+            let _ = self.handle.take();
+        }
+        finished
+    }
+
+    pub fn stop(self) {
+        let _ = self.stop_bounded(Duration::from_secs(5));
     }
 }
 
 impl Drop for SlotBrokerGatewayServerV2 {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        let _ = fs::remove_file(&self.sock_path);
+        let _ = self.stop_bounded_inner(Duration::from_secs(2));
     }
 }
 
@@ -1847,6 +1970,7 @@ fn handle_slot_uds_connection(
                 broker_signer,
                 sink,
                 barrier,
+                gate_open_atomic,
                 gate_open,
                 lease_revoked,
             ) = {
@@ -1861,12 +1985,13 @@ fn handle_slot_uds_connection(
                     Arc::clone(&gw.broker_signer),
                     Arc::clone(&gw.sink),
                     gw.barrier.clone(),
+                    Arc::clone(&gw.gate_open_atomic),
                     gw.gate_mode == BrokerGateMode::Open,
                     gw.lease_revoked,
                 )
             };
 
-            if !gate_open || lease_revoked {
+            if !gate_open || lease_revoked || !gate_open_atomic.load(Ordering::Acquire) {
                 zeroize_bytes_volatile(unsafe { real_key.as_bytes_mut() });
                 write_http_json_response(
                     &mut stream,
@@ -1891,6 +2016,7 @@ fn handle_slot_uds_connection(
                 broker_signer.as_ref(),
                 &sink,
                 &barrier,
+                gate_open_atomic.as_ref(),
                 &mut stream,
                 move || {
                     gw_for_fail.lock().unwrap().close_gate_and_revoke_slot_lease();

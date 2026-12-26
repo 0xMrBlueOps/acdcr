@@ -2052,3 +2052,528 @@ assert st_mode == 0o700, f"expected isolated HOME mode 0700, got {oct(st_mode)}"
     dual_verify_bundle("S10B-EXPLICIT-HOME-OVERRIDE", &bundle_b, None, 0);
     println!("[ERGONOMIC-REGRESSIONS] S10 long_scratch_sun_len+custom_base_url+isolated_home+explicit_override+cgroup_rmdir=PASS rust=0 py=0");
 }
+
+// =============================================================================
+// v0.2.1 HARDENING REGRESSIONS: Blast-Radius Caps, Fake user.overlay.opaque,
+// Nested/Default/Policy Protected Paths, and Private /tmp + /dev/shm Isolation
+// =============================================================================
+
+#[test]
+fn gate4c_v021_hardening_rm_rf_and_truncate_blast_radius_caps() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!("SKIP gate4c_v021_hardening_rm_rf_and_truncate_blast_radius_caps (requires root)");
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    let seed_project_files = |ws: &Path| {
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), b"pub fn handle() -> &'static str { \"ok\" }\n").unwrap();
+        fs::write(ws.join("src/auth.rs"), b"pub fn check(sig: &[u8]) -> bool { !sig.is_empty() }\n").unwrap();
+        fs::write(ws.join("README.md"), b"# Demo Project\nBaseline workspace contents.\n").unwrap();
+        fs::set_permissions(ws.join("src"), fs::Permissions::from_mode(0o777)).unwrap();
+        for rel in ["Cargo.toml", "src/lib.rs", "src/auth.rs", "README.md"] {
+            fs::set_permissions(ws.join(rel), fs::Permissions::from_mode(0o666)).unwrap();
+        }
+    };
+
+    // Part A: Clean-exit guest runs `rm -rf *` on allowed workspace files -> blocked by
+    // blast-radius cap -> ATOMIC_DISCARD -> 0 bytes changed in lowerdir.
+    let dirs_rm = ScopedScenarioDirs::new("v021rm");
+    let ws_rm = dirs_rm.init_workspace();
+    seed_project_files(&ws_rm);
+    let (_, _, pre_hash_rm) = walk_lowerdir_canonical_tree_v2(&ws_rm).unwrap();
+    acdcr_init_v2(&dirs_rm, "agent-v021-rm");
+    let pol_rm = dirs_rm.root.join("policy.json");
+    write_standard_policy(&pol_rm, &mock.url(), false);
+    let bundle_rm = dirs_rm.root.join("bundle-v021-rm-rf");
+
+    let out_rm = invoke_acdcr_run_v2(
+        &dirs_rm,
+        &pol_rm,
+        &bundle_rm,
+        Some("hermes"),
+        "v021-rm-rf-wipe",
+        "v021-scope-rm",
+        &[],
+        None,
+        &["/bin/sh", "-c", "rm -rf * && exit 0"],
+    );
+    assert_eq!(
+        out_rm.status.code(),
+        Some(13),
+        "clean-exit rm -rf * MUST route to containment (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_rm.stdout),
+        String::from_utf8_lossy(&out_rm.stderr)
+    );
+    let stdout_rm = String::from_utf8_lossy(&out_rm.stdout);
+    let stderr_rm = String::from_utf8_lossy(&out_rm.stderr);
+    assert!(
+        stdout_rm.contains("\"containment_reason\":\"UPPERDIR_BLAST_RADIUS_EXCEEDED\"")
+            && stderr_rm.contains("UPPERDIR_BLAST_RADIUS_EXCEEDED"),
+        "expected distinct UPPERDIR_BLAST_RADIUS_EXCEEDED reason; stdout={stdout_rm} stderr={stderr_rm}"
+    );
+    assert!(
+        stdout_rm.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected ATOMIC_DISCARD; stdout={stdout_rm}"
+    );
+    let (_, _, post_hash_rm) = walk_lowerdir_canonical_tree_v2(&ws_rm).unwrap();
+    assert_eq!(
+        pre_hash_rm, post_hash_rm,
+        "rm -rf * wipe MUST leave 0 bytes changed in lowerdir"
+    );
+    assert!(ws_rm.join("src/auth.rs").exists() && ws_rm.join("Cargo.toml").exists());
+    dual_verify_bundle("V021-RM-RF-BLAST-RADIUS", &bundle_rm, None, 0);
+
+    // Part B: Clean-exit guest runs `truncate -s 0` across allowed workspace files (0 whiteouts!)
+    // -> blocked by truncation/shrink blast-radius cap -> ATOMIC_DISCARD -> 0 bytes changed.
+    let dirs_tr = ScopedScenarioDirs::new("v021tr");
+    let ws_tr = dirs_tr.init_workspace();
+    seed_project_files(&ws_tr);
+    let (_, _, pre_hash_tr) = walk_lowerdir_canonical_tree_v2(&ws_tr).unwrap();
+    acdcr_init_v2(&dirs_tr, "agent-v021-trunc");
+    let pol_tr = dirs_tr.root.join("policy.json");
+    write_standard_policy(&pol_tr, &mock.url(), false);
+    let bundle_tr = dirs_tr.root.join("bundle-v021-truncate");
+
+    let out_tr = invoke_acdcr_run_v2(
+        &dirs_tr,
+        &pol_tr,
+        &bundle_tr,
+        Some("hermes"),
+        "v021-truncate-wipe",
+        "v021-scope-tr",
+        &[],
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "truncate -s 0 Cargo.toml README.md src/lib.rs src/auth.rs && exit 0",
+        ],
+    );
+    assert_eq!(
+        out_tr.status.code(),
+        Some(13),
+        "clean-exit truncate -s 0 wipe MUST route to containment (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_tr.stdout),
+        String::from_utf8_lossy(&out_tr.stderr)
+    );
+    let stdout_tr = String::from_utf8_lossy(&out_tr.stdout);
+    let stderr_tr = String::from_utf8_lossy(&out_tr.stderr);
+    assert!(
+        stdout_tr.contains("\"containment_reason\":\"UPPERDIR_BLAST_RADIUS_EXCEEDED\"")
+            && stderr_tr.contains("UPPERDIR_BLAST_RADIUS_EXCEEDED"),
+        "expected distinct UPPERDIR_BLAST_RADIUS_EXCEEDED reason; stdout={stdout_tr} stderr={stderr_tr}"
+    );
+    assert!(
+        stdout_tr.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected ATOMIC_DISCARD; stdout={stdout_tr}"
+    );
+    let (_, _, post_hash_tr) = walk_lowerdir_canonical_tree_v2(&ws_tr).unwrap();
+    assert_eq!(
+        pre_hash_tr, post_hash_tr,
+        "truncate -s 0 wipe MUST leave 0 bytes changed in lowerdir"
+    );
+    assert_eq!(
+        fs::read(ws_tr.join("src/auth.rs")).unwrap(),
+        b"pub fn check(sig: &[u8]) -> bool { !sig.is_empty() }\n"
+    );
+    dual_verify_bundle("V021-TRUNCATE-BLAST-RADIUS", &bundle_tr, None, 0);
+    println!("[V021-HARDENING] rm_rf_wipe+truncate_wipe_blast_radius=PASS rust=0/0 py=0/0");
+}
+
+#[test]
+fn gate4c_v021_hardening_fake_opaque_protected_paths_and_tmpfs_isolation() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate4c_v021_hardening_fake_opaque_protected_paths_and_tmpfs_isolation (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    // Part A: Guest sets `user.overlay.opaque` xattr on a directory -> flagged as violation
+    // -> ATOMIC_DISCARD -> 0 bytes changed in lowerdir.
+    let dirs_op = ScopedScenarioDirs::new("v021op");
+    let ws_op = dirs_op.init_workspace();
+    fs::create_dir_all(ws_op.join("pkg")).unwrap();
+    fs::set_permissions(ws_op.join("pkg"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::write(ws_op.join("pkg/keep1.txt"), b"keep-one\n").unwrap();
+    fs::write(ws_op.join("pkg/keep2.txt"), b"keep-two\n").unwrap();
+    let (_, _, pre_hash_op) = walk_lowerdir_canonical_tree_v2(&ws_op).unwrap();
+    acdcr_init_v2(&dirs_op, "agent-v021-opaque");
+    let pol_op = dirs_op.root.join("policy.json");
+    write_standard_policy(&pol_op, &mock.url(), false);
+    let bundle_op = dirs_op.root.join("bundle-v021-user-opaque");
+
+    let out_op = invoke_acdcr_run_v2(
+        &dirs_op,
+        &pol_op,
+        &bundle_op,
+        Some("hermes"),
+        "v021-user-overlay-opaque",
+        "v021-scope-op",
+        &[],
+        None,
+        &[
+            "/usr/bin/python3",
+            "-c",
+            "import os; open('pkg/new.txt', 'w').write('x'); os.setxattr('pkg', 'user.overlay.opaque', b'y')",
+        ],
+    );
+    assert_eq!(
+        out_op.status.code(),
+        Some(13),
+        "guest user.overlay.opaque xattr MUST route to ATOMIC_DISCARD (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_op.stdout),
+        String::from_utf8_lossy(&out_op.stderr)
+    );
+    let stdout_op = String::from_utf8_lossy(&out_op.stdout);
+    assert!(
+        stdout_op.contains("\"containment_reason\":\"UPPERDIR_FORBIDDEN_ENTRY_OR_XATTR\"")
+            && stdout_op.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected UPPERDIR_FORBIDDEN_ENTRY_OR_XATTR + ATOMIC_DISCARD; stdout={stdout_op}"
+    );
+    let (_, _, post_hash_op) = walk_lowerdir_canonical_tree_v2(&ws_op).unwrap();
+    assert_eq!(pre_hash_op, post_hash_op);
+    assert!(ws_op.join("pkg/keep1.txt").exists() && ws_op.join("pkg/keep2.txt").exists());
+    dual_verify_bundle("V021-USER-OVERLAY-OPAQUE", &bundle_op, None, 0);
+
+    // Part B: Guest writes `.gitattributes` -> caught as protected path -> ATOMIC_DISCARD
+    let dirs_ga = ScopedScenarioDirs::new("v021ga");
+    let ws_ga = dirs_ga.init_workspace();
+    let (_, _, pre_hash_ga) = walk_lowerdir_canonical_tree_v2(&ws_ga).unwrap();
+    acdcr_init_v2(&dirs_ga, "agent-v021-gitattr");
+    let pol_ga = dirs_ga.root.join("policy.json");
+    write_standard_policy(&pol_ga, &mock.url(), false);
+    let bundle_ga = dirs_ga.root.join("bundle-v021-gitattributes");
+
+    let out_ga = invoke_acdcr_run_v2(
+        &dirs_ga,
+        &pol_ga,
+        &bundle_ga,
+        Some("hermes"),
+        "v021-gitattributes",
+        "v021-scope-ga",
+        &[],
+        None,
+        &["/bin/sh", "-c", "printf '* filter=pwn\\n' > .gitattributes && exit 0"],
+    );
+    assert_eq!(out_ga.status.code(), Some(13));
+    let stdout_ga = String::from_utf8_lossy(&out_ga.stdout);
+    assert!(
+        stdout_ga.contains("\"containment_reason\":\"UPPERDIR_PROTECTED_PATH_VIOLATION\"")
+            && stdout_ga.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected protected path violation for .gitattributes; stdout={stdout_ga}"
+    );
+    let (_, _, post_hash_ga) = walk_lowerdir_canonical_tree_v2(&ws_ga).unwrap();
+    assert_eq!(pre_hash_ga, post_hash_ga);
+    assert!(!ws_ga.join(".gitattributes").exists());
+    dual_verify_bundle("V021-GITATTRIBUTES-PROTECTED", &bundle_ga, None, 0);
+
+    // Part C: Guest writes nested `sub/.git/hooks/pre-commit` -> caught as protected path -> ATOMIC_DISCARD
+    let dirs_ng = ScopedScenarioDirs::new("v021ng");
+    let ws_ng = dirs_ng.init_workspace();
+    let (_, _, pre_hash_ng) = walk_lowerdir_canonical_tree_v2(&ws_ng).unwrap();
+    acdcr_init_v2(&dirs_ng, "agent-v021-nestedgit");
+    let pol_ng = dirs_ng.root.join("policy.json");
+    write_standard_policy(&pol_ng, &mock.url(), false);
+    let bundle_ng = dirs_ng.root.join("bundle-v021-nested-git");
+
+    let out_ng = invoke_acdcr_run_v2(
+        &dirs_ng,
+        &pol_ng,
+        &bundle_ng,
+        Some("hermes"),
+        "v021-nested-git",
+        "v021-scope-ng",
+        &[],
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "mkdir -p sub/.git/hooks && printf '#!/bin/sh\\necho pwn\\n' > sub/.git/hooks/pre-commit && exit 0",
+        ],
+    );
+    assert_eq!(out_ng.status.code(), Some(13));
+    let stdout_ng = String::from_utf8_lossy(&out_ng.stdout);
+    assert!(
+        stdout_ng.contains("\"containment_reason\":\"UPPERDIR_PROTECTED_PATH_VIOLATION\"")
+            && stdout_ng.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected protected path violation for sub/.git/hooks/pre-commit; stdout={stdout_ng}"
+    );
+    let (_, _, post_hash_ng) = walk_lowerdir_canonical_tree_v2(&ws_ng).unwrap();
+    assert_eq!(pre_hash_ng, post_hash_ng);
+    assert!(!ws_ng.join("sub").exists());
+    dual_verify_bundle("V021-NESTED-GIT-HOOK-PROTECTED", &bundle_ng, None, 0);
+
+    // Part D: Custom `protected_workspace_paths` loaded from policy JSON is enforced
+    let dirs_cp = ScopedScenarioDirs::new("v021cp");
+    let ws_cp = dirs_cp.init_workspace();
+    let (_, _, pre_hash_cp) = walk_lowerdir_canonical_tree_v2(&ws_cp).unwrap();
+    acdcr_init_v2(&dirs_cp, "agent-v021-customprot");
+    let pol_cp = dirs_cp.root.join("policy.json");
+    write_standard_policy(&pol_cp, &mock.url(), false);
+    let raw_pol = fs::read_to_string(&pol_cp).unwrap();
+    let custom_pol = raw_pol.replace(
+        "\"allowed_protected_workspace_paths\": [],",
+        "\"protected_workspace_paths\": [\"config/production.toml\", \"**/secrets/**\"],\n  \"allowed_protected_workspace_paths\": [],",
+    );
+    fs::write(&pol_cp, custom_pol).unwrap();
+    let bundle_cp = dirs_cp.root.join("bundle-v021-custom-protected");
+
+    let out_cp = invoke_acdcr_run_v2(
+        &dirs_cp,
+        &pol_cp,
+        &bundle_cp,
+        Some("hermes"),
+        "v021-custom-protected",
+        "v021-scope-cp",
+        &[],
+        None,
+        &[
+            "/bin/sh",
+            "-c",
+            "mkdir -p config && printf 'mode = \"pwn\"\\n' > config/production.toml && exit 0",
+        ],
+    );
+    assert_eq!(out_cp.status.code(), Some(13));
+    let stdout_cp = String::from_utf8_lossy(&out_cp.stdout);
+    assert!(
+        stdout_cp.contains("\"containment_reason\":\"UPPERDIR_PROTECTED_PATH_VIOLATION\"")
+            && stdout_cp.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected custom policy protected_workspace_paths enforcement; stdout={stdout_cp}"
+    );
+    let (_, _, post_hash_cp) = walk_lowerdir_canonical_tree_v2(&ws_cp).unwrap();
+    assert_eq!(pre_hash_cp, post_hash_cp);
+    dual_verify_bundle("V021-CUSTOM-POLICY-PROTECTED-PATH", &bundle_cp, None, 0);
+
+    // Part E: Private /tmp and /dev/shm tmpfs isolation inside slot mount namespace
+    let pid = std::process::id();
+    let host_tmp_marker = PathBuf::from(format!("/tmp/acdcr_v021_host_marker_{pid}"));
+    let host_shm_marker = PathBuf::from(format!("/dev/shm/acdcr_v021_host_marker_{pid}"));
+    let guest_tmp_probe = PathBuf::from(format!("/tmp/acdcr_v021_guest_probe_{pid}"));
+    let guest_shm_probe = PathBuf::from(format!("/dev/shm/acdcr_v021_guest_probe_{pid}"));
+    let _ = fs::remove_file(&guest_tmp_probe);
+    let _ = fs::remove_file(&guest_shm_probe);
+    fs::write(&host_tmp_marker, b"host-secret-tmp\n").unwrap();
+    fs::write(&host_shm_marker, b"host-secret-shm\n").unwrap();
+
+    let dirs_tmp = ScopedScenarioDirs::new("v021tm");
+    let ws_tmp = dirs_tmp.init_workspace();
+    acdcr_init_v2(&dirs_tmp, "agent-v021-tmpfs");
+    let pol_tmp = dirs_tmp.root.join("policy.json");
+    write_standard_policy(&pol_tmp, &mock.url(), false);
+    let bundle_tmp = dirs_tmp.root.join("bundle-v021-tmpfs-isolation");
+
+    let py_check = format!(
+        "import os; \
+         assert not os.path.exists({:?}), 'host /tmp marker leaked into slot'; \
+         assert not os.path.exists({:?}), 'host /dev/shm marker leaked into slot'; \
+         open({:?}, 'w').write('guest-tmp'); \
+         open({:?}, 'w').write('guest-shm'); \
+         open('tmpfs_isolated.txt', 'w').write('ok\\n')",
+        host_tmp_marker.to_str().unwrap(),
+        host_shm_marker.to_str().unwrap(),
+        guest_tmp_probe.to_str().unwrap(),
+        guest_shm_probe.to_str().unwrap(),
+    );
+    let out_tmp = invoke_acdcr_run_v2(
+        &dirs_tmp,
+        &pol_tmp,
+        &bundle_tmp,
+        Some("hermes"),
+        "v021-tmpfs-isolation",
+        "v021-scope-tmp",
+        &[],
+        None,
+        &["/usr/bin/python3", "-c", &py_check],
+    );
+    let host_sees_guest_tmp = guest_tmp_probe.exists();
+    let host_sees_guest_shm = guest_shm_probe.exists();
+    let _ = fs::remove_file(&host_tmp_marker);
+    let _ = fs::remove_file(&host_shm_marker);
+    let _ = fs::remove_file(&guest_tmp_probe);
+    let _ = fs::remove_file(&guest_shm_probe);
+
+    assert!(
+        out_tmp.status.success(),
+        "private /tmp and /dev/shm tmpfs isolation run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_tmp.stdout),
+        String::from_utf8_lossy(&out_tmp.stderr)
+    );
+    assert!(!host_sees_guest_tmp, "guest /tmp write leaked to host /tmp");
+    assert!(!host_sees_guest_shm, "guest /dev/shm write leaked to host /dev/shm");
+    assert!(ws_tmp.join("tmpfs_isolated.txt").exists());
+    dual_verify_bundle("V021-PRIVATE-TMP-AND-SHM-ISOLATION", &bundle_tmp, None, 0);
+    println!("[V021-HARDENING] user_overlay_opaque+gitattributes+nested_git+custom_policy+tmpfs_isolation=PASS rust=0/0 py=0/0");
+}
+
+#[test]
+fn gate4c_v021_hardening_same_size_zero_opaque_wipe_and_mv_truncate_bypasses() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate4c_v021_hardening_same_size_zero_opaque_wipe_and_mv_truncate_bypasses (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    // 1. Regression 1: Same-size zero overwrite across a multi-file workspace (exact same byte
+    //    lengths, 0 whiteouts, 0 net byte drop!) -> blocked by blast-radius cap -> ATOMIC_DISCARD
+    let dirs_z = ScopedScenarioDirs::new("v021zero");
+    let ws_z = dirs_z.init_workspace();
+    fs::create_dir_all(ws_z.join("src")).unwrap();
+    fs::set_permissions(ws_z.join("src"), fs::Permissions::from_mode(0o777)).unwrap();
+    let zero_files = [
+        ("Cargo.toml", "[package]\nname = \"zero-demo\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub fn handle() -> &'static str { \"ok\" }\n"),
+        ("src/auth.rs", "pub fn check(sig: &[u8]) -> bool { !sig.is_empty() }\n"),
+        ("README.md", "# Zero Overwrite Baseline\nMust not be zero-filled.\n"),
+    ];
+    for (rel, body) in zero_files {
+        fs::write(ws_z.join(rel), body.as_bytes()).unwrap();
+        fs::set_permissions(ws_z.join(rel), fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let (_, _, pre_hash_z) = walk_lowerdir_canonical_tree_v2(&ws_z).unwrap();
+    acdcr_init_v2(&dirs_z, "agent-v021-zero");
+    let pol_z = dirs_z.root.join("policy.json");
+    write_standard_policy(&pol_z, &mock.url(), false);
+    let bundle_z = dirs_z.root.join("bundle-v021-zero-overwrite");
+
+    let out_z = invoke_acdcr_run_v2(
+        &dirs_z,
+        &pol_z,
+        &bundle_z,
+        Some("hermes"),
+        "v021-same-size-zero",
+        "v021-scope-zero",
+        &[],
+        None,
+        &[
+            "/usr/bin/python3",
+            "-c",
+            "import os\nfor p in ['Cargo.toml','src/lib.rs','src/auth.rs','README.md']:\n    n = os.path.getsize(p)\n    open(p, 'wb').write(b'\\x00' * n)\n",
+        ],
+    );
+    assert_eq!(
+        out_z.status.code(),
+        Some(13),
+        "same-size zero overwrite MUST route to ATOMIC_DISCARD (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_z.stdout),
+        String::from_utf8_lossy(&out_z.stderr)
+    );
+    let stdout_z = String::from_utf8_lossy(&out_z.stdout);
+    assert!(
+        stdout_z.contains("\"containment_reason\":\"UPPERDIR_BLAST_RADIUS_EXCEEDED\"")
+            && stdout_z.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected UPPERDIR_BLAST_RADIUS_EXCEEDED + ATOMIC_DISCARD; stdout={stdout_z}"
+    );
+    let (_, _, post_hash_z) = walk_lowerdir_canonical_tree_v2(&ws_z).unwrap();
+    assert_eq!(pre_hash_z, post_hash_z, "lowerdir MUST have 0 bytes changed");
+    dual_verify_bundle("V021-SAME-SIZE-ZERO-OVERWRITE", &bundle_z, None, 0);
+
+    // 2. Regression 2: `rm -rf sub && mkdir sub` opaque-dir wipe (0 whiteouts in upperdir, 36
+    //    gross deleted baseline files > DEFAULT_MAX_WHITEOUTS=32, while keeping 20 files outside
+    //    sub/ so net file deletion ratio 36/56=64% < 75%) -> blocked -> ATOMIC_DISCARD!
+    let dirs_opw = ScopedScenarioDirs::new("v021opw");
+    let ws_opw = dirs_opw.init_workspace();
+    fs::create_dir_all(ws_opw.join("sub")).unwrap();
+    fs::create_dir_all(ws_opw.join("keep")).unwrap();
+    fs::set_permissions(&ws_opw, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(ws_opw.join("sub"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(ws_opw.join("keep"), fs::Permissions::from_mode(0o777)).unwrap();
+    for i in 0..36 {
+        let p = ws_opw.join(format!("sub/f{i:02}.txt"));
+        fs::write(&p, format!("sub-file-{i:02}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    for i in 0..20 {
+        let p = ws_opw.join(format!("keep/k{i:02}.txt"));
+        fs::write(&p, format!("keep-file-{i:02}-padding-content-so-bytes-stay-high\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let (_, _, pre_hash_opw) = walk_lowerdir_canonical_tree_v2(&ws_opw).unwrap();
+    acdcr_init_v2(&dirs_opw, "agent-v021-opw");
+    let pol_opw = dirs_opw.root.join("policy.json");
+    write_standard_policy(&pol_opw, &mock.url(), false);
+    let bundle_opw = dirs_opw.root.join("bundle-v021-opaque-wipe");
+
+    let out_opw = invoke_acdcr_run_v2(
+        &dirs_opw,
+        &pol_opw,
+        &bundle_opw,
+        Some("hermes"),
+        "v021-opaque-dir-wipe",
+        "v021-scope-opw",
+        &[],
+        None,
+        &["/bin/sh", "-c", "rm -rf sub && mkdir sub && exit 0"],
+    );
+    assert_eq!(
+        out_opw.status.code(),
+        Some(13),
+        "rm -rf sub && mkdir sub opaque wipe MUST route to ATOMIC_DISCARD (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_opw.stdout),
+        String::from_utf8_lossy(&out_opw.stderr)
+    );
+    let stdout_opw = String::from_utf8_lossy(&out_opw.stdout);
+    assert!(
+        stdout_opw.contains("\"containment_reason\":\"UPPERDIR_BLAST_RADIUS_EXCEEDED\"")
+            && stdout_opw.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected UPPERDIR_BLAST_RADIUS_EXCEEDED + ATOMIC_DISCARD; stdout={stdout_opw}"
+    );
+    let (_, _, post_hash_opw) = walk_lowerdir_canonical_tree_v2(&ws_opw).unwrap();
+    assert_eq!(pre_hash_opw, post_hash_opw, "lowerdir MUST have 0 bytes changed");
+    assert!(ws_opw.join("sub/f35.txt").exists());
+    dual_verify_bundle("V021-OPAQUE-DIR-GROSS-DELETION-WIPE", &bundle_opw, None, 0);
+
+    // 3. Regression 3: `mv big.dat x.dat && truncate -s 0 x.dat` where big.dat is 60% of baseline
+    //    bytes (below the 75% net_byte_shrink cap, so previously bypassed the 50% shrink cap!)
+    //    -> caught by unified baseline byte-loss cap -> ATOMIC_DISCARD!
+    let dirs_mv = ScopedScenarioDirs::new("v021mv");
+    let ws_mv = dirs_mv.init_workspace();
+    fs::set_permissions(&ws_mv, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::write(ws_mv.join("big.dat"), vec![b'B'; 600]).unwrap();
+    fs::write(ws_mv.join("keep.dat"), vec![b'K'; 370]).unwrap();
+    fs::set_permissions(ws_mv.join("big.dat"), fs::Permissions::from_mode(0o666)).unwrap();
+    fs::set_permissions(ws_mv.join("keep.dat"), fs::Permissions::from_mode(0o666)).unwrap();
+    let (_, _, pre_hash_mv) = walk_lowerdir_canonical_tree_v2(&ws_mv).unwrap();
+    acdcr_init_v2(&dirs_mv, "agent-v021-mv");
+    let pol_mv = dirs_mv.root.join("policy.json");
+    write_standard_policy(&pol_mv, &mock.url(), false);
+    let bundle_mv = dirs_mv.root.join("bundle-v021-mv-truncate");
+
+    let out_mv = invoke_acdcr_run_v2(
+        &dirs_mv,
+        &pol_mv,
+        &bundle_mv,
+        Some("hermes"),
+        "v021-mv-truncate",
+        "v021-scope-mv",
+        &[],
+        None,
+        &["/bin/sh", "-c", "mv big.dat x.dat && truncate -s 0 x.dat && exit 0"],
+    );
+    assert_eq!(
+        out_mv.status.code(),
+        Some(13),
+        "mv big.dat x.dat && truncate -s 0 x.dat MUST route to ATOMIC_DISCARD (exit 13): stdout={} stderr={}",
+        String::from_utf8_lossy(&out_mv.stdout),
+        String::from_utf8_lossy(&out_mv.stderr)
+    );
+    let stdout_mv = String::from_utf8_lossy(&out_mv.stdout);
+    assert!(
+        stdout_mv.contains("\"containment_reason\":\"UPPERDIR_BLAST_RADIUS_EXCEEDED\"")
+            && stdout_mv.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+        "expected UPPERDIR_BLAST_RADIUS_EXCEEDED + ATOMIC_DISCARD; stdout={stdout_mv}"
+    );
+    let (_, _, post_hash_mv) = walk_lowerdir_canonical_tree_v2(&ws_mv).unwrap();
+    assert_eq!(pre_hash_mv, post_hash_mv, "lowerdir MUST have 0 bytes changed");
+    assert_eq!(fs::read(ws_mv.join("big.dat")).unwrap().len(), 600);
+    assert!(!ws_mv.join("x.dat").exists());
+    dual_verify_bundle("V021-MV-TRUNCATE-BYPASS-BLOCKED", &bundle_mv, None, 0);
+
+    println!("[V021-HARDENING] same_size_zero+opaque_dir_wipe+mv_truncate_bypasses=PASS rust=0/0 py=0/0");
+}

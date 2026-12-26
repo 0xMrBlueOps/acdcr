@@ -378,19 +378,53 @@ impl Drop for AutoCgroupGuard {
             for ent in rd.flatten() {
                 if ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     let p = ent.path();
+                    // Prefer kernel atomic cgroup.kill (zero PID-reuse race); thaw so dying tasks exit.
+                    let _ = fs::write(p.join("cgroup.kill"), b"1\n");
                     let _ = fs::write(p.join("cgroup.freeze"), b"0\n");
-                    if let Ok(procs) = fs::read_to_string(p.join("cgroup.procs")) {
-                        for line in procs.lines() {
-                            if let Ok(pid) = line.trim().parse::<i32>() {
-                                if pid > 0 {
-                                    unsafe {
-                                        libc::kill(pid, libc::SIGKILL);
-                                        let mut st = 0;
-                                        libc::waitpid(pid, &mut st, libc::WNOHANG);
+
+                    let deadline = Instant::now() + Duration::from_millis(150);
+                    loop {
+                        let Ok(procs) = fs::read_to_string(p.join("cgroup.procs")) else {
+                            break;
+                        };
+                        let pids: Vec<i32> = procs
+                            .lines()
+                            .filter_map(|l| l.trim().parse::<i32>().ok())
+                            .filter(|&pid| pid > 0)
+                            .collect();
+                        if pids.is_empty() {
+                            break;
+                        }
+                        // Fallback strictly via pidfd_open + cgroup re-verification + pidfd_send_signal
+                        // (never unpinned raw libc::kill(pid, SIGKILL)).
+                        for pid in pids {
+                            unsafe {
+                                let pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as libc::c_int;
+                                if pidfd >= 0 {
+                                    let still_member = fs::read_to_string(p.join("cgroup.procs"))
+                                        .map(|cur| {
+                                            cur.lines().any(|l| l.trim().parse::<i32>().ok() == Some(pid))
+                                        })
+                                        .unwrap_or(false);
+                                    if still_member {
+                                        let _ = libc::syscall(
+                                            libc::SYS_pidfd_send_signal,
+                                            pidfd,
+                                            libc::SIGKILL,
+                                            std::ptr::null_mut::<libc::siginfo_t>(),
+                                            0u32,
+                                        );
                                     }
+                                    libc::close(pidfd);
                                 }
+                                let mut st = 0;
+                                libc::waitpid(pid, &mut st, libc::WNOHANG);
                             }
                         }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
                     }
                     let _ = fs::remove_dir(&p);
                 }
@@ -2147,6 +2181,12 @@ pub fn cmd_run(args: &[String]) -> Result<(), (i32, String)> {
             if rc == agent_pid {
                 drop(guard);
                 gateway.shutdown();
+                let mut st_guard = shared.lock().unwrap();
+                let SharedGatewayState {
+                    ref mut broker,
+                    ref mut log,
+                    ..
+                } = *st_guard;
                 let _ = containment.execute_six_step_containment(
                     &init_cfg.agent_id,
                     &issued_lease,
@@ -2154,10 +2194,11 @@ pub fn cmd_run(args: &[String]) -> Result<(), (i32, String)> {
                     agent_pid,
                     1000,
                     &run_dir.join("forensics/snap.jcs.json"),
-                    &mut shared.lock().unwrap().broker,
+                    broker,
                     &supervisor,
-                    &mut shared.lock().unwrap().log,
+                    log,
                 );
+                drop(st_guard);
                 return Err((
                     13,
                     format!(
