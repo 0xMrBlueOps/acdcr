@@ -170,6 +170,13 @@ cargo test --workspace -- --test-threads=1
 
 ## Honest Trust Model & V2.1+ Roadmap
 
+### Current Scope & Pre-Production Status (`v0.2.0`)
+
+- **`VERIFIED_COMMIT` proves custody, policy compliance, and workspace integrity — not semantic code safety:** It cryptographically verifies clean `upperdir` sanitization, default-deny protected-path enforcement, and tamper-evident custody across `K -> K + 1 -> K + 2`, not that an authorized edit to an allowed source file (e.g., `src/auth.rs`) is free of logic bugs or subtle backdoors. An interactive `--review` diff approval gate prior to `K -> K + 1 -> K + 2` commit is planned for `v0.3.0`.
+- **Live broker proxy hardening (`v0.2.1`):** `v2_http11.rs`, the SSE stream accumulator, the MCP JSON-RPC unwrapper, and the raw `unsafe` OpenSSL 3 FFI layer have not yet undergone continuous `cargo-fuzz` campaigns or an external TLS audit. Treat `v0.2.0` as an early research and evaluation release — do not point it at high-privilege production API keys yet. Red-team break attempts and issue reports against the host broker boundary are explicitly welcome.
+
+### Trust Boundaries & Roadmap
+
 - **Key Custody (`LOCAL_POSIX_UID_ISOLATED`):** Local `.seed` files enforce 6-domain POSIX UID/GID isolation (`0700` dirs, `0600`/`0400` seeds, `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, weak-key rejection, off-path `recovery_verifier`) and explicitly declare `hardware_backed: false` and `genuinely_off_host: false`. Claiming `HARDWARE_TPM_HSM_SEALED` or `REMOTE_OFF_HOST_SIGNER` on local seed files fails closed (`ACDCR-SPEC-04 v0.1-draft+a1`).
 - **Linux Target Substrate:** Linux containers/hosts with `cgroup v2`, `seccomp`, `CLONE_NEWNET`, `CLONE_NEWNS`, `openat2`, and native POSIX OverlayFS are the target substrate; WSL2 is used as the local development and adversarial verification runner.
 - **Explicitly Deferred to V2.1+:**
