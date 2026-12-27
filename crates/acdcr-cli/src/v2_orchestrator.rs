@@ -27,8 +27,9 @@ use acdcr_broker::v2_peer::SlotPeerBindingConfig;
 use acdcr_broker::{ProvenanceSource, V2WriteClass};
 use acdcr_custody::{
     load_domain_signer_strict, normative_baseline_key_id, normative_custodian_principal,
-    normative_domain_subdir, normative_seed_filename, CustodyAssuranceTier,
-    CustodyAuthoritySigner, CustodyKeyEntry, CustodyKeyRegistry, CustodyLayout, KeyStatus,
+    normative_domain_subdir, normative_seed_filename, verifying_key_from_hex as custody_vk_from_hex,
+    CustodyAssuranceTier, CustodyAuthoritySigner, CustodyKeyEntry, CustodyKeyRegistry,
+    CustodyLayout, CustodyRegistryVerifier, KeyStatus,
 };
 use acdcr_detector::{DeterministicDetector, TaskProvenanceSinkContract};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
@@ -38,14 +39,15 @@ use acdcr_jcs::{
     to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES,
 };
 use acdcr_recovery_verifier::{
-    append_v2_containment_transition, atomic_write_file,
+    append_v2_containment_transition, atomic_write_file, check_regular_file_existence,
     inspect_and_enforce_v2_commit_crash_window, read_bounded_regular_file_strict,
     validate_non_symlink_dir, verifying_key_from_hex, ContainmentController, MonotonicState,
     V2RecoveryRequest,
 };
 use acdcr_supervisor::{
     inspect_upperdir_for_commit_with_lowerdir, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
-    OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy,
+    OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES,
+    DEFAULT_SLOT_PIDS_MAX,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -792,6 +794,8 @@ struct V2RunPolicy {
     declared_state_sinks: Vec<DeclaredStateSinkSpec>,
     workspace_commit_policy: WorkspaceCommitPolicy,
     upstream_policy: UpstreamEndpointPolicy,
+    slot_pids_max: u64,
+    slot_memory_max_bytes: u64,
 }
 
 fn parse_write_class(s: &str) -> Result<V2WriteClass, String> {
@@ -1073,6 +1077,16 @@ fn load_v2_policy_strict(
     if let Some(v) = parse_bps_opt("max_baseline_overwrite_bytes_ratio_bps")? {
         workspace_commit_policy.max_baseline_overwrite_bytes_ratio_bps = v;
     }
+    let slot_pids_max = match parse_u64_opt("slot_pids_max")? {
+        Some(0) => return Err("policy.slot_pids_max must be > 0".to_string()),
+        Some(v) => v,
+        None => DEFAULT_SLOT_PIDS_MAX,
+    };
+    let slot_memory_max_bytes = match parse_u64_opt("slot_memory_max_bytes")? {
+        Some(0) => return Err("policy.slot_memory_max_bytes must be > 0".to_string()),
+        Some(v) => v,
+        None => DEFAULT_SLOT_MEMORY_MAX_BYTES,
+    };
 
     let mut allow_plaintext_http = false;
     let mut allow_local_endpoints = false;
@@ -1123,6 +1137,8 @@ fn load_v2_policy_strict(
         declared_state_sinks,
         workspace_commit_policy,
         upstream_policy,
+        slot_pids_max,
+        slot_memory_max_bytes,
     })
 }
 
@@ -1142,7 +1158,9 @@ fn generate_csprng_seed_32() -> Result<[u8; 32], String> {
             )
         };
         if n <= 0 {
-            return Err(format!("getrandom failed: {}", std::io::Error::last_os_error()));
+            let err = std::io::Error::last_os_error();
+            zeroize_bytes_volatile(&mut raw);
+            return Err(format!("getrandom failed: {err}"));
         }
         filled += n as usize;
     }
@@ -1154,21 +1172,111 @@ fn write_seed_strict_0400(dir: &Path, file: &Path) -> Result<(), String> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
     if !file.exists() {
-        let seed = generate_csprng_seed_32()?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o400)
-            .open(file)
-            .map_err(|e| format!("create seed {}: {e}", file.display()))?;
-        f.write_all(&seed)
-            .map_err(|e| format!("write seed {}: {e}", file.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync seed {}: {e}", file.display()))?;
+        let mut seed = generate_csprng_seed_32()?;
+        let write_res: Result<(), String> = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o400)
+                .open(file)
+                .map_err(|e| format!("create seed {}: {e}", file.display()))?;
+            if unsafe { libc::fchmod(f.as_raw_fd(), 0o400) } != 0 {
+                return Err(format!(
+                    "fchmod 0400 {}: {}",
+                    file.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            f.write_all(&seed)
+                .map_err(|e| format!("write seed {}: {e}", file.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("fsync seed {}: {e}", file.display()))?;
+            Ok(())
+        })();
+        zeroize_bytes_volatile(&mut seed);
+        write_res?;
     }
     fs::set_permissions(file, fs::Permissions::from_mode(0o400))
         .map_err(|e| format!("chmod 0400 {}: {e}", file.display()))?;
+    Ok(())
+}
+
+/// Atomic 4-step write (`create_new(0600)` + `fchmod(0600)` -> `write_all` -> `fsync(tmp)` ->
+/// `rename` -> `fsync(parent)`) ensuring strict `0600` permissions *before* rename.
+fn write_atomic_mode_0600(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    validate_non_symlink_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing atomic 0600 write over non-regular or symlink '{}'",
+                path.display()
+            ));
+        }
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target filename '{}'", path.display()))?;
+    let mut seq = 0u32;
+    let (tmp_path, mut tmp_file) = loop {
+        let cand = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&cand)
+        {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && seq < 64 => {
+                seq += 1;
+            }
+            Err(e) => {
+                return Err(format!("create temp 0600 file '{}': {e}", cand.display()));
+            }
+        }
+    };
+    let write_res: Result<(), String> = (|| {
+        if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+            return Err(format!(
+                "fchmod 0600 '{}': {}",
+                tmp_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        tmp_file
+            .write_all(content)
+            .map_err(|e| format!("write '{}': {e}", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("fsync '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    if let Ok(pdir) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+    {
+        let _ = pdir.sync_all();
+    }
     Ok(())
 }
 
@@ -1396,20 +1504,72 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
     let auth_signer = auth_signer_res?;
     let custody_authority_pubkey = auth_signer.public_key_hex();
 
-    let reg = CustodyKeyRegistry::build_signed(
-        "reg-v2-init-01",
-        1,
-        wall_unix_ms(),
-        reg_entries,
-        &auth_signer,
-        Some(&layout),
-    )
-    .map_err(|e| (13, e.to_string()))?;
     let custody_registry_path = custody_dir.join("custody_registry.jcs.json");
-    reg.save_atomic(&custody_registry_path)
-        .map_err(|e| (2, e.to_string()))?;
-    fs::set_permissions(&custody_registry_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| (2, format!("chmod 0600 custody_registry: {e}")))?;
+    match check_regular_file_existence(&custody_registry_path) {
+        Ok(true) => {
+            // Preserve an existing valid signed custody registry on idempotent re-init so we
+            // never regenerate seq=1 with a new timestamp (which causes REGISTRY_EQUIVOCATION
+            // against an existing custody_registry_hwm.jcs.json).
+            let existing_bytes =
+                read_bounded_regular_file_strict(&custody_registry_path, MAX_ENCODED_DOC_BYTES)
+                    .map_err(|e| (2, format!("read existing custody_registry: {e}")))?;
+            let auth_vk = custody_vk_from_hex(&custody_authority_pubkey)
+                .map_err(|e| (13, e.to_string()))?;
+            let mut verifier = CustodyRegistryVerifier::new(
+                Some(custody_authority_key_id.clone()),
+                auth_vk,
+                None,
+            )
+            .map_err(|e| (13, e.to_string()))?;
+            let existing_reg = verifier
+                .verify_and_advance(&existing_bytes, Some(&layout))
+                .map_err(|e| {
+                    (
+                        13,
+                        format!("existing custody_registry failed verification on re-init: {e}"),
+                    )
+                })?;
+            for expected in &reg_entries {
+                let matched = existing_reg.keys.iter().any(|k| {
+                    k.key_id == expected.key_id
+                        && k.trust_domain == expected.trust_domain
+                        && k.public_key_hex == expected.public_key_hex
+                        && k.custody_path == expected.custody_path
+                });
+                if !matched {
+                    return Err((
+                        13,
+                        format!(
+                            "REINIT_CUSTODY_MISMATCH: existing custody_registry '{}' does not match baseline seed for domain '{}' ({})",
+                            custody_registry_path.display(),
+                            expected.trust_domain.as_str(),
+                            expected.key_id
+                        ),
+                    ));
+                }
+            }
+            fs::set_permissions(&custody_registry_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| (2, format!("chmod 0600 custody_registry: {e}")))?;
+        }
+        Ok(false) => {
+            let reg = CustodyKeyRegistry::build_signed(
+                "reg-v2-init-01",
+                1,
+                wall_unix_ms(),
+                reg_entries,
+                &auth_signer,
+                Some(&layout),
+            )
+            .map_err(|e| (13, e.to_string()))?;
+            let reg_bytes = reg
+                .to_canonical_json_bytes()
+                .map_err(|e| (10, e.to_string()))?;
+            write_atomic_mode_0600(&custody_registry_path, &reg_bytes).map_err(|e| (2, e))?;
+        }
+        Err(e) => {
+            return Err((2, format!("custody_registry path hygiene failed: {e}")));
+        }
+    }
 
     let cfg = V2StateConfig {
         agent_id,
@@ -1423,9 +1583,7 @@ pub fn cmd_init_v2(args: &[String]) -> Result<(), (i32, String)> {
     };
     let bytes = cfg.to_canonical_bytes().map_err(|e| (10, e))?;
     let cfg_path = state_dir.join("v2_state_config.jcs.json");
-    atomic_write_file(&cfg_path, &bytes).map_err(|e| (2, e))?;
-    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| (2, format!("chmod 0600 v2_state_config: {e}")))?;
+    write_atomic_mode_0600(&cfg_path, &bytes).map_err(|e| (2, e))?;
 
     println!("{}", String::from_utf8_lossy(&bytes).trim_end());
     Ok(())
@@ -1563,6 +1721,8 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--agent-stderr",
             "--timeout-ms",
             "--stream-barrier-wait-ms",
+            "--pids-max",
+            "--memory-max-bytes",
         ],
         &[
             "--v2",
@@ -1938,6 +2098,31 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         }
     };
 
+    let pids_max: u64 = match flags.get("--pids-max") {
+        Some(raw) => {
+            let v: u64 = raw
+                .parse()
+                .map_err(|_| (2, format!("invalid --pids-max '{raw}'")))?;
+            if v == 0 {
+                return Err((2, "--pids-max must be > 0".to_string()));
+            }
+            v
+        }
+        None => v2_policy.slot_pids_max,
+    };
+    let memory_max_bytes: u64 = match flags.get("--memory-max-bytes") {
+        Some(raw) => {
+            let v: u64 = raw
+                .parse()
+                .map_err(|_| (2, format!("invalid --memory-max-bytes '{raw}'")))?;
+            if v == 0 {
+                return Err((2, "--memory-max-bytes must be > 0".to_string()));
+            }
+            v
+        }
+        None => v2_policy.slot_memory_max_bytes,
+    };
+
     let slot_cfg = OverlaySlotConfig {
         slot_id: spec.slot_id.clone(),
         lowerdir: workspace_lowerdir.clone(),
@@ -1953,6 +2138,8 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         gid,
         stdout_path: flags.get("--agent-stdout").map(PathBuf::from),
         stderr_path: flags.get("--agent-stderr").map(PathBuf::from),
+        pids_max,
+        memory_max_bytes,
     };
 
     let spawned_slot = match supervisor.spawn_confined_overlay_slot(&spec.scope_id, &grant, &slot_cfg)
@@ -2838,6 +3025,10 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--gated-actions",
             "--baseline-created-seq",
             "--recovery-verifier-bin",
+            "--custody-registry",
+            "--custody-authority-pubkey",
+            "--custody-authority-key-id",
+            "--custody-hwm",
         ],
         &["--v2"],
     )
@@ -3013,29 +3204,60 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
     let ops_registry_path = state_dir.join("recovery_ops_registry.jcs.ndjson");
     atomic_write_file(&req_path, &req_bytes).map_err(|e| (2, e))?;
 
-    // 1. Invoke separate-process acdcr-recovery-verifier --authorize-recovery-v2
-    let auth_out = Command::new(&verifier_bin)
-        .args([
-            "--authorize-recovery-v2",
-            "--bundle",
-            pre_bundle_dir.to_str().ok_or((2, "non-utf8 bundle".into()))?,
-            "--sealed-seed",
-            sealed_seed.to_str().ok_or((2, "non-utf8 seed".into()))?,
-            "--key-id",
-            &key_id,
-            "--request-jcs",
-            req_path.to_str().ok_or((2, "non-utf8 req".into()))?,
-            "--ops-registry",
-            ops_registry_path
-                .to_str()
-                .ok_or((2, "non-utf8 ops_registry".into()))?,
-            "--workspace",
-            workspace_lowerdir
-                .to_str()
-                .ok_or((2, "non-utf8 workspace".into()))?,
-            "--out",
-            auth_path.to_str().ok_or((2, "non-utf8 auth_path".into()))?,
-        ])
+    // 1. Invoke separate-process acdcr-recovery-verifier --authorize-recovery-v2 (mandatory custody)
+    let reg_path = flags
+        .get("--custody-registry")
+        .cloned()
+        .unwrap_or_else(|| cfg.custody_registry_path.to_string_lossy().to_string());
+    let auth_pk = flags
+        .get("--custody-authority-pubkey")
+        .cloned()
+        .unwrap_or_else(|| cfg.custody_authority_pubkey.clone());
+    let auth_kid_opt = match flags.get("--custody-authority-key-id") {
+        Some(k) => Some(k.clone()),
+        None if !flags.contains_key("--custody-registry") => {
+            Some(cfg.custody_authority_key_id.clone())
+        }
+        None => None,
+    };
+    let hwm_str = flags.get("--custody-hwm").cloned().unwrap_or_else(|| {
+        state_dir
+            .join("oob-state/custody_registry_hwm.jcs.json")
+            .to_string_lossy()
+            .to_string()
+    });
+    let mut auth_cmd = Command::new(&verifier_bin);
+    auth_cmd.args([
+        "--authorize-recovery-v2",
+        "--bundle",
+        pre_bundle_dir.to_str().ok_or((2, "non-utf8 bundle".into()))?,
+        "--sealed-seed",
+        sealed_seed.to_str().ok_or((2, "non-utf8 seed".into()))?,
+        "--key-id",
+        &key_id,
+        "--request-jcs",
+        req_path.to_str().ok_or((2, "non-utf8 req".into()))?,
+        "--ops-registry",
+        ops_registry_path
+            .to_str()
+            .ok_or((2, "non-utf8 ops_registry".into()))?,
+        "--workspace",
+        workspace_lowerdir
+            .to_str()
+            .ok_or((2, "non-utf8 workspace".into()))?,
+        "--custody-registry",
+        &reg_path,
+        "--custody-authority-pubkey",
+        &auth_pk,
+        "--custody-hwm",
+        &hwm_str,
+        "--out",
+        auth_path.to_str().ok_or((2, "non-utf8 auth_path".into()))?,
+    ]);
+    if let Some(ref akid) = auth_kid_opt {
+        auth_cmd.args(["--custody-authority-key-id", akid]);
+    }
+    let auth_out = auth_cmd
         .output()
         .map_err(|e| (2, format!("spawn acdcr-recovery-verifier --authorize-recovery-v2: {e}")))?;
     if !auth_out.status.success() {

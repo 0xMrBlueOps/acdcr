@@ -2577,3 +2577,559 @@ fn gate4c_v021_hardening_same_size_zero_opaque_wipe_and_mv_truncate_bypasses() {
 
     println!("[V021-HARDENING] same_size_zero+opaque_dir_wipe+mv_truncate_bypasses=PASS rust=0/0 py=0/0");
 }
+
+// ============================================================================
+// V0.2.2 HARDENING REGRESSIONS:
+// 1. Seccomp BPF: x32 ABI EPERM, new mount API EPERM, clone3 ENOSYS, clone CLONE_NEW* EPERM,
+//    while normal threads and child processes succeed cleanly.
+// 2. Private /var/tmp tmpfs isolation + cgroup v2 pids.max / memory.max enforcement.
+// 3. Mandatory custody on --authorize-recovery-v2 (missing/revoked/retired refused) and
+//    idempotent `acdcr init --v2` re-run preserving custody_registry.jcs.json without equivocation.
+// ============================================================================
+
+#[test]
+fn gate4c_v022_hardening_seccomp_x32_mount_api_clone_ns_and_normal_threads() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate4c_v022_hardening_seccomp_x32_mount_api_clone_ns_and_normal_threads (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+    let dirs = ScopedScenarioDirs::new("v022sec");
+    let ws = dirs.init_workspace();
+    acdcr_init_v2(&dirs, "agent-v022-seccomp");
+    let pol = dirs.root.join("policy.json");
+    write_standard_policy(&pol, &mock.url(), false);
+    let bundle = dirs.root.join("bundle-v022-seccomp");
+
+    let py_probe = r##"
+import ctypes, errno, os, subprocess, threading
+
+# 1. Normal threads (clone3 -> ENOSYS -> clone fallback) and child processes MUST work!
+t_res = []
+t = threading.Thread(target=lambda: t_res.append("thread-ok"))
+t.start()
+t.join(timeout=5)
+assert t_res == ["thread-ok"], f"thread failed: {t_res}"
+
+sub_out = subprocess.check_output(["/bin/echo", "child-ok"], text=True).strip()
+assert sub_out == "child-ok", f"subprocess failed: {sub_out}"
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+syscall = libc.syscall
+syscall.restype = ctypes.c_long
+
+# 2. x32 ABI syscall (nr | 0x40000000) MUST return EPERM
+ctypes.set_errno(0)
+rc = syscall(ctypes.c_long(0x40000000 | 39))
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.EPERM, f"x32 getpid expected EPERM, got rc={rc} errno={e}"
+
+# 3. Newer Linux mount API syscalls (428..=433) MUST return EPERM
+for nr, name in [
+    (428, "open_tree"),
+    (429, "move_mount"),
+    (430, "fsopen"),
+    (431, "fsconfig"),
+    (432, "fsmount"),
+    (433, "fspick"),
+]:
+    ctypes.set_errno(0)
+    rc = syscall(ctypes.c_long(nr), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0))
+    e = ctypes.get_errno()
+    assert rc == -1 and e == errno.EPERM, f"{name} ({nr}) expected EPERM, got rc={rc} errno={e}"
+
+# 4. Direct clone3 (435) MUST return ENOSYS
+ctypes.set_errno(0)
+rc = syscall(ctypes.c_long(435), ctypes.c_long(0), ctypes.c_long(0))
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.ENOSYS, f"clone3 expected ENOSYS, got rc={rc} errno={e}"
+
+# 5. Raw clone (56) with any CLONE_NEW* namespace bit MUST return EPERM
+ns_flags = [
+    (0x00020000, "CLONE_NEWNS"),
+    (0x02000000, "CLONE_NEWCGROUP"),
+    (0x04000000, "CLONE_NEWUTS"),
+    (0x08000000, "CLONE_NEWIPC"),
+    (0x10000000, "CLONE_NEWUSER"),
+    (0x20000000, "CLONE_NEWPID"),
+    (0x40000000, "CLONE_NEWNET"),
+]
+for flag, name in ns_flags:
+    ctypes.set_errno(0)
+    rc = syscall(
+        ctypes.c_long(56),
+        ctypes.c_ulong(flag | 17),  # SIGCHLD | CLONE_NEW*
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    )
+    e = ctypes.get_errno()
+    assert rc == -1 and e == errno.EPERM, f"clone({name}) expected EPERM, got rc={rc} errno={e}"
+
+open("seccomp_v022_ok.txt", "w").write("seccomp-hardened-ok\n")
+"##;
+
+    let out = invoke_acdcr_run_v2(
+        &dirs,
+        &pol,
+        &bundle,
+        Some("hermes"),
+        "v022-seccomp-probe",
+        "v022-scope-sec",
+        &[],
+        None,
+        &["/usr/bin/python3", "-c", py_probe],
+    );
+    assert!(
+        out.status.success(),
+        "v0.2.2 seccomp probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ws.join("seccomp_v022_ok.txt").exists());
+    dual_verify_bundle("V022-SECCOMP-HARDENING", &bundle, None, 0);
+    println!("[V022-HARDENING] seccomp_x32+mount_api+clone3_enosys+clone_ns+threads=PASS rust=0/0 py=0/0");
+}
+
+#[test]
+fn gate4c_v022_hardening_var_tmp_isolation_and_cgroup_pids_memory_caps() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate4c_v022_hardening_var_tmp_isolation_and_cgroup_pids_memory_caps (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+    let pid = std::process::id();
+
+    // Part A: Private /var/tmp tmpfs isolation + default pids.max (256) and memory.max (2 GiB)
+    let host_var_tmp_marker = PathBuf::from(format!("/var/tmp/acdcr_v022_host_marker_{pid}"));
+    let guest_var_tmp_probe = PathBuf::from(format!("/var/tmp/acdcr_v022_guest_probe_{pid}"));
+    let _ = fs::remove_file(&guest_var_tmp_probe);
+    fs::write(&host_var_tmp_marker, b"host-secret-var-tmp\n").unwrap();
+
+    let dirs_a = ScopedScenarioDirs::new("v022vt");
+    let ws_a = dirs_a.init_workspace();
+    acdcr_init_v2(&dirs_a, "agent-v022-vartmp");
+    let pol_a = dirs_a.root.join("policy.json");
+    write_standard_policy(&pol_a, &mock.url(), false);
+    let bundle_a = dirs_a.root.join("bundle-v022-vartmp");
+
+    let py_check_a = format!(
+        r##"
+import os
+assert not os.path.exists({:?}), "host /var/tmp marker leaked into slot"
+open({:?}, "w").write("guest-var-tmp-only")
+mi = open("/proc/self/mountinfo").read()
+assert any(
+    (" /var/tmp " in line and " - tmpfs " in line) for line in mi.splitlines()
+), f"missing private /var/tmp tmpfs in mountinfo"
+cg_rel = open("/proc/self/cgroup").read().strip().split("::", 1)[1].lstrip("/")
+cg_dir = os.path.join("/sys/fs/cgroup", cg_rel)
+if os.path.exists(os.path.join(cg_dir, "pids.max")):
+    assert open(os.path.join(cg_dir, "pids.max")).read().strip() == "256"
+if os.path.exists(os.path.join(cg_dir, "memory.max")):
+    assert open(os.path.join(cg_dir, "memory.max")).read().strip() == "2147483648"
+open("vartmp_and_cgroup_ok.txt", "w").write("ok\n")
+"##,
+        host_var_tmp_marker.to_str().unwrap(),
+        guest_var_tmp_probe.to_str().unwrap(),
+    );
+
+    let out_a = invoke_acdcr_run_v2(
+        &dirs_a,
+        &pol_a,
+        &bundle_a,
+        Some("hermes"),
+        "v022-vartmp-defaults",
+        "v022-scope-vt",
+        &[],
+        None,
+        &["/usr/bin/python3", "-c", &py_check_a],
+    );
+    let host_saw_guest_var_tmp = guest_var_tmp_probe.exists();
+    let _ = fs::remove_file(&host_var_tmp_marker);
+    let _ = fs::remove_file(&guest_var_tmp_probe);
+
+    assert!(
+        out_a.status.success(),
+        "private /var/tmp + default cgroup limits run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        !host_saw_guest_var_tmp,
+        "guest /var/tmp write MUST NOT leak to host /var/tmp"
+    );
+    assert!(ws_a.join("vartmp_and_cgroup_ok.txt").exists());
+    dual_verify_bundle("V022-VARTMP-AND-CGROUP-DEFAULTS", &bundle_a, None, 0);
+
+    // Part B: Override --pids-max 8 --memory-max-bytes 268435456 and verify live fork-cap enforcement
+    let dirs_b = ScopedScenarioDirs::new("v022cg");
+    let ws_b = dirs_b.init_workspace();
+    acdcr_init_v2(&dirs_b, "agent-v022-cgcap");
+    let pol_b = dirs_b.root.join("policy.json");
+    write_standard_policy(&pol_b, &mock.url(), false);
+    let bundle_b = dirs_b.root.join("bundle-v022-cgcap");
+
+    let py_fork_cap = r##"
+import errno, os, subprocess
+cg_rel = open("/proc/self/cgroup").read().strip().split("::", 1)[1].lstrip("/")
+cg_dir = os.path.join("/sys/fs/cgroup", cg_rel)
+pids_max_file = os.path.join(cg_dir, "pids.max")
+mem_max_file = os.path.join(cg_dir, "memory.max")
+assert os.path.exists(pids_max_file), "expected pids.max on WSL2 cgroup v2"
+assert os.path.exists(mem_max_file), "expected memory.max on WSL2 cgroup v2"
+assert open(pids_max_file).read().strip() == "8"
+assert open(mem_max_file).read().strip() == "268435456"
+
+procs = []
+hit_cap = False
+try:
+    for _ in range(20):
+        try:
+            procs.append(subprocess.Popen(["/bin/sleep", "5"]))
+        except OSError as exc:
+            if exc.errno == errno.EAGAIN:
+                hit_cap = True
+                break
+            raise
+finally:
+    for p in procs:
+        p.kill()
+    for p in procs:
+        p.wait()
+assert hit_cap, f"expected pids.max=8 fork cap EAGAIN, spawned {len(procs)} without cap"
+open("fork_cap_enforced.txt", "w").write(f"spawned={len(procs)}\n")
+"##;
+
+    let out_b = invoke_acdcr_run_v2(
+        &dirs_b,
+        &pol_b,
+        &bundle_b,
+        Some("hermes"),
+        "v022-cg-fork-cap",
+        "v022-scope-cgcap",
+        &["--pids-max", "8", "--memory-max-bytes", "268435456"],
+        None,
+        &["/usr/bin/python3", "-c", py_fork_cap],
+    );
+    assert!(
+        out_b.status.success(),
+        "pids.max=8 enforcement test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(ws_b.join("fork_cap_enforced.txt").exists());
+    dual_verify_bundle("V022-CGROUP-PIDS-MEMORY-CAP", &bundle_b, None, 0);
+    println!("[V022-HARDENING] var_tmp_isolation+cgroup_pids_memory_enforcement=PASS rust=0/0 py=0/0");
+}
+
+#[test]
+fn gate4c_v022_hardening_recovery_custody_and_idempotent_reinit() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate4c_v022_hardening_recovery_custody_and_idempotent_reinit (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    // Part A: Idempotent `acdcr init --v2` re-run preserves custody_registry.jcs.json (0600)
+    //         and does NOT trigger REGISTRY_EQUIVOCATION against existing HWM on subsequent K+1 runs
+    let dirs_ri = ScopedScenarioDirs::new("v022ri");
+    let ws_ri = dirs_ri.init_workspace();
+    acdcr_init_v2(&dirs_ri, "agent-v022-reinit");
+    let reg_path = dirs_ri.state_dir().join("custody/custody_registry.jcs.json");
+    let reg_bytes_1 = fs::read(&reg_path).unwrap();
+    let reg_mode = fs::metadata(&reg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(reg_mode, 0o600, "custody_registry.jcs.json must have mode 0600");
+
+    let pol_ri = dirs_ri.root.join("policy.json");
+    write_standard_policy(&pol_ri, &mock.url(), false);
+    // Run 1 enters TORN_DOWN, then `acdcr recover --v2` transitions TORN_DOWN -> RECOVERED
+    // and commits seq=1 into oob-state/custody_registry_hwm.jcs.json.
+    let b1 = dirs_ri.root.join("bundle-ri-1-torn");
+    let r1 = invoke_acdcr_run_v2(
+        &dirs_ri,
+        &pol_ri,
+        &b1,
+        Some("hermes"),
+        "v022-reinit-run1",
+        "v022-sc-ri1",
+        &[],
+        None,
+        &["/bin/sh", "-c", "printf 'bad\\n' > .gitattributes && exit 0"],
+    );
+    assert_eq!(
+        r1.status.code(),
+        Some(13),
+        "run1 should enter containment (TORN_DOWN): stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let b1_rec = dirs_ri.root.join("bundle-ri-1-rec");
+    let rec1 = invoke_acdcr_recover_v2(&dirs_ri, &b1, &b1_rec, "op-v022-reinit-1");
+    assert!(
+        rec1.status.success(),
+        "recover1 before re-init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rec1.stdout),
+        String::from_utf8_lossy(&rec1.stderr)
+    );
+    assert!(dirs_ri.state_dir().join("oob-state/custody_registry_hwm.jcs.json").exists());
+
+    // Sleep briefly so wall_unix_ms() advances, then re-run `acdcr init --v2` on same state_dir!
+    thread::sleep(Duration::from_millis(15));
+    acdcr_init_v2(&dirs_ri, "agent-v022-reinit");
+    let reg_bytes_2 = fs::read(&reg_path).unwrap();
+    assert_eq!(
+        reg_bytes_1, reg_bytes_2,
+        "re-running `acdcr init --v2` MUST preserve existing custody_registry.jcs.json byte-for-byte"
+    );
+
+    // Subsequent VERIFIED_COMMIT run MUST execute K+1 attestation against existing HWM without REGISTRY_EQUIVOCATION
+    let b2 = dirs_ri.root.join("bundle-ri-2");
+    let r2 = invoke_acdcr_run_v2(
+        &dirs_ri,
+        &pol_ri,
+        &b2,
+        Some("hermes"),
+        "v022-reinit-run2",
+        "v022-sc-ri2",
+        &[],
+        None,
+        &["/bin/sh", "-c", "printf 'run2\\n' > reinit2.txt"],
+    );
+    assert!(
+        r2.status.success(),
+        "run2 after idempotent re-init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert!(ws_ri.join("reinit2.txt").exists());
+    dual_verify_bundle("V022-IDEMPOTENT-REINIT-RUN2", &b2, None, 0);
+
+    // Part B: Mandatory custody on `--authorize-recovery-v2` (missing -> Exit 2, revoked/retired -> Exit 13)
+    let dirs_rc = ScopedScenarioDirs::new("v022rc");
+    let ws_rc = dirs_rc.init_workspace();
+    let (_, _, pre_hash_rc) = walk_lowerdir_canonical_tree_v2(&ws_rc).unwrap();
+    acdcr_init_v2(&dirs_rc, "agent-v022-rec-custody");
+    let pol_rc = dirs_rc.root.join("policy.json");
+    write_standard_policy(&pol_rc, &mock.url(), false);
+    let torn_bundle = dirs_rc.root.join("bundle-v022-torn");
+    let out_torn = invoke_acdcr_run_v2(
+        &dirs_rc,
+        &pol_rc,
+        &torn_bundle,
+        Some("hermes"),
+        "v022-rc-torn",
+        "v022-sc-rc",
+        &[],
+        None,
+        &["/bin/sh", "-c", "printf 'bad\\n' > .gitattributes && exit 0"],
+    );
+    assert_eq!(out_torn.status.code(), Some(13));
+    dual_verify_bundle("V022-RC-TORN", &torn_bundle, None, 0);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let seed_path = dirs_rc.enclave_dir.join("recovery_verifier.ed25519.seed");
+    let rec_kid = normative_baseline_key_id(TrustDomain::RecoveryVerifier);
+    let seed_bytes = fs::read(&seed_path).unwrap();
+    let seed_arr: [u8; 32] = seed_bytes.try_into().unwrap();
+    let rec_signer =
+        DomainSigner::from_seed(rec_kid, TrustDomain::RecoveryVerifier, seed_arr, true);
+
+    let req_path = dirs_rc.root.join("v2_rec_req.jcs.json");
+    let req_jcs = format!(
+        "{{\"attested_at_unix_ms\":{now_ms},\"baseline_created_seq\":-1,\"containment_epoch\":1,\"fresh_runtime_id\":\"fresh-v022-neg\",\"gated_initial_actions_count\":2,\"new_run_lease_id\":\"lease-v022-neg\",\"quarantined_input_hashes\":[],\"recovery_operation_id\":\"op-v022-neg\",\"restored_baseline_hash\":\"{pre_hash_rc}\",\"spec_version\":\"acdcr-spec/v0.2-draft\"}}\n"
+    );
+    fs::write(&req_path, req_jcs).unwrap();
+    let ops_reg = dirs_rc.root.join("neg_ops_reg.jcs.ndjson");
+    let neg_out = dirs_rc.root.join("should_not_exist_auth.jcs.json");
+    let rv_bin = sibling_bin("acdcr-recovery-verifier");
+
+    // 1. Omitting --custody-registry MUST fail closed with Exit 2 and no --out file
+    let miss = Command::new(&rv_bin)
+        .args([
+            "--authorize-recovery-v2",
+            "--bundle",
+            torn_bundle.to_str().unwrap(),
+            "--sealed-seed",
+            seed_path.to_str().unwrap(),
+            "--key-id",
+            rec_kid,
+            "--request-jcs",
+            req_path.to_str().unwrap(),
+            "--ops-registry",
+            ops_reg.to_str().unwrap(),
+            "--workspace",
+            ws_rc.to_str().unwrap(),
+            "--out",
+            neg_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        miss.status.code(),
+        Some(2),
+        "omitting --custody-registry on --authorize-recovery-v2 must fail Exit 2; stderr={}",
+        String::from_utf8_lossy(&miss.stderr)
+    );
+    assert!(!neg_out.exists());
+
+    // 2. REVOKED recovery key in --custody-registry MUST fail closed with Exit 13
+    let auth_s = CustodyAuthoritySigner::from_seed("key-custody-auth-v022", [71u8; 32]).unwrap();
+    let reg_rev = CustodyKeyRegistry::build_signed(
+        "reg-v022-revoked-rec",
+        1,
+        now_ms,
+        vec![CustodyKeyEntry {
+            key_id: rec_kid.to_string(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+                .to_string(),
+            cryptographic_purpose: "sign recovery authorizations".to_string(),
+            custody_path: seed_path.to_string_lossy().to_string(),
+            public_key_hex: rec_signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Revoked,
+            valid_from_epoch: 1,
+            valid_until_epoch: Some(10),
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: now_ms + 3_600_000,
+            revoked_at_epoch: Some(1),
+            revoked_at_unix_ms: Some(now_ms),
+            revocation_reason: Some("v022_test_revoked".to_string()),
+        }],
+        &auth_s,
+        None,
+    )
+    .unwrap();
+    let reg_rev_path = dirs_rc.root.join("reg_rev.jcs.json");
+    fs::write(&reg_rev_path, reg_rev.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_rev_path = dirs_rc.root.join("hwm_rev.jcs.json");
+    let rev_res = Command::new(&rv_bin)
+        .args([
+            "--authorize-recovery-v2",
+            "--bundle",
+            torn_bundle.to_str().unwrap(),
+            "--sealed-seed",
+            seed_path.to_str().unwrap(),
+            "--key-id",
+            rec_kid,
+            "--request-jcs",
+            req_path.to_str().unwrap(),
+            "--ops-registry",
+            ops_reg.to_str().unwrap(),
+            "--workspace",
+            ws_rc.to_str().unwrap(),
+            "--custody-registry",
+            reg_rev_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_s.public_key_hex(),
+            "--custody-hwm",
+            hwm_rev_path.to_str().unwrap(),
+            "--now-unix-ms",
+            &now_ms.to_string(),
+            "--out",
+            neg_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rev_res.status.code(),
+        Some(13),
+        "REVOKED recovery key on --authorize-recovery-v2 must fail Exit 13; stderr={}",
+        String::from_utf8_lossy(&rev_res.stderr)
+    );
+    assert!(!neg_out.exists());
+
+    // 3. RETIRED recovery key in --custody-registry MUST fail closed with Exit 13
+    let reg_ret = CustodyKeyRegistry::build_signed(
+        "reg-v022-retired-rec",
+        1,
+        now_ms,
+        vec![CustodyKeyEntry {
+            key_id: rec_kid.to_string(),
+            trust_domain: TrustDomain::RecoveryVerifier,
+            custodian_principal: normative_custodian_principal(TrustDomain::RecoveryVerifier)
+                .to_string(),
+            cryptographic_purpose: "sign recovery authorizations".to_string(),
+            custody_path: seed_path.to_string_lossy().to_string(),
+            public_key_hex: rec_signer.public_key_hex(),
+            custody_assurance_tier: CustodyAssuranceTier::LocalPosixUidIsolated,
+            hardware_backed: false,
+            genuinely_off_host: false,
+            status: KeyStatus::Retired,
+            valid_from_epoch: 1,
+            valid_until_epoch: Some(1),
+            not_before_unix_ms: 0,
+            expires_at_unix_ms: now_ms + 3_600_000,
+            revoked_at_epoch: None,
+            revoked_at_unix_ms: None,
+            revocation_reason: None,
+        }],
+        &auth_s,
+        None,
+    )
+    .unwrap();
+    let reg_ret_path = dirs_rc.root.join("reg_ret.jcs.json");
+    fs::write(&reg_ret_path, reg_ret.to_canonical_json_bytes().unwrap()).unwrap();
+    let hwm_ret_path = dirs_rc.root.join("hwm_ret.jcs.json");
+    let ret_res = Command::new(&rv_bin)
+        .args([
+            "--authorize-recovery-v2",
+            "--bundle",
+            torn_bundle.to_str().unwrap(),
+            "--sealed-seed",
+            seed_path.to_str().unwrap(),
+            "--key-id",
+            rec_kid,
+            "--request-jcs",
+            req_path.to_str().unwrap(),
+            "--ops-registry",
+            ops_reg.to_str().unwrap(),
+            "--workspace",
+            ws_rc.to_str().unwrap(),
+            "--custody-registry",
+            reg_ret_path.to_str().unwrap(),
+            "--custody-authority-pubkey",
+            &auth_s.public_key_hex(),
+            "--custody-hwm",
+            hwm_ret_path.to_str().unwrap(),
+            "--now-unix-ms",
+            &now_ms.to_string(),
+            "--out",
+            neg_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ret_res.status.code(),
+        Some(13),
+        "RETIRED recovery key on --authorize-recovery-v2 must fail Exit 13; stderr={}",
+        String::from_utf8_lossy(&ret_res.stderr)
+    );
+    assert!(!neg_out.exists());
+
+    // 4. Positive `acdcr recover --v2` automatically passes initialized custody registry -> Exit 0 + dual verified
+    let rec_bundle = dirs_rc.root.join("bundle-v022-recovered");
+    let rec_out = invoke_acdcr_recover_v2(&dirs_rc, &torn_bundle, &rec_bundle, "op-v022-ok");
+    assert!(
+        rec_out.status.success(),
+        "acdcr recover --v2 with initialized custody failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rec_out.stdout),
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let att_path = rec_bundle.join("recovery_attestation.jcs.json");
+    dual_verify_bundle("V022-RC-RECOVERED", &rec_bundle, Some(&att_path), 0);
+    println!("[V022-HARDENING] idempotent_reinit+recovery_custody_missing_revoked_retired_ok=PASS rust=0/0 py=0/0");
+}

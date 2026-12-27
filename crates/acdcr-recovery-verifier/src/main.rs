@@ -22,7 +22,7 @@ use acdcr_recovery_verifier::{
     acquire_exclusive_registry_lock, append_recovery_op_durable, atomic_write_file,
     attest_v2_recovered_bundle, attest_verified_bundle, attest_verified_bundle_with_registry,
     attest_workspace_commit_v2_with_registry, authorize_recovery_bundle,
-    authorize_recovery_bundle_with_registry, authorize_v2_recovery_bundle,
+    authorize_recovery_bundle_with_registry, authorize_v2_recovery_bundle_with_registry,
     check_regular_file_existence, load_sealed_recovery_signer, read_bounded_regular_file_strict,
     validate_non_symlink_dir, ContentAddressedBaselineStore,
 };
@@ -36,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn usage_exit(msg: &str) -> ! {
     eprintln!("CLI_USAGE_ERROR: {msg}");
     eprintln!(
-        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-workspace-commit --bundle <dir> --sealed-seed <path> --key-id <id> --scope-id <id> --commit-policy-jcs <path> --custody-registry <path> --custody-authority-pubkey <64-hex> --out <path> [--trust-store <path>] [--custody-authority-key-id <id>] [--custody-hwm <path>] [--containment-epoch <i64>] [--now-unix-ms <i64>] [--protected-paths-jcs <path>] [--allow-protected-paths-jcs <path>]"
+        "Usage:\n  acdcr-recovery-verifier --authorize-recovery --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --ops-registry <path> --out <path> [--trust-store <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-bundle --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --baseline-store <dir> --side-effect-ledger <path> --out <path> [--trust-store <path>] [--authorization <path>] [--custody-registry <path> --custody-authority-pubkey <64-hex> [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]]\n  acdcr-recovery-verifier --attest-workspace-commit --bundle <dir> --sealed-seed <path> --key-id <id> --scope-id <id> --commit-policy-jcs <path> --custody-registry <path> --custody-authority-pubkey <64-hex> --out <path> [--trust-store <path>] [--custody-authority-key-id <id>] [--custody-hwm <path>] [--containment-epoch <i64>] [--now-unix-ms <i64>] [--protected-paths-jcs <path>] [--allow-protected-paths-jcs <path>]\n  acdcr-recovery-verifier --authorize-recovery-v2 --bundle <dir> --sealed-seed <path> --key-id <id> --request-jcs <path> --ops-registry <path> --custody-registry <path> --custody-authority-pubkey <64-hex> --out <path> [--trust-store <path>] [--workspace <dir>] [--custody-authority-key-id <id>] [--custody-hwm <path>] [--now-unix-ms <i64>]"
     );
     process::exit(2);
 }
@@ -731,6 +731,11 @@ fn main() {
                     "--out",
                     "--trust-store",
                     "--workspace",
+                    "--custody-registry",
+                    "--custody-authority-pubkey",
+                    "--custody-authority-key-id",
+                    "--custody-hwm",
+                    "--now-unix-ms",
                 ],
             );
             let bundle_dir = PathBuf::from(req_flag(&flags, "--bundle"));
@@ -739,13 +744,31 @@ fn main() {
             let req_path = PathBuf::from(req_flag(&flags, "--request-jcs"));
             let ops_registry_path = PathBuf::from(req_flag(&flags, "--ops-registry"));
             let out_path = PathBuf::from(req_flag(&flags, "--out"));
+            let _ = req_flag(&flags, "--custody-registry");
+            let _ = req_flag(&flags, "--custody-authority-pubkey");
             let trust_store_path = flags
                 .get("--trust-store")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
             let workspace_dir = flags.get("--workspace").map(PathBuf::from);
 
-            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            let ops_parent = match ops_registry_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let default_hwm_path = ops_parent.join("custody_registry_hwm.jcs.json");
+            let custody_cfg = parse_and_verify_custody_cli_inner(
+                &flags,
+                Some(default_hwm_path),
+                true,
+            )
+            .unwrap_or_else(|| {
+                usage_exit(
+                    "'--custody-registry' and '--custody-authority-pubkey' are required for '--authorize-recovery-v2'",
+                )
+            });
+
+            let signer = load_verifier_signer(&key_id, &seed_path, true);
             validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("BUNDLE_DIR_ERR: {e}");
                 process::exit(2);
@@ -789,7 +812,7 @@ fn main() {
                 }
             };
 
-            let res = authorize_v2_recovery_bundle(
+            let res = authorize_v2_recovery_bundle_with_registry(
                 &signer,
                 &trust_store_bytes,
                 &manifest_bytes,
@@ -799,6 +822,8 @@ fn main() {
                 &request_bytes,
                 existing_ops.as_deref(),
                 workspace_dir.as_deref(),
+                &custody_cfg.registry,
+                custody_cfg.now_unix_ms,
             )
             .unwrap_or_else(|rej| {
                 eprintln!("{rej}");
@@ -837,7 +862,7 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| bundle_dir.join("trust_store.jcs.json"));
 
-            let signer = load_verifier_signer(&key_id, &seed_path, false);
+            let signer = load_verifier_signer(&key_id, &seed_path, true);
             validate_non_symlink_dir(&bundle_dir).unwrap_or_else(|e| {
                 eprintln!("BUNDLE_DIR_ERR: {e}");
                 process::exit(2);

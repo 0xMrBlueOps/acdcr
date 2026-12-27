@@ -42,7 +42,10 @@ use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
 use acdcr_evidence::{EventType, TrustDomain};
 use acdcr_jcs::{parse_restricted_jcs, JcsValue};
 use acdcr_recovery_verifier::{verifying_key_from_hex, ContainmentController, MonotonicState};
-use acdcr_supervisor::{OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy};
+use acdcr_supervisor::{
+    OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES,
+    DEFAULT_SLOT_PIDS_MAX,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -519,6 +522,8 @@ fn gate4b_live_openai_sse_streaming_zero_key_leak_and_https_tls_verify() {
                 gid: 65534,
                 stdout_path: Some(guest_out.clone()),
                 stderr_path: Some(guest_err.clone()),
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .expect("spawn confined overlay slot with Child B");
@@ -1292,6 +1297,8 @@ fn gate4b_so_peerpidfd_cgroup_attribution_and_spoof_rejection() {
                 gid: 65534,
                 stdout_path: Some(guest_out.clone()),
                 stderr_path: Some(guest_err.clone()),
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .unwrap();
@@ -1434,6 +1441,8 @@ fn gate4b_mcp_unwrapping_detector_decisions_ml_tightening_class2_taint_and_in_sl
                 gid: 65534,
                 stdout_path: None,
                 stderr_path: None,
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .unwrap();
@@ -1917,6 +1926,8 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
                         gid: 65534,
                         stdout_path: Some(base.join("a_out.txt")),
                         stderr_path: Some(base.join("a_err.txt")),
+                        pids_max: DEFAULT_SLOT_PIDS_MAX,
+                        memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
                     },
                 )
                 .unwrap(),
@@ -2217,6 +2228,8 @@ fn gate4b_full_v2_bundles_verified_commit_and_atomic_discard_dual_verifiers_exit
                     gid: 65534,
                     stdout_path: Some(base.join("b_out.txt")),
                     stderr_path: Some(base.join("b_err.txt")),
+                    pids_max: DEFAULT_SLOT_PIDS_MAX,
+                    memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
                 },
             )
             .unwrap();

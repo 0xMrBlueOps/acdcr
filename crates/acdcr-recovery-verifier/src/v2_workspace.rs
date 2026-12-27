@@ -1930,6 +1930,77 @@ pub fn authorize_v2_recovery_bundle(
     })
 }
 
+/// Custody-registry-enforced variant of `authorize_v2_recovery_bundle` (`SPEC-CUST-004..006`):
+/// rejects retired, expired, wrong-domain, or revoked `recovery_verifier` seeds before
+/// authorizing V2 `TORN_DOWN -> RECOVERED` recovery.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_v2_recovery_bundle_with_registry(
+    signer: &DomainSigner,
+    trust_store_bytes: &[u8],
+    manifest_bytes: &[u8],
+    events_bytes: &[u8],
+    chain_head_bytes: &[u8],
+    observed_blobs: &[ObservedBlob],
+    request_bytes: &[u8],
+    existing_ops_bytes: Option<&[u8]>,
+    workspace_lowerdir: Option<&Path>,
+    registry: &CustodyKeyRegistry,
+    now_unix_ms: i64,
+) -> Result<V2RecoveryAuthResult, VerifierRejection> {
+    if !(0..=MAX_SAFE_INT).contains(&now_unix_ms) {
+        return Err(VerifierRejection::new(
+            11,
+            "now_unix_ms out of safe integer range",
+        ));
+    }
+    CustodyKeyRegistry::verify_monotonic_update(registry, registry)
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let req = V2RecoveryRequest::parse_strict(request_bytes)?;
+
+    let entry_now = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            req.containment_epoch,
+            now_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_now.custody_assurance_tier,
+        entry_now.hardware_backed,
+        entry_now.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    let entry_att = registry
+        .authorize_active_signer(
+            signer,
+            TrustDomain::RecoveryVerifier,
+            req.containment_epoch,
+            req.attested_at_unix_ms,
+        )
+        .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+    validate_local_seed_assurance(
+        entry_att.custody_assurance_tier,
+        entry_att.hardware_backed,
+        entry_att.genuinely_off_host,
+    )
+    .map_err(|e| VerifierRejection::new(e.exit_code(), e.to_string()))?;
+
+    authorize_v2_recovery_bundle(
+        signer,
+        trust_store_bytes,
+        manifest_bytes,
+        events_bytes,
+        chain_head_bytes,
+        observed_blobs,
+        request_bytes,
+        existing_ops_bytes,
+        workspace_lowerdir,
+    )
+}
+
 pub fn parse_and_verify_v2_recovery_authorization(
     auth_jcs_bytes: &[u8],
     expected_key_id: &str,

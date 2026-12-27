@@ -1011,13 +1011,21 @@ fn probe_overlayfs_full_lifecycle(
             SupervisorError::SelfTestFailedFailClosed(format!("write repdir/old.txt: {e}"))
         })?;
 
+        fs::create_dir_all("/run/acdcr").map_err(|e| {
+            SupervisorError::SelfTestFailedFailClosed(format!("create /run/acdcr: {e}"))
+        })?;
+
         let c_root = CString::new("/").unwrap();
         let c_ovl = CString::new("overlay").unwrap();
         let c_tmpfs = CString::new("tmpfs").unwrap();
         let c_tmpfs_mask_opts = CString::new("size=4k,mode=0000").unwrap();
+        let c_tmpfs_ipc_opts = CString::new("size=256k,mode=0755").unwrap();
         let c_tmpfs_tmp_opts = CString::new("mode=1777,size=16777216").unwrap();
         let c_tmpfs_shm_opts = CString::new("mode=1777,size=16777216").unwrap();
+        let c_run_acdcr = CString::new("/run/acdcr").unwrap();
+        let c_ovl_stage = CString::new("/run/acdcr/.ovl_stage").unwrap();
         let c_tmp = CString::new("/tmp").unwrap();
+        let c_var_tmp = CString::new("/var/tmp").unwrap();
         let c_dev_shm = CString::new("/dev/shm").unwrap();
         let c_lower = CString::new(lower.as_os_str().as_bytes()).unwrap();
         let c_l_copyup = CString::new(lower.join("copyup.txt").as_os_str().as_bytes()).unwrap();
@@ -1025,6 +1033,8 @@ fn probe_overlayfs_full_lifecycle(
         let lower_path_bytes = lower.as_os_str().as_bytes();
         let merged_path_bytes = merged.as_os_str().as_bytes();
         let c_merged = CString::new(merged.as_os_str().as_bytes()).unwrap();
+        let lower_var_tmp_dirs = collect_var_tmp_dir_chain(&lower, true)?;
+        let merged_var_tmp_dirs = collect_var_tmp_dir_chain(&merged, true)?;
         let ovl_opts = format!(
             "lowerdir={},upperdir={},workdir={},metacopy=off,redirect_dir=off,index=off",
             lower.display(),
@@ -1062,10 +1072,23 @@ fn probe_overlayfs_full_lifecycle(
                 {
                     libc::_exit(32);
                 }
-                // 2. Mount overlayfs
+                // 2. Stage OverlayFS on private /run/acdcr tmpfs before replacing /var/tmp
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_run_acdcr.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_ipc_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(33);
+                }
+                if libc::mkdir(c_ovl_stage.as_ptr(), 0o755) != 0 {
+                    libc::_exit(33);
+                }
                 if libc::mount(
                     c_ovl.as_ptr(),
-                    c_merged.as_ptr(),
+                    c_ovl_stage.as_ptr(),
                     c_ovl.as_ptr(),
                     libc::MS_NODEV | libc::MS_NOSUID,
                     c_opts.as_ptr() as *const libc::c_void,
@@ -1073,8 +1096,60 @@ fn probe_overlayfs_full_lifecycle(
                 {
                     libc::_exit(33);
                 }
-                // 2b. Mask lowerdir with mode=0000 tmpfs and mount private /tmp (no MS_NOEXEC)
-                //     + /dev/shm (MS_NOEXEC), then verify via structured /proc/self/mountinfo parsing
+                // 2b. Mount private /tmp, /var/tmp (both nosuid,nodev) and /dev/shm (nosuid,nodev,noexec)
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_tmp.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(38);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_var_tmp.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(38);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_dev_shm.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_shm_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(38);
+                }
+                for d in &merged_var_tmp_dirs {
+                    if libc::mkdir(d.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
+                        libc::_exit(38);
+                    }
+                }
+                for d in &lower_var_tmp_dirs {
+                    if libc::mkdir(d.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
+                        libc::_exit(38);
+                    }
+                }
+                if libc::mount(
+                    c_ovl_stage.as_ptr(),
+                    c_merged.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_MOVE,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    libc::_exit(33);
+                }
+                let _ = libc::rmdir(c_ovl_stage.as_ptr());
+                let _ = libc::umount2(c_run_acdcr.as_ptr(), 0);
+                // 2c. Mask lowerdir with mode=0000 tmpfs and verify via structured /proc/self/mountinfo parsing
                 if libc::mount(
                     c_tmpfs.as_ptr(),
                     c_lower.as_ptr(),
@@ -1086,35 +1161,8 @@ fn probe_overlayfs_full_lifecycle(
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(38);
                 }
-                if libc::mount(
-                    c_tmpfs.as_ptr(),
-                    c_tmp.as_ptr(),
-                    c_tmpfs.as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
-                ) != 0
-                {
-                    let _ = libc::umount2(c_lower.as_ptr(), 0);
-                    let _ = libc::umount2(c_merged.as_ptr(), 0);
-                    libc::_exit(38);
-                }
-                if libc::mount(
-                    c_tmpfs.as_ptr(),
-                    c_dev_shm.as_ptr(),
-                    c_tmpfs.as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                    c_tmpfs_shm_opts.as_ptr() as *const libc::c_void,
-                ) != 0
-                {
-                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
-                    let _ = libc::umount2(c_lower.as_ptr(), 0);
-                    let _ = libc::umount2(c_merged.as_ptr(), 0);
-                    libc::_exit(38);
-                }
                 let mfd = libc::open(c_mountinfo.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
                 if mfd < 0 {
-                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
-                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
                     let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(39);
@@ -1136,6 +1184,7 @@ fn probe_overlayfs_full_lifecycle(
                 let mut saw_lower_tmpfs = false;
                 let mut saw_merged_overlay = false;
                 let mut saw_tmp_private_exec = false;
+                let mut saw_var_tmp_private_exec = false;
                 let mut saw_shm_private_noexec = false;
                 for line in mbuf[..mlen].split(|&b| b == b'\n') {
                     let Some(mi) = parse_mountinfo_line_fields(line) else {
@@ -1155,6 +1204,11 @@ fn probe_overlayfs_full_lifecycle(
                             && has_csv_mount_opt(mi.mount_opts, b"nosuid")
                             && has_csv_mount_opt(mi.mount_opts, b"nodev")
                             && !has_csv_mount_opt(mi.mount_opts, b"noexec");
+                    } else if mi.mount_point == b"/var/tmp" {
+                        saw_var_tmp_private_exec = mi.fs_type == b"tmpfs"
+                            && has_csv_mount_opt(mi.mount_opts, b"nosuid")
+                            && has_csv_mount_opt(mi.mount_opts, b"nodev")
+                            && !has_csv_mount_opt(mi.mount_opts, b"noexec");
                     } else if mi.mount_point == b"/dev/shm" {
                         saw_shm_private_noexec = mi.fs_type == b"tmpfs"
                             && has_csv_mount_opt(mi.mount_opts, b"nosuid")
@@ -1165,8 +1219,6 @@ fn probe_overlayfs_full_lifecycle(
                 let direct_lower_fd = libc::open(c_l_copyup.as_ptr(), libc::O_RDONLY);
                 if direct_lower_fd >= 0 {
                     libc::close(direct_lower_fd);
-                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
-                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
                     let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(39);
@@ -1174,10 +1226,9 @@ fn probe_overlayfs_full_lifecycle(
                 if !saw_lower_tmpfs
                     || !saw_merged_overlay
                     || !saw_tmp_private_exec
+                    || !saw_var_tmp_private_exec
                     || !saw_shm_private_noexec
                 {
-                    let _ = libc::umount2(c_dev_shm.as_ptr(), 0);
-                    let _ = libc::umount2(c_tmp.as_ptr(), 0);
                     let _ = libc::umount2(c_lower.as_ptr(), 0);
                     let _ = libc::umount2(c_merged.as_ptr(), 0);
                     libc::_exit(39);
@@ -3040,6 +3091,38 @@ pub fn promote_validated_upperdir_to_pinned_lowerdir_with_fault(
 // Per-Slot `CLONE_NEWNS` (`MS_PRIVATE`) OverlayFS Slot & In-Slot Direct `execve`
 // ---------------------------------------------------------------------------
 
+pub const DEFAULT_SLOT_PIDS_MAX: u64 = 256;
+pub const DEFAULT_SLOT_MEMORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+fn collect_var_tmp_dir_chain(path: &Path, include_self: bool) -> Result<Vec<CString>, SupervisorError> {
+    let var_tmp = Path::new("/var/tmp");
+    let Ok(rel) = path.strip_prefix(var_tmp) else {
+        return Ok(Vec::new());
+    };
+    let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let count = if include_self {
+        comps.len()
+    } else {
+        comps.len().saturating_sub(1)
+    };
+    let mut out = Vec::with_capacity(count);
+    let mut cur = PathBuf::from("/var/tmp");
+    for comp in comps.into_iter().take(count) {
+        cur.push(comp);
+        let c = CString::new(cur.as_os_str().as_bytes()).map_err(|_| {
+            SupervisorError::ScopeOperationFailed("path under /var/tmp contains NUL".to_string())
+        })?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+struct StagedRoVarTmpFile {
+    stage_cstr: CString,
+    target_cstr: CString,
+    parent_dirs: Vec<CString>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlaySlotConfig {
     pub slot_id: String,
@@ -3056,6 +3139,8 @@ pub struct OverlaySlotConfig {
     pub gid: u32,
     pub stdout_path: Option<PathBuf>,
     pub stderr_path: Option<PathBuf>,
+    pub pids_max: u64,
+    pub memory_max_bytes: u64,
 }
 
 pub struct ActiveOverlaySlot {
@@ -3548,10 +3633,19 @@ impl OsSupervisor {
             let c_mg = CString::new(cfg.merged_dir.as_os_str().as_bytes()).unwrap();
             libc::chmod(c_mg.as_ptr(), 0o755);
         };
-        if cfg.host_slot_uds.is_some() {
-            fs::create_dir_all("/run/acdcr").map_err(|e| {
-                SupervisorError::ScopeOperationFailed(format!("create /run/acdcr: {e}"))
-            })?;
+        fs::create_dir_all("/run/acdcr").map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!("create /run/acdcr: {e}"))
+        })?;
+
+        if cfg.pids_max == 0 {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "FAIL_CLOSED: OverlaySlotConfig.pids_max must be > 0".to_string(),
+            ));
+        }
+        if cfg.memory_max_bytes == 0 {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "FAIL_CLOSED: OverlaySlotConfig.memory_max_bytes must be > 0".to_string(),
+            ));
         }
 
         // Pin an O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC dirfd to lowerdir at spawn
@@ -3584,7 +3678,9 @@ impl OsSupervisor {
         let (lowerdir_pre_entries, _, lowerdir_pre_tree_sha256) =
             walk_lowerdir_pinned_fd_canonical_tree_v2(lowerdir_opath_fd.as_raw_fd())?;
 
-        // 3. Create child cgroup v2
+        // 3. Enable supported parent cgroup controllers (+pids, +memory), create child cgroup v2,
+        //    and enforce pids.max + memory.max BEFORE enrolling any task
+        crate::enable_supported_cgroup_resource_controllers(&self.parent_cgroup);
         let scope_dir = self.parent_cgroup.join(scope_id);
         let _ = fs::remove_dir(&scope_dir);
         fs::create_dir(&scope_dir).map_err(|e| {
@@ -3593,6 +3689,28 @@ impl OsSupervisor {
                 scope_dir.display()
             ))
         })?;
+        let pids_max_path = scope_dir.join("pids.max");
+        if pids_max_path.exists() {
+            if let Err(e) = fs::write(&pids_max_path, format!("{}\n", cfg.pids_max)) {
+                let _ = fs::remove_dir(&scope_dir);
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "write cgroup pids.max={} at {}: {e}",
+                    cfg.pids_max,
+                    pids_max_path.display()
+                )));
+            }
+        }
+        let mem_max_path = scope_dir.join("memory.max");
+        if mem_max_path.exists() {
+            if let Err(e) = fs::write(&mem_max_path, format!("{}\n", cfg.memory_max_bytes)) {
+                let _ = fs::remove_dir(&scope_dir);
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "write cgroup memory.max={} at {}: {e}",
+                    cfg.memory_max_bytes,
+                    mem_max_path.display()
+                )));
+            }
+        }
 
         // 4. Pre-allocate all CStrings & buffers BEFORE fork()
         let prog_cstr = CString::new(cfg.program.as_os_str().as_bytes()).map_err(|_| {
@@ -3602,16 +3720,75 @@ impl OsSupervisor {
         let c_ovl = CString::new("overlay").unwrap();
         let c_tmpfs = CString::new("tmpfs").unwrap();
         let c_tmpfs_mask_opts = CString::new("size=4k,mode=0000").unwrap();
-        let c_tmpfs_ipc_opts = CString::new("size=64k,mode=0755").unwrap();
+        let c_tmpfs_ipc_opts = CString::new("size=256k,mode=0755").unwrap();
         let c_tmpfs_tmp_opts = CString::new("mode=1777,size=268435456").unwrap();
         let c_tmpfs_shm_opts = CString::new("mode=1777,size=67108864").unwrap();
         let c_tmp = CString::new("/tmp").unwrap();
+        let c_var_tmp = CString::new("/var/tmp").unwrap();
         let c_dev_shm = CString::new("/dev/shm").unwrap();
         let c_run_acdcr = CString::new("/run/acdcr").unwrap();
+        let c_ovl_stage = CString::new("/run/acdcr/.ovl_stage").unwrap();
         let c_guest_uds = CString::new("/run/acdcr/broker.sock").unwrap();
         let c_merged = CString::new(cfg.merged_dir.as_os_str().as_bytes()).unwrap();
         let c_host_run_dir = CString::new(cfg.host_run_dir.as_os_str().as_bytes()).unwrap();
         let c_lowerdir = CString::new(cfg.lowerdir.as_os_str().as_bytes()).unwrap();
+        let merged_var_tmp_dirs = collect_var_tmp_dir_chain(&cfg.merged_dir, true)?;
+        let host_run_var_tmp_dirs = collect_var_tmp_dir_chain(&cfg.host_run_dir, true)?;
+        let lower_var_tmp_dirs = if cfg.mask_lowerdir_in_guest {
+            collect_var_tmp_dir_chain(&cfg.lowerdir, true)?
+        } else {
+            Vec::new()
+        };
+        let guest_home_var_tmp: Option<(Vec<CString>, CString)> = cfg
+            .scrubbed_env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .and_then(|(_, v)| {
+                let p = Path::new(v);
+                if p.starts_with("/var/tmp")
+                    && p != Path::new("/var/tmp")
+                    && !p.starts_with(&cfg.merged_dir)
+                    && !p.starts_with(&cfg.lowerdir)
+                    && !p.starts_with(&cfg.host_run_dir)
+                {
+                    let parents = collect_var_tmp_dir_chain(p, false).ok()?;
+                    let leaf = CString::new(p.as_os_str().as_bytes()).ok()?;
+                    Some((parents, leaf))
+                } else {
+                    None
+                }
+            });
+        // Preserve explicit read-only regular-file command/script inputs staged under /var/tmp
+        // strictly outside lowerdir/host_run_dir/merged_dir (e.g., staged node binary or guest script)
+        let mut staged_ro_files: Vec<StagedRoVarTmpFile> = Vec::new();
+        let mut seen_ro_paths: HashSet<PathBuf> = HashSet::new();
+        for cand in std::iter::once(cfg.program.as_path()).chain(cfg.args.iter().map(Path::new)) {
+            if cand.starts_with("/var/tmp")
+                && !cand.starts_with(&cfg.lowerdir)
+                && !cand.starts_with(&cfg.host_run_dir)
+                && !cand.starts_with(&cfg.merged_dir)
+                && seen_ro_paths.insert(cand.to_path_buf())
+            {
+                if let Ok(meta) = fs::symlink_metadata(cand) {
+                    if meta.file_type().is_file() {
+                        let idx = staged_ro_files.len();
+                        let stage_cstr =
+                            CString::new(format!("/run/acdcr/.ro_stage_{idx}")).unwrap();
+                        let target_cstr = CString::new(cand.as_os_str().as_bytes()).map_err(|_| {
+                            SupervisorError::ScopeOperationFailed(
+                                "staged /var/tmp command path contains NUL".to_string(),
+                            )
+                        })?;
+                        let parent_dirs = collect_var_tmp_dir_chain(cand, false)?;
+                        staged_ro_files.push(StagedRoVarTmpFile {
+                            stage_cstr,
+                            target_cstr,
+                            parent_dirs,
+                        });
+                    }
+                }
+            }
+        }
         let ovl_opts = format!(
             "lowerdir={},upperdir={},workdir={},metacopy=off,redirect_dir=off,index=off",
             cfg.lowerdir.display(),
@@ -3743,30 +3920,19 @@ impl OsSupervisor {
                 }
                 libc::close(ctl_fd);
 
-                // 3. Mount OverlayFS onto merged_dir inside private CLONE_NEWNS
+                // 3. Mount private /run/acdcr staging tmpfs; bind-mount broker.sock, stage OverlayFS,
+                //    and stage explicit read-only /var/tmp command files BEFORE isolating /var/tmp
                 if libc::mount(
-                    c_ovl.as_ptr(),
-                    c_merged.as_ptr(),
-                    c_ovl.as_ptr(),
-                    libc::MS_NODEV | libc::MS_NOSUID,
-                    c_ovl_opts.as_ptr() as *const libc::c_void,
+                    c_tmpfs.as_ptr(),
+                    c_run_acdcr.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_ipc_opts.as_ptr() as *const libc::c_void,
                 ) != 0
                 {
-                    libc::_exit(45);
+                    libc::_exit(46);
                 }
-
-                // 4. Bind-mount dedicated per-slot broker.sock onto /run/acdcr/broker.sock
                 if let Some(ref host_uds_c) = c_host_uds {
-                    if libc::mount(
-                        c_tmpfs.as_ptr(),
-                        c_run_acdcr.as_ptr(),
-                        c_tmpfs.as_ptr(),
-                        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                        c_tmpfs_ipc_opts.as_ptr() as *const libc::c_void,
-                    ) != 0
-                    {
-                        libc::_exit(46);
-                    }
                     let sfd = libc::open(
                         c_guest_uds.as_ptr(),
                         libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
@@ -3787,32 +3953,49 @@ impl OsSupervisor {
                         libc::_exit(46);
                     }
                 }
-
-                // 5. Mask <host_run_dir> (hiding upperdir, workdir, host secrets) inside CLONE_NEWNS
+                if libc::mkdir(c_ovl_stage.as_ptr(), 0o755) != 0 {
+                    libc::_exit(45);
+                }
                 if libc::mount(
-                    c_tmpfs.as_ptr(),
-                    c_host_run_dir.as_ptr(),
-                    c_tmpfs.as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                    c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
+                    c_ovl.as_ptr(),
+                    c_ovl_stage.as_ptr(),
+                    c_ovl.as_ptr(),
+                    libc::MS_NODEV | libc::MS_NOSUID,
+                    c_ovl_opts.as_ptr() as *const libc::c_void,
                 ) != 0
                 {
-                    libc::_exit(47);
+                    libc::_exit(45);
                 }
-                if cfg.mask_lowerdir_in_guest {
+                for ro_f in &staged_ro_files {
+                    let rfd = libc::open(
+                        ro_f.stage_cstr.as_ptr(),
+                        libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                        0o600,
+                    );
+                    if rfd < 0 {
+                        libc::_exit(59);
+                    }
+                    libc::close(rfd);
                     if libc::mount(
-                        c_tmpfs.as_ptr(),
-                        c_lowerdir.as_ptr(),
-                        c_tmpfs.as_ptr(),
-                        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                        c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
+                        ro_f.target_cstr.as_ptr(),
+                        ro_f.stage_cstr.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
                     ) != 0
                     {
-                        libc::_exit(53);
+                        libc::_exit(59);
                     }
+                    let _ = libc::mount(
+                        std::ptr::null(),
+                        ro_f.stage_cstr.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+                        std::ptr::null(),
+                    );
                 }
 
-                // 5b. Isolate /tmp and /dev/shm with private per-slot tmpfs mounts (fail closed)
+                // 4. Isolate /tmp, /var/tmp, and /dev/shm with private per-slot tmpfs mounts (fail closed)
                 if libc::mount(
                     c_tmpfs.as_ptr(),
                     c_tmp.as_ptr(),
@@ -3825,6 +4008,16 @@ impl OsSupervisor {
                 }
                 if libc::mount(
                     c_tmpfs.as_ptr(),
+                    c_var_tmp.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c_tmpfs_tmp_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(59);
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
                     c_dev_shm.as_ptr(),
                     c_tmpfs.as_ptr(),
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
@@ -3832,6 +4025,112 @@ impl OsSupervisor {
                 ) != 0
                 {
                     libc::_exit(56);
+                }
+
+                // 5. Recreate required mountpoint skeletons under private /var/tmp, move OverlayFS
+                //    and read-only staged command files into place, and apply mode=0000 masks
+                for d in &merged_var_tmp_dirs {
+                    if libc::mkdir(d.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
+                        libc::_exit(45);
+                    }
+                }
+                if libc::mount(
+                    c_ovl_stage.as_ptr(),
+                    c_merged.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_MOVE,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    libc::_exit(45);
+                }
+                let _ = libc::rmdir(c_ovl_stage.as_ptr());
+
+                for ro_f in &staged_ro_files {
+                    for d in &ro_f.parent_dirs {
+                        if libc::mkdir(d.as_ptr(), 0o755) != 0
+                            && *libc::__errno_location() != libc::EEXIST
+                        {
+                            libc::_exit(59);
+                        }
+                    }
+                    let tfd = libc::open(
+                        ro_f.target_cstr.as_ptr(),
+                        libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                        0o444,
+                    );
+                    if tfd < 0 {
+                        libc::_exit(59);
+                    }
+                    libc::close(tfd);
+                    if libc::mount(
+                        ro_f.stage_cstr.as_ptr(),
+                        ro_f.target_cstr.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_MOVE,
+                        std::ptr::null(),
+                    ) != 0
+                    {
+                        libc::_exit(59);
+                    }
+                    let _ = libc::unlink(ro_f.stage_cstr.as_ptr());
+                }
+                if c_host_uds.is_none() {
+                    let _ = libc::umount2(c_run_acdcr.as_ptr(), 0);
+                }
+
+                for d in &host_run_var_tmp_dirs {
+                    if libc::mkdir(d.as_ptr(), 0o755) != 0 && *libc::__errno_location() != libc::EEXIST {
+                        libc::_exit(47);
+                    }
+                }
+                if libc::mount(
+                    c_tmpfs.as_ptr(),
+                    c_host_run_dir.as_ptr(),
+                    c_tmpfs.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
+                ) != 0
+                {
+                    libc::_exit(47);
+                }
+                if cfg.mask_lowerdir_in_guest {
+                    for d in &lower_var_tmp_dirs {
+                        if libc::mkdir(d.as_ptr(), 0o755) != 0
+                            && *libc::__errno_location() != libc::EEXIST
+                        {
+                            libc::_exit(53);
+                        }
+                    }
+                    if libc::mount(
+                        c_tmpfs.as_ptr(),
+                        c_lowerdir.as_ptr(),
+                        c_tmpfs.as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                        c_tmpfs_mask_opts.as_ptr() as *const libc::c_void,
+                    ) != 0
+                    {
+                        libc::_exit(53);
+                    }
+                }
+                if let Some((ref home_parents, ref home_leaf)) = guest_home_var_tmp {
+                    for d in home_parents {
+                        if libc::mkdir(d.as_ptr(), 0o755) != 0
+                            && *libc::__errno_location() != libc::EEXIST
+                        {
+                            libc::_exit(59);
+                        }
+                    }
+                    if libc::mkdir(home_leaf.as_ptr(), 0o700) != 0
+                        && *libc::__errno_location() != libc::EEXIST
+                    {
+                        libc::_exit(59);
+                    }
+                    if libc::chmod(home_leaf.as_ptr(), 0o700) != 0
+                        || libc::chown(home_leaf.as_ptr(), cfg.uid, cfg.gid) != 0
+                    {
+                        libc::_exit(59);
+                    }
                 }
 
                 // 6. Handshake so host pins /proc/<pid>/ns/{mnt,net} BEFORE privilege drop/exec

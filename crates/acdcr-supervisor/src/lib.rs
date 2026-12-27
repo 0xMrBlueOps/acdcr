@@ -21,9 +21,9 @@ pub use v2_overlay::{
     InSlotShellExecReceipt, OpenHow, OverlayDispositionReceipt, OverlaySlotConfig,
     PinnedWorkspaceRoot, PreCommitStageReceipt, PromoteFaultInjection, QuiescenceReceipt,
     UpperdirInspectionReport, UpperdirViolation, V2SelfTestAttestation, V2SelfTestFaultInjection,
-    WorkspaceCommitPolicy, EXT4_SUPER_MAGIC, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS,
-    RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, SO_PEERPIDFD, STRICT_RESOLVE_FLAGS, SYS_OPENAT2,
-    TMPFS_MAGIC, V9FS_MAGIC,
+    WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES, DEFAULT_SLOT_PIDS_MAX,
+    EXT4_SUPER_MAGIC, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
+    RESOLVE_NO_XDEV, SO_PEERPIDFD, STRICT_RESOLVE_FLAGS, SYS_OPENAT2, TMPFS_MAGIC, V9FS_MAGIC,
 };
 
 use acdcr_custody::{CustodyKeyRegistry, CustodyLayout};
@@ -48,10 +48,21 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const SYS_CLONE_X86_64: u32 = 56;
+const SYS_CLONE3_X86_64: u32 = 435;
+const CLONE_NAMESPACE_FLAGS_MASK: u32 = (libc::CLONE_NEWNS
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET
+    | libc::CLONE_NEWCGROUP) as u32;
 const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0000 | (libc::ENOSYS as u32);
 const SPAWN_GRANT_DOMAIN_TAG: &[u8] = b"ACDCR-SPAWN-GRANT-V1\0";
 const ORPHAN_FREEZE_TIMEOUT_MS: u64 = 500;
 const ORPHAN_TEARDOWN_TIMEOUT_MS: u64 = 500;
@@ -973,6 +984,13 @@ fn build_deny_by_default_bpf() -> Vec<SockFilter> {
         k: 0,
     });
     let n = DENY_BY_DEFAULT_ALLOWLIST_X86_64.len();
+    // 2b. Explicitly reject any x32 ABI syscall (nr & 0x40000000 != 0) with EPERM
+    prog.push(SockFilter {
+        code: 0x45, // BPF_JMP | BPF_JSET | BPF_K
+        jt: n as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    });
     for (idx, &nr) in DENY_BY_DEFAULT_ALLOWLIST_X86_64.iter().enumerate() {
         let jump_to_allow = (n - idx) as u8;
         prog.push(SockFilter {
@@ -1026,16 +1044,19 @@ pub fn install_seccomp_deny_by_default_current_thread() -> Result<(), String> {
 }
 
 /// Escape-blocking x86_64 syscall denylist for external language runtimes (Python/Node)
-/// and isolated sidecars (`ACDCR-SPEC-07` / `SPEC-ADAPT-004`).
+/// and isolated sidecars (`ACDCR-SPEC-07` / `SPEC-ADAPT-004`), including the newer Linux
+/// mount API syscalls (`open_tree`=428, `move_mount`=429, `fsopen`=430, `fsconfig`=431,
+/// `fsmount`=432, `fspick`=433).
 pub const EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64: &[u32] = &[
     101, 165, 166, 272, 308, 321, 246, 320, 161, 155, 175, 313, 176, 250, 248, 249, 425, 169, 167,
-    168, 105, 106, 113, 114, 117, 119, 126, 310, 311,
+    168, 105, 106, 113, 114, 117, 119, 126, 310, 311, 428, 429, 430, 431, 432, 433,
 ];
 
 fn build_external_runtime_seccomp_bpf() -> Vec<SockFilter> {
     let n = EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.len();
-    let mut prog = Vec::with_capacity(n + 6);
-    // 1. Verify arch == AUDIT_ARCH_X86_64 (offset 4)
+    debug_assert!(n < 250);
+    let mut prog = Vec::with_capacity(n + 14);
+    // [0..2] Verify arch == AUDIT_ARCH_X86_64 (offset 4)
     prog.push(SockFilter {
         code: 0x20, // BPF_LD | BPF_W | BPF_ABS
         jt: 0,
@@ -1054,14 +1075,68 @@ fn build_external_runtime_seccomp_bpf() -> Vec<SockFilter> {
         jf: 0,
         k: SECCOMP_RET_KILL_PROCESS,
     });
-    // 2. Load syscall nr (offset 0)
+    // [3] Load syscall nr (offset 0)
     prog.push(SockFilter {
         code: 0x20,
         jt: 0,
         jf: 0,
         k: 0,
     });
-    // 3. Jump to EPERM if syscall matches blocked denylist
+    // [4] Reject any x32 ABI syscall (nr & 0x40000000 != 0) -> jump to [10] (EPERM)
+    prog.push(SockFilter {
+        code: 0x45, // BPF_JMP | BPF_JSET | BPF_K
+        jt: 5,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    });
+    // [5..6] Return ENOSYS for clone3 (435) so glibc/Rust/Python fall back cleanly to clone (56)
+    prog.push(SockFilter {
+        code: 0x15, // BPF_JMP | BPF_JEQ | BPF_K
+        jt: 0,
+        jf: 1,
+        k: SYS_CLONE3_X86_64,
+    });
+    prog.push(SockFilter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_ENOSYS,
+    });
+    // [7..11] For clone (56), inspect args[0] low 32 bits (offset 16 on little-endian x86_64)
+    // and reject any CLONE_NEW* namespace creation bit with EPERM while allowing normal forks/threads
+    prog.push(SockFilter {
+        code: 0x15, // BPF_JMP | BPF_JEQ | BPF_K
+        jt: 0,
+        jf: 4, // jump to [12] with A still holding syscall nr
+        k: SYS_CLONE_X86_64,
+    });
+    prog.push(SockFilter {
+        code: 0x20, // BPF_LD | BPF_W | BPF_ABS (args[0] low 32 bits = clone flags)
+        jt: 0,
+        jf: 0,
+        k: 16,
+    });
+    prog.push(SockFilter {
+        code: 0x45, // BPF_JMP | BPF_JSET | BPF_K
+        jt: 0,
+        jf: 1,
+        k: CLONE_NAMESPACE_FLAGS_MASK,
+    });
+    // [10] EPERM target (reached by x32 ABI [4] and clone-with-namespace-flags [9])
+    prog.push(SockFilter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    });
+    // [11] ALLOW target (reached by safe clone [9])
+    prog.push(SockFilter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+    // [12..12+n] Jump to [12+n+1] (EPERM) if syscall matches blocked denylist
     for (idx, &nr) in EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.iter().enumerate() {
         let jump_to_eperm = (n - idx) as u8;
         prog.push(SockFilter {
@@ -1071,14 +1146,14 @@ fn build_external_runtime_seccomp_bpf() -> Vec<SockFilter> {
             k: nr,
         });
     }
-    // 4. Default allow for runtime-compatible syscalls
+    // [12+n] Default allow for runtime-compatible syscalls
     prog.push(SockFilter {
         code: 0x06,
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ALLOW,
     });
-    // 5. EPERM target
+    // [12+n+1] EPERM target
     prog.push(SockFilter {
         code: 0x06,
         jt: 0,
@@ -1103,6 +1178,18 @@ unsafe fn install_seccomp_filter_noalloc(filter: &[SockFilter]) -> bool {
         0usize,
         &fprog as *const SockFprog,
     ) == 0
+}
+
+pub(crate) fn enable_supported_cgroup_resource_controllers(parent_cgroup: &Path) {
+    let Ok(controllers) = fs::read_to_string(parent_cgroup.join("cgroup.controllers")) else {
+        return;
+    };
+    let subtree_path = parent_cgroup.join("cgroup.subtree_control");
+    for ctrl in ["pids", "memory"] {
+        if controllers.split_whitespace().any(|tok| tok == ctrl) {
+            let _ = fs::write(&subtree_path, format!("+{ctrl}\n"));
+        }
+    }
 }
 
 fn read_cgroup_frozen_flag(scope_dir: &Path) -> Result<bool, String> {
@@ -1519,6 +1606,9 @@ impl OsSupervisor {
             .iter()
             .map(|r| (r.scope_id.clone(), r.clone()))
             .collect();
+
+        // Step 4b: Enable +pids and +memory on parent cgroup.subtree_control when supported
+        enable_supported_cgroup_resource_controllers(&parent_cgroup);
 
         // Feature-detect optional eBPF availability without ever requiring it for baseline parity
         let ebpf_optional_present = Path::new("/sys/fs/bpf").exists();
@@ -4227,11 +4317,12 @@ mod tests {
             EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64,
             &[
                 101, 165, 166, 272, 308, 321, 246, 320, 161, 155, 175, 313, 176, 250, 248, 249,
-                425, 169, 167, 168, 105, 106, 113, 114, 117, 119, 126, 310, 311
+                425, 169, 167, 168, 105, 106, 113, 114, 117, 119, 126, 310, 311, 428, 429, 430,
+                431, 432, 433
             ]
         );
         let bpf = build_external_runtime_seccomp_bpf();
-        assert_eq!(bpf.len(), EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.len() + 6);
+        assert_eq!(bpf.len(), EXTERNAL_RUNTIME_BLOCKED_SYSCALLS_X86_64.len() + 14);
 
         let base_tmp = PathBuf::from(format!("/var/tmp/acdcr-sup-extcmd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_tmp);

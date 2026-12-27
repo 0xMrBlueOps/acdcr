@@ -27,8 +27,8 @@ use acdcr_supervisor::{
     promote_validated_upperdir_to_lowerdir, promote_validated_upperdir_to_lowerdir_with_fault,
     validate_scratch_root_filesystem, walk_lowerdir_canonical_tree_v2, InSlotShellExecConfig,
     OsSupervisor, OverlaySlotConfig, PinnedWorkspaceRoot, PromoteFaultInjection,
-    UpperdirViolation, V2SelfTestFaultInjection, WorkspaceCommitPolicy, EXT4_SUPER_MAGIC,
-    TMPFS_MAGIC,
+    UpperdirViolation, V2SelfTestFaultInjection, WorkspaceCommitPolicy,
+    DEFAULT_SLOT_MEMORY_MAX_BYTES, DEFAULT_SLOT_PIDS_MAX, EXT4_SUPER_MAGIC, TMPFS_MAGIC,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -612,6 +612,8 @@ fn gate4a_live_overlay_slot_in_slot_execve_and_acyclic_verified_commit_dual_veri
                 gid: 65534,
                 stdout_path: None,
                 stderr_path: None,
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .expect("spawn_confined_overlay_slot");
@@ -1066,6 +1068,8 @@ fn gate4a_full_atomic_discard_bundle_dual_verified() {
                 gid: 65534,
                 stdout_path: None,
                 stderr_path: None,
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .unwrap();
@@ -2103,6 +2107,8 @@ fn gate4a_v021_child_b_zero_lowerdir_fds_k1_custody_and_required_policy() {
                 gid: 65534,
                 stdout_path: None,
                 stderr_path: None,
+                pids_max: DEFAULT_SLOT_PIDS_MAX,
+                memory_max_bytes: DEFAULT_SLOT_MEMORY_MAX_BYTES,
             },
         )
         .expect("spawn_confined_overlay_slot with Child B");
