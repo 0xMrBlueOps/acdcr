@@ -40,20 +40,21 @@ use acdcr_jcs::{
 };
 use acdcr_recovery_verifier::{
     append_v2_containment_transition, atomic_write_file, check_regular_file_existence,
-    inspect_and_enforce_v2_commit_crash_window, read_bounded_regular_file_strict,
-    validate_non_symlink_dir, verifying_key_from_hex, ContainmentController, MonotonicState,
-    V2RecoveryRequest,
+    inspect_and_enforce_v2_commit_crash_window, parse_and_verify_v2_recovery_authorization,
+    read_bounded_regular_file_strict, validate_non_symlink_dir, verifying_key_from_hex,
+    ContainmentController, MonotonicState, V2RecoveryRequest,
 };
 use acdcr_supervisor::{
     inspect_upperdir_for_commit_with_lowerdir, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
     OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES,
     DEFAULT_SLOT_PIDS_MAX,
 };
-use std::collections::{BTreeMap, HashSet};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -70,6 +71,461 @@ const DEFAULT_V2_AGENT_ID: &str = "acdcr-v2-runtime-slot";
 const DEFAULT_SLOT_ID: &str = "primary";
 const MAX_PROFILE_DOC_BYTES: usize = 65_536;
 const MAX_SAFE_UDS_PATH_BYTES: usize = 100;
+const V2_OOB_QUARANTINE_FILENAME: &str = "v2_ingress_quarantine.jcs.json";
+const V2_OOB_QUARANTINE_SIG_DOMAIN: &[u8] =
+    b"ACDCR-V2-OOB-QUARANTINE-V1\0containment_controller\0";
+
+// ---------------------------------------------------------------------------
+// Signed Out-of-Band V2 Ingress Quarantine & Re-Entry Action Gating State
+// (`Master Plan §4.3 #3–#4`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct V2OobQuarantineState {
+    spec_version: String,
+    agent_id: String,
+    source_containment_epoch: i64,
+    target_containment_epoch: i64,
+    recovery_operation_id: String,
+    pre_recovery_run_id: String,
+    new_run_lease_id: String,
+    gated_initial_actions_remaining: i64,
+    quarantined_input_hashes: Vec<String>,
+    latest_recovery_auth_raw_jcs: JcsValue,
+    attested_at_unix_ms: i64,
+    signer_key_id: String,
+}
+
+impl V2OobQuarantineState {
+    fn unsigned_jcs_fields(&self) -> Vec<(String, JcsValue)> {
+        vec![
+            ("agent_id".to_string(), JcsValue::String(self.agent_id.clone())),
+            (
+                "attested_at_unix_ms".to_string(),
+                JcsValue::Integer(self.attested_at_unix_ms),
+            ),
+            (
+                "gated_initial_actions_remaining".to_string(),
+                JcsValue::Integer(self.gated_initial_actions_remaining),
+            ),
+            (
+                "latest_recovery_auth_raw_jcs".to_string(),
+                self.latest_recovery_auth_raw_jcs.clone(),
+            ),
+            (
+                "new_run_lease_id".to_string(),
+                JcsValue::String(self.new_run_lease_id.clone()),
+            ),
+            (
+                "pre_recovery_run_id".to_string(),
+                JcsValue::String(self.pre_recovery_run_id.clone()),
+            ),
+            (
+                "quarantined_input_hashes".to_string(),
+                JcsValue::Array(
+                    self.quarantined_input_hashes
+                        .iter()
+                        .cloned()
+                        .map(JcsValue::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "recovery_operation_id".to_string(),
+                JcsValue::String(self.recovery_operation_id.clone()),
+            ),
+            (
+                "signer_key_id".to_string(),
+                JcsValue::String(self.signer_key_id.clone()),
+            ),
+            (
+                "source_containment_epoch".to_string(),
+                JcsValue::Integer(self.source_containment_epoch),
+            ),
+            (
+                "spec_version".to_string(),
+                JcsValue::String(self.spec_version.clone()),
+            ),
+            (
+                "target_containment_epoch".to_string(),
+                JcsValue::Integer(self.target_containment_epoch),
+            ),
+        ]
+    }
+
+    fn sign_and_encode(&self, containment_signer: &DomainSigner) -> Result<Vec<u8>, String> {
+        if containment_signer.trust_domain != TrustDomain::ContainmentController {
+            return Err("OOB quarantine signer must be containment_controller".to_string());
+        }
+        if containment_signer.key_id != self.signer_key_id {
+            return Err(format!(
+                "OOB quarantine signer_key_id '{}' != '{}'",
+                self.signer_key_id, containment_signer.key_id
+            ));
+        }
+        let mut fields = self.unsigned_jcs_fields();
+        let unsigned_bytes =
+            to_canonical_bytes(&JcsValue::Object(fields.clone())).map_err(|e| e.to_string())?;
+        let mut msg = Vec::with_capacity(V2_OOB_QUARANTINE_SIG_DOMAIN.len() + unsigned_bytes.len());
+        msg.extend_from_slice(V2_OOB_QUARANTINE_SIG_DOMAIN);
+        msg.extend_from_slice(&unsigned_bytes);
+        let sig_hex = containment_signer.sign_bytes_hex(&msg);
+        fields.push(("signature".to_string(), JcsValue::String(sig_hex)));
+        let mut out = to_canonical_bytes(&JcsValue::Object(fields)).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        Ok(out)
+    }
+}
+
+fn is_lower_hex_n(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_quarantine_hash_flag(raw: &str) -> Result<Vec<String>, String> {
+    let mut set = BTreeSet::new();
+    for part in raw.split(',') {
+        let h = part.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            continue;
+        }
+        if !is_lower_hex_n(&h, 64) {
+            return Err(format!(
+                "invalid --quarantine-input-hash entry '{part}': expected 64-char hex SHA-256"
+            ));
+        }
+        set.insert(h);
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn persist_v2_oob_quarantine_state(
+    oob_state_dir: &Path,
+    state: &V2OobQuarantineState,
+    containment_signer: &DomainSigner,
+) -> Result<PathBuf, String> {
+    validate_non_symlink_dir(oob_state_dir)?;
+    let encoded = state.sign_and_encode(containment_signer)?;
+    let path = oob_state_dir.join(V2_OOB_QUARANTINE_FILENAME);
+    write_atomic_mode_0600(&path, &encoded)?;
+    Ok(path)
+}
+
+fn load_and_verify_v2_oob_quarantine_state(
+    oob_state_dir: &Path,
+    expected_agent_id: &str,
+    durable_state: MonotonicState,
+    durable_epoch: i64,
+    expected_cc_key_id: &str,
+    trusted_cc_vk: &VerifyingKey,
+    expected_recovery_key_id: &str,
+    trusted_recovery_vk: &VerifyingKey,
+) -> Result<Option<V2OobQuarantineState>, String> {
+    if oob_state_dir.exists() {
+        validate_non_symlink_dir(oob_state_dir)
+            .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: {e}"))?;
+    }
+    let q_path = oob_state_dir.join(V2_OOB_QUARANTINE_FILENAME);
+    let require_present = durable_state == MonotonicState::Recovered || durable_epoch > 1;
+
+    match fs::symlink_metadata(&q_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if require_present {
+                return Err(format!(
+                    "OOB_QUARANTINE_STATE_MISSING: durable containment state={} epoch={durable_epoch} requires verified {}",
+                    durable_state.as_str(),
+                    q_path.display()
+                ));
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(format!(
+                "OOB_QUARANTINE_STATE_INVALID: lstat {}: {e}",
+                q_path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "OOB_QUARANTINE_STATE_INVALID: {} must be a regular non-symlink file",
+                    q_path.display()
+                ));
+            }
+        }
+    }
+
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&q_path)
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: open O_NOFOLLOW {}: {e}", q_path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: fstat {}: {e}", q_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: {} is not a regular file",
+            q_path.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: {} has overly permissive mode 0o{mode:03o} (expected 0o600)",
+            q_path.display()
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_ENCODED_DOC_BYTES as u64 {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: {} length {} out of bounds (1..={MAX_ENCODED_DOC_BYTES})",
+            q_path.display(),
+            meta.len()
+        ));
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_ENCODED_DOC_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: read {}: {e}", q_path.display()))?;
+    if raw.is_empty() || raw.len() > MAX_ENCODED_DOC_BYTES {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: {} read size {} out of bounds",
+            q_path.display(),
+            raw.len()
+        ));
+    }
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let doc = parse_wire_canonical_doc(trimmed)
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: wire-canonical JCS parse failed: {e}"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "OOB_QUARANTINE_STATE_INVALID: root must be JSON object".to_string())?;
+
+    const EXPECTED_KEYS: [&str; 13] = [
+        "agent_id",
+        "attested_at_unix_ms",
+        "gated_initial_actions_remaining",
+        "latest_recovery_auth_raw_jcs",
+        "new_run_lease_id",
+        "pre_recovery_run_id",
+        "quarantined_input_hashes",
+        "recovery_operation_id",
+        "signature",
+        "signer_key_id",
+        "source_containment_epoch",
+        "spec_version",
+        "target_containment_epoch",
+    ];
+    if obj.len() != EXPECTED_KEYS.len()
+        || !obj
+            .iter()
+            .zip(EXPECTED_KEYS.iter())
+            .all(|((k, _), ek)| k == ek)
+    {
+        return Err(
+            "OOB_QUARANTINE_STATE_INVALID: unexpected, missing, or out-of-order keys".to_string(),
+        );
+    }
+
+    let get_str = |k: &str| -> Result<String, String> {
+        obj.iter()
+            .find(|(ek, _)| ek == k)
+            .and_then(|(_, v)| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("OOB_QUARANTINE_STATE_INVALID: missing non-empty string '{k}'"))
+    };
+    let get_i64 = |k: &str| -> Result<i64, String> {
+        obj.iter()
+            .find(|(ek, _)| ek == k)
+            .and_then(|(_, v)| v.as_i64())
+            .ok_or_else(|| format!("OOB_QUARANTINE_STATE_INVALID: missing integer '{k}'"))
+    };
+
+    let spec_version = get_str("spec_version")?;
+    if spec_version != SPEC_VERSION_V2 {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: spec_version '{spec_version}' != '{SPEC_VERSION_V2}'"
+        ));
+    }
+    let agent_id = get_str("agent_id")?;
+    let attested_at_unix_ms = get_i64("attested_at_unix_ms")?;
+    if attested_at_unix_ms < 0 {
+        return Err("OOB_QUARANTINE_STATE_INVALID: attested_at_unix_ms < 0".to_string());
+    }
+    let gated_initial_actions_remaining = get_i64("gated_initial_actions_remaining")?;
+    if gated_initial_actions_remaining < 0 {
+        return Err("OOB_QUARANTINE_STATE_INVALID: gated_initial_actions_remaining < 0".to_string());
+    }
+    let new_run_lease_id = get_str("new_run_lease_id")?;
+    let pre_recovery_run_id = get_str("pre_recovery_run_id")?;
+    let recovery_operation_id = get_str("recovery_operation_id")?;
+    let signer_key_id = get_str("signer_key_id")?;
+    let signature_hex = get_str("signature")?;
+    let source_containment_epoch = get_i64("source_containment_epoch")?;
+    let target_containment_epoch = get_i64("target_containment_epoch")?;
+
+    if !is_lower_hex_n(&signature_hex, 128) {
+        return Err("OOB_QUARANTINE_STATE_INVALID: signature must be 128-char lowercase hex".to_string());
+    }
+    if signer_key_id != expected_cc_key_id {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: signer_key_id '{signer_key_id}' != expected '{expected_cc_key_id}'"
+        ));
+    }
+
+    let hashes_arr = obj
+        .iter()
+        .find(|(ek, _)| ek == "quarantined_input_hashes")
+        .and_then(|(_, v)| v.as_array())
+        .ok_or_else(|| "OOB_QUARANTINE_STATE_INVALID: quarantined_input_hashes must be array".to_string())?;
+    let mut quarantined_input_hashes: Vec<String> = Vec::with_capacity(hashes_arr.len());
+    for item in hashes_arr {
+        let h = item
+            .as_str()
+            .ok_or_else(|| "OOB_QUARANTINE_STATE_INVALID: quarantined_input_hashes item must be string".to_string())?;
+        if !is_lower_hex_n(h, 64) {
+            return Err(format!(
+                "OOB_QUARANTINE_STATE_INVALID: invalid hash '{h}' in quarantined_input_hashes"
+            ));
+        }
+        if let Some(prev) = quarantined_input_hashes.last() {
+            if prev.as_str() >= h {
+                return Err(
+                    "OOB_QUARANTINE_STATE_INVALID: quarantined_input_hashes must be strictly sorted and deduplicated"
+                        .to_string(),
+                );
+            }
+        }
+        quarantined_input_hashes.push(h.to_string());
+    }
+
+    let latest_recovery_auth_raw_jcs = obj
+        .iter()
+        .find(|(ek, _)| ek == "latest_recovery_auth_raw_jcs")
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| "OOB_QUARANTINE_STATE_INVALID: missing latest_recovery_auth_raw_jcs".to_string())?;
+    if latest_recovery_auth_raw_jcs.as_object().is_none() {
+        return Err(
+            "OOB_QUARANTINE_STATE_INVALID: latest_recovery_auth_raw_jcs must be object".to_string(),
+        );
+    }
+
+    let state = V2OobQuarantineState {
+        spec_version,
+        agent_id,
+        source_containment_epoch,
+        target_containment_epoch,
+        recovery_operation_id,
+        pre_recovery_run_id,
+        new_run_lease_id,
+        gated_initial_actions_remaining,
+        quarantined_input_hashes,
+        latest_recovery_auth_raw_jcs,
+        attested_at_unix_ms,
+        signer_key_id,
+    };
+
+    // 1. Verify containment_controller strict Ed25519 signature over unsigned canonical body
+    let unsigned_bytes = to_canonical_bytes(&JcsValue::Object(state.unsigned_jcs_fields()))
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: canonicalize unsigned: {e}"))?;
+    let mut msg = Vec::with_capacity(V2_OOB_QUARANTINE_SIG_DOMAIN.len() + unsigned_bytes.len());
+    msg.extend_from_slice(V2_OOB_QUARANTINE_SIG_DOMAIN);
+    msg.extend_from_slice(&unsigned_bytes);
+    let sig_bytes = hex::decode(&signature_hex)
+        .map_err(|_| "OOB_QUARANTINE_STATE_INVALID: invalid signature hex".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "OOB_QUARANTINE_STATE_INVALID: signature length != 64".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    trusted_cc_vk.verify_strict(&msg, &sig).map_err(|e| {
+        format!("OOB_QUARANTINE_STATE_INVALID: containment_controller Ed25519 signature invalid: {e}")
+    })?;
+
+    // 2. Cryptographically verify embedded recovery_verifier V2RecoveryAuthorization
+    let auth_bytes = to_canonical_bytes(&state.latest_recovery_auth_raw_jcs)
+        .map_err(|e| format!("OOB_QUARANTINE_STATE_INVALID: canonicalize embedded auth: {e}"))?;
+    let verified_auth = parse_and_verify_v2_recovery_authorization(
+        &auth_bytes,
+        expected_recovery_key_id,
+        trusted_recovery_vk,
+    )
+    .map_err(|e| {
+        format!(
+            "OOB_QUARANTINE_STATE_INVALID: embedded recovery_verifier authorization invalid: {}",
+            e.reason
+        )
+    })?;
+
+    // 3. Cross-bind envelope fields against verified off-host recovery authorization
+    if state.agent_id != expected_agent_id || verified_auth.original_agent_id != expected_agent_id {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: agent_id mismatch (state='{}', auth='{}', expected='{expected_agent_id}')",
+            state.agent_id, verified_auth.original_agent_id
+        ));
+    }
+    if state.recovery_operation_id != verified_auth.recovery_operation_id
+        || state.pre_recovery_run_id != verified_auth.run_id
+        || state.new_run_lease_id != verified_auth.new_run_lease_id
+    {
+        return Err(
+            "OOB_QUARANTINE_STATE_INVALID: recovery_operation_id / run_id / lease_id binding mismatch"
+                .to_string(),
+        );
+    }
+    if state.source_containment_epoch != verified_auth.containment_epoch
+        || state.target_containment_epoch != verified_auth.containment_epoch.saturating_add(1)
+    {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: epoch mismatch (state={}->{}, auth={})",
+            state.source_containment_epoch,
+            state.target_containment_epoch,
+            verified_auth.containment_epoch
+        ));
+    }
+    if state.gated_initial_actions_remaining > verified_auth.gated_initial_actions_count {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: gated_initial_actions_remaining ({}) exceeds authorized count ({})",
+            state.gated_initial_actions_remaining, verified_auth.gated_initial_actions_count
+        ));
+    }
+    let state_hash_set: HashSet<&str> = state
+        .quarantined_input_hashes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for required_h in &verified_auth.quarantined_input_hashes {
+        if !state_hash_set.contains(required_h.as_str()) {
+            return Err(format!(
+                "OOB_QUARANTINE_STATE_INVALID: missing recovery-authorized quarantined hash '{required_h}'"
+            ));
+        }
+    }
+
+    // 4. Verify durable containment state / epoch coherence
+    let epoch_coherent = match durable_state {
+        MonotonicState::Recovered => {
+            state.source_containment_epoch == durable_epoch
+                && state.target_containment_epoch == durable_epoch.saturating_add(1)
+        }
+        MonotonicState::Running | MonotonicState::TornDown => {
+            state.target_containment_epoch == durable_epoch
+        }
+        _ => false,
+    };
+    if !epoch_coherent {
+        return Err(format!(
+            "OOB_QUARANTINE_STATE_INVALID: epoch coherence failed (durable state={} epoch={}, oob={}->{})",
+            durable_state.as_str(),
+            durable_epoch,
+            state.source_containment_epoch,
+            state.target_containment_epoch
+        ));
+    }
+
+    Ok(Some(state))
+}
 
 /// RAII cleanup guard ensuring the short host UDS directory, per-slot scratch directory
 /// (including `guest-home`), and empty single-shot supervisor parent cgroup are unconditionally
@@ -1723,6 +2179,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--stream-barrier-wait-ms",
             "--pids-max",
             "--memory-max-bytes",
+            "--reentry-step-up-approvals",
         ],
         &[
             "--v2",
@@ -1851,12 +2308,21 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     fs::set_permissions(&scratch_root, fs::Permissions::from_mode(0o755))
         .map_err(|e| (2, format!("chmod 0755 scratch_root: {e}")))?;
 
+    let reentry_step_up_approvals: usize = flags
+        .get("--reentry-step-up-approvals")
+        .map(|s| {
+            s.parse()
+                .map_err(|_| (2, format!("invalid --reentry-step-up-approvals '{s}'")))
+        })
+        .transpose()?
+        .unwrap_or(0);
+
     // 2. Reconstruct durable ContainmentController & check K + 1 crash window fail-closed
     let oob_state_dir = state_dir.join("oob-state");
     let cc_seed = host_seed_path(&signers.layout, TrustDomain::ContainmentController);
     let (mut containment, _) = ContainmentController::open_or_reconstruct(
         clone_signer(&signers.containment, &cc_seed, &signers.layout).map_err(|e| (2, e))?,
-        oob_state_dir,
+        oob_state_dir.clone(),
         &spec.agent_id,
         &spec.run_id,
         now_ms,
@@ -1897,9 +2363,35 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         ));
     }
 
+    // 2b. Load & cryptographically verify OOB ingress quarantine + re-entry action gating state
+    //     STRICTLY BEFORE supervisor self-test, gateway startup, or guest slot launch (fail-closed)
+    let cc_vk = verifying_key_from_hex(&signers.containment.public_key_hex()).map_err(|e| (13, e))?;
+    let rec_vk = verifying_key_from_hex(&cfg.recovery_public_key_hex).map_err(|e| (13, e))?;
+    let mut oob_quarantine_state = load_and_verify_v2_oob_quarantine_state(
+        &oob_state_dir,
+        &spec.agent_id,
+        containment.current_state(),
+        containment.containment_epoch(),
+        &signers.containment.key_id,
+        &cc_vk,
+        &cfg.recovery_key_id,
+        &rec_vk,
+    )
+    .map_err(|e| (13, e))?;
+    if let Some(ref q_state) = oob_quarantine_state {
+        if spec.run_id == q_state.pre_recovery_run_id {
+            return Err((
+                13,
+                format!(
+                    "OOB_QUARANTINE_PRE_RECOVERY_RUN_ID_REPLAY_REFUSED: run_id '{}' matches pre-recovery run_id",
+                    spec.run_id
+                ),
+            ));
+        }
+    }
+
     // 3. Initialize OsSupervisor with all 7 V2 kernel/OverlayFS probes (fail-closed)
     let sup_seed = host_seed_path(&signers.layout, TrustDomain::OsSupervisor);
-    let cc_vk = verifying_key_from_hex(&signers.containment.public_key_hex()).map_err(|e| (13, e))?;
     let (supervisor_raw, self_test_att) = OsSupervisor::initialize_v2_with_self_test(
         parent_cgroup.clone(),
         scratch_root.clone(),
@@ -2004,6 +2496,15 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     }
     for ss in &v2_policy.declared_state_sinks {
         gateway.register_state_sink(ss.clone());
+    }
+    if let Some(ref q_state) = oob_quarantine_state {
+        gateway.hydrate_recovery_reentry_controls(
+            q_state.quarantined_input_hashes.iter().cloned(),
+            q_state.gated_initial_actions_remaining as usize,
+        );
+        if reentry_step_up_approvals > 0 {
+            gateway.grant_host_step_up_approvals(reentry_step_up_approvals);
+        }
     }
 
     let dummy_token = gateway.dummy_bearer_token.clone();
@@ -2687,6 +3188,18 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             }
         };
 
+        // Update persisted OOB gated_initial_actions_remaining after clean VERIFIED_COMMIT
+        // while keeping quarantined_input_hashes permanently active across all subsequent runs.
+        if let Some(ref mut q_state) = oob_quarantine_state {
+            let rem_after = gw_arc.lock().unwrap().gated_initial_actions_remaining as i64;
+            if rem_after != q_state.gated_initial_actions_remaining {
+                q_state.gated_initial_actions_remaining = rem_after;
+                q_state.attested_at_unix_ms = wall_unix_ms();
+                persist_v2_oob_quarantine_state(&oob_state_dir, q_state, &signers.containment)
+                    .map_err(|e| (13, format!("persist updated OOB quarantine state: {e}")))?;
+            }
+        }
+
         let _ = fs::remove_dir_all(&run_scratch);
 
         let summary = JcsValue::Object(vec![
@@ -3029,6 +3542,7 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--custody-authority-pubkey",
             "--custody-authority-key-id",
             "--custody-hwm",
+            "--quarantine-input-hash",
         ],
         &["--v2"],
     )
@@ -3056,6 +3570,10 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         })
         .transpose()?
         .unwrap_or(-1);
+    let extra_quarantine_hashes: Vec<String> = match flags.get("--quarantine-input-hash") {
+        Some(raw) => parse_quarantine_hash_flag(raw).map_err(|e| (2, e))?,
+        None => Vec::new(),
+    };
 
     let cfg = V2StateConfig::load_strict(&state_dir.join("v2_state_config.jcs.json"))
         .map_err(|e| (2, e))?;
@@ -3109,7 +3627,7 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
     let cc_seed = host_seed_path(&signers.layout, TrustDomain::ContainmentController);
     let (mut containment, _) = ContainmentController::open_or_reconstruct(
         clone_signer(&signers.containment, &cc_seed, &signers.layout).map_err(|e| (2, e))?,
-        oob_state_dir,
+        oob_state_dir.clone(),
         &agent_id,
         &run_id,
         wall_unix_ms(),
@@ -3195,7 +3713,7 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         baseline_created_seq,
         new_run_lease_id: new_lease_id.clone(),
         gated_initial_actions_count: gated_actions,
-        quarantined_input_hashes: Vec::new(),
+        quarantined_input_hashes: extra_quarantine_hashes,
         attested_at_unix_ms: now_ms,
     };
     let req_bytes = req.to_canonical_bytes().map_err(|e| (10, e))?;
@@ -3275,6 +3793,21 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         read_bounded_regular_file_strict(&auth_path, MAX_ENCODED_DOC_BYTES).map_err(|e| (2, e))?;
     let rec_vk =
         verifying_key_from_hex(&cfg.recovery_public_key_hex).map_err(|e| (13, e))?;
+    let cc_vk =
+        verifying_key_from_hex(&signers.containment.public_key_hex()).map_err(|e| (13, e))?;
+
+    // Carry forward any prior verified OOB quarantined_input_hashes monotonically (fail-closed if tampered)
+    let prior_oob = load_and_verify_v2_oob_quarantine_state(
+        &oob_state_dir,
+        &agent_id,
+        containment.current_state(),
+        containment.containment_epoch(),
+        &signers.containment.key_id,
+        &cc_vk,
+        &cfg.recovery_key_id,
+        &rec_vk,
+    )
+    .map_err(|e| (13, e))?;
 
     // 2. Complete verified recovery on ContainmentController (TORN_DOWN -> RECOVERED)
     let parsed_auth = containment
@@ -3290,6 +3823,35 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
             &mut log,
         )
         .map_err(|e| (13, e))?;
+
+    // 2b. Persist signed OOB ingress quarantine + re-entry action gating state bound to V2RecoveryAuthorization
+    let auth_jcs_doc = parse_wire_canonical_doc(auth_bytes.strip_suffix(b"\n").unwrap_or(&auth_bytes))
+        .map_err(|e| (10, format!("parse verified recovery auth JCS: {e}")))?;
+    let mut merged_quarantined_hashes: BTreeSet<String> = BTreeSet::new();
+    if let Some(prev) = prior_oob {
+        for h in prev.quarantined_input_hashes {
+            merged_quarantined_hashes.insert(h);
+        }
+    }
+    for h in &parsed_auth.quarantined_input_hashes {
+        merged_quarantined_hashes.insert(h.to_ascii_lowercase());
+    }
+    let oob_q_state = V2OobQuarantineState {
+        spec_version: SPEC_VERSION_V2.to_string(),
+        agent_id: agent_id.clone(),
+        source_containment_epoch: parsed_auth.containment_epoch,
+        target_containment_epoch: parsed_auth.containment_epoch.saturating_add(1),
+        recovery_operation_id: parsed_auth.recovery_operation_id.clone(),
+        pre_recovery_run_id: parsed_auth.run_id.clone(),
+        new_run_lease_id: parsed_auth.new_run_lease_id.clone(),
+        gated_initial_actions_remaining: parsed_auth.gated_initial_actions_count,
+        quarantined_input_hashes: merged_quarantined_hashes.into_iter().collect(),
+        latest_recovery_auth_raw_jcs: auth_jcs_doc,
+        attested_at_unix_ms: wall_unix_ms(),
+        signer_key_id: signers.containment.key_id.clone(),
+    };
+    persist_v2_oob_quarantine_state(&oob_state_dir, &oob_q_state, &signers.containment)
+        .map_err(|e| (13, format!("persist OOB quarantine state: {e}")))?;
 
     // 3. Materialize post-recovery bundle (copying content-addressed blobs/sha256/)
     fs::create_dir_all(&bundle_out_dir).map_err(|e| (2, e.to_string()))?;
