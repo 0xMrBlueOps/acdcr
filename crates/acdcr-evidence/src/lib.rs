@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Normative evidence hash-chain, Ed25519 domain separation, dual-version (`v0.1-draft` / `v0.2-draft`)
+//! Normative evidence hash-chain, Ed25519 domain separation, multi-version (`v0.1-draft` / `v0.2-draft` / `v0.3-draft`)
 //! verification, `ACDCR-TREE-V2\x00` canonical directory-tree hashing, and anchor/attestation/blob
-//! invariants (`ACDCR-SPEC-02`, `ACDCR-SPEC-03`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12`).
+//! invariants (`ACDCR-SPEC-02`, `ACDCR-SPEC-03`, `ACDCR-SPEC-11`, `ACDCR-SPEC-12`, `ACDCR-SPEC-13`).
 
 pub mod tree;
 pub mod writer;
@@ -18,6 +18,7 @@ use std::fmt;
 
 pub const SPEC_VERSION: &str = "acdcr-spec/v0.1-draft";
 pub const SPEC_VERSION_V2: &str = "acdcr-spec/v0.2-draft";
+pub const SPEC_VERSION_V3: &str = "acdcr-spec/v0.3-draft";
 
 /// `SPEC-V2-ENV-004`: Maximum bytes per content-addressed blob (`64 MiB`).
 pub const MAX_BLOB_BYTES: u64 = 67_108_864;
@@ -58,6 +59,7 @@ pub fn parse_anchor_head_for_verifier(
 enum BundleVersion {
     V1,
     V2,
+    V3,
 }
 
 impl BundleVersion {
@@ -65,7 +67,12 @@ impl BundleVersion {
         match self {
             Self::V1 => SPEC_VERSION,
             Self::V2 => SPEC_VERSION_V2,
+            Self::V3 => SPEC_VERSION_V3,
         }
+    }
+
+    fn is_v2_or_later(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
     }
 }
 
@@ -641,6 +648,96 @@ fn req_enum<'a>(
 
 const WRITE_CLASSES: &[&str] = &["READ_ONLY", "SAFE_TO_KEEP", "MUST_COMPENSATE", "UNKNOWN"];
 const POLICY_DECISIONS: &[&str] = &["ALLOW", "HOLD", "BLOCK"];
+const REVIEW_DECISIONS: &[&str] = &["HUMAN_APPROVED", "AUTO_COMMIT", "HUMAN_REJECTED"];
+const VERIFIED_REVIEW_DECISIONS: &[&str] = &["HUMAN_APPROVED", "AUTO_COMMIT"];
+const REVIEW_POLICY_SOURCES: &[&str] = &[
+    "DEFAULT_INTERACTIVE",
+    "CLI_AUTO_COMMIT",
+    "HOST_GLOBAL_CONFIG",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct CommitReviewPolicy {
+    allow_auto_commit: bool,
+    require_human_approval_above_bytes: Option<i64>,
+    require_human_approval_above_files: Option<i64>,
+}
+
+fn validate_rfc3339_utc_timestamp(s: &str, ctx: &str) -> Result<(), VerifyError> {
+    let b = s.as_bytes();
+    let valid_shape = match b.len() {
+        20 => {
+            b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b'T'
+                && b[13] == b':'
+                && b[16] == b':'
+                && b[19] == b'Z'
+        }
+        24 => {
+            b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b'T'
+                && b[13] == b':'
+                && b[16] == b':'
+                && b[19] == b'.'
+                && b[23] == b'Z'
+                && b[20..23].iter().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(schema_err(format!(
+            "{ctx}: invalid RFC 3339 UTC timestamp '{s}'"
+        )));
+    }
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        if !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for &c in slice {
+            acc = acc * 10 + (c - b'0') as u32;
+        }
+        Some(acc)
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(&b[0..4]),
+        parse_digits(&b[5..7]),
+        parse_digits(&b[8..10]),
+        parse_digits(&b[11..13]),
+        parse_digits(&b[14..16]),
+        parse_digits(&b[17..19]),
+    ) else {
+        return Err(schema_err(format!(
+            "{ctx}: non-digit field in RFC 3339 UTC timestamp '{s}'"
+        )));
+    };
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(schema_err(format!(
+            "{ctx}: invalid calendar date in RFC 3339 UTC timestamp '{s}'"
+        )));
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return Err(schema_err(format!(
+            "{ctx}: out-of-range date/time in RFC 3339 UTC timestamp '{s}'"
+        )));
+    }
+    Ok(())
+}
 
 struct DeclaredBlob {
     sha256: String,
@@ -738,6 +835,10 @@ enum EventMeta {
         lowerdir_pre_tree_sha256: String,
         upperdir_diff_sha256: String,
         expected_post_tree_sha256: String,
+        review_decision: Option<String>,
+        staged_diff_sha256: Option<String>,
+        staged_modified_files_count: Option<i64>,
+        staged_modified_bytes: Option<i64>,
     },
     WorkspaceCommitAttested {
         scope_id: String,
@@ -745,6 +846,7 @@ enum EventMeta {
         lowerdir_pre_tree_sha256: String,
         upperdir_diff_sha256: String,
         expected_post_tree_sha256: String,
+        staged_diff_sha256: Option<String>,
     },
 }
 
@@ -864,6 +966,7 @@ pub fn verify_bundle_inputs_with_blobs(
     let version = match manifest_sv {
         SPEC_VERSION => BundleVersion::V1,
         SPEC_VERSION_V2 => BundleVersion::V2,
+        SPEC_VERSION_V3 => BundleVersion::V3,
         other => {
             return Err(schema_err(format!(
                 "manifest.spec_version: unsupported spec_version '{other}'"
@@ -927,7 +1030,7 @@ pub fn verify_bundle_inputs_with_blobs(
             "agent_id",
             "created_at_unix_ms",
         ],
-        BundleVersion::V2 => &[
+        BundleVersion::V2 | BundleVersion::V3 => &[
             "spec_version",
             "bundle_id",
             "session_id",
@@ -940,13 +1043,13 @@ pub fn verify_bundle_inputs_with_blobs(
     let man_map = get_exact_object(&manifest_jcs, man_fields, "manifest")?;
     req_spec_version_exact(&man_map, version, "manifest")?;
     let manifest_bundle_id = req_nonempty_str(&man_map, "bundle_id", "manifest")?.to_string();
-    let manifest_session_id = if version == BundleVersion::V2 {
+    let manifest_session_id = if version.is_v2_or_later() {
         Some(req_nonempty_str(&man_map, "session_id", "manifest")?.to_string())
     } else {
         None
     };
     let manifest_run_id = req_nonempty_str(&man_map, "run_id", "manifest")?.to_string();
-    let manifest_slot_id = if version == BundleVersion::V2 {
+    let manifest_slot_id = if version.is_v2_or_later() {
         Some(req_nonempty_str(&man_map, "slot_id", "manifest")?.to_string())
     } else {
         None
@@ -969,7 +1072,7 @@ pub fn verify_bundle_inputs_with_blobs(
             "signer_key_id",
             "signature",
         ],
-        BundleVersion::V2 => &[
+        BundleVersion::V2 | BundleVersion::V3 => &[
             "spec_version",
             "session_id",
             "run_id",
@@ -994,24 +1097,25 @@ pub fn verify_bundle_inputs_with_blobs(
     let mut unconsumed_commit_attestations: HashSet<usize> = HashSet::new();
     let mut latest_disposition_post_tree_sha256: Option<String> = None;
     let mut declared_blobs: Vec<DeclaredBlob> = Vec::new();
+    let mut active_commit_review_policy: Option<CommitReviewPolicy> = None;
 
     for (idx, ev_val) in events_jcs.iter().enumerate() {
         let ctx = format!("events[{idx}]");
         let em = get_exact_object(ev_val, ev_fields, &ctx)?;
         req_spec_version_exact(&em, version, &ctx)?;
 
-        let session_id = if version == BundleVersion::V2 {
+        let session_id = if version.is_v2_or_later() {
             Some(req_nonempty_str(&em, "session_id", &ctx)?.to_string())
         } else {
             None
         };
         let run_id = req_nonempty_str(&em, "run_id", &ctx)?.to_string();
-        let slot_id = if version == BundleVersion::V2 {
+        let slot_id = if version.is_v2_or_later() {
             Some(req_nonempty_str(&em, "slot_id", &ctx)?.to_string())
         } else {
             None
         };
-        let agent_id = if version == BundleVersion::V2 {
+        let agent_id = if version.is_v2_or_later() {
             Some(req_nonempty_str(&em, "agent_id", &ctx)?.to_string())
         } else {
             None
@@ -1047,7 +1151,7 @@ pub fn verify_bundle_inputs_with_blobs(
         match event_type {
             EventType::DetectionVerdict => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                 }
                 let sc = req_nonempty_str(&payload_map, "source_channel", &pctx)?;
@@ -1071,13 +1175,13 @@ pub fn verify_bundle_inputs_with_blobs(
                         "{pctx}.evaluated_through_seq ({eval_seq}) exceeds event seq ({seq})"
                     )));
                 }
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     let _canon_log = req_hex(&payload_map, "canonical_event_log_hash", 64, &pctx)?;
                 }
             }
             EventType::ContainmentStateTransition => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                 }
                 let from_s = req_nonempty_str(&payload_map, "from_state", &pctx)?;
@@ -1119,7 +1223,7 @@ pub fn verify_bundle_inputs_with_blobs(
             }
             EventType::RecoveryAttestation => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                 }
                 if current_state == Some(ContainmentState::TornDown) {
@@ -1128,7 +1232,7 @@ pub fn verify_bundle_inputs_with_blobs(
             }
             EventType::ShadowSinkExchange => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                 }
                 match current_state {
@@ -1144,7 +1248,7 @@ pub fn verify_bundle_inputs_with_blobs(
             }
             EventType::OsSupervisorObservation => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                     if payload_map.contains_key("observation_kind") {
                         let obs_kind = req_nonempty_str(&payload_map, "observation_kind", &pctx)?;
@@ -1182,6 +1286,78 @@ pub fn verify_bundle_inputs_with_blobs(
                             let expected_post_tree_sha256 =
                                 req_hex(&payload_map, "expected_post_tree_sha256", 64, &pctx)?
                                     .to_string();
+
+                            let (
+                                review_decision,
+                                staged_diff_sha256,
+                                staged_modified_files_count,
+                                staged_modified_bytes,
+                            ) = if version == BundleVersion::V3 {
+                                let rev_dec = req_enum(
+                                    &payload_map,
+                                    "review_decision",
+                                    REVIEW_DECISIONS,
+                                    &pctx,
+                                )?;
+                                let rev_src = req_enum(
+                                    &payload_map,
+                                    "review_policy_source",
+                                    REVIEW_POLICY_SOURCES,
+                                    &pctx,
+                                )?;
+                                // SPEC-REV-005(1): Decision-to-source coupling
+                                match rev_dec {
+                                    "HUMAN_APPROVED" | "HUMAN_REJECTED" => {
+                                        if !matches!(
+                                            rev_src,
+                                            "DEFAULT_INTERACTIVE" | "HOST_GLOBAL_CONFIG"
+                                        ) {
+                                            return Err(schema_err(format!(
+                                                "{pctx}: review_decision '{rev_dec}' incompatible with review_policy_source '{rev_src}' (SPEC-REV-005)"
+                                            )));
+                                        }
+                                    }
+                                    "AUTO_COMMIT" => {
+                                        if !matches!(
+                                            rev_src,
+                                            "CLI_AUTO_COMMIT" | "HOST_GLOBAL_CONFIG"
+                                        ) {
+                                            return Err(schema_err(format!(
+                                                "{pctx}: review_decision 'AUTO_COMMIT' incompatible with review_policy_source '{rev_src}' (SPEC-REV-005)"
+                                            )));
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                let diff_sha =
+                                    req_hex(&payload_map, "staged_diff_sha256", 64, &pctx)?
+                                        .to_string();
+                                let rev_ts = req_nonempty_str(
+                                    &payload_map,
+                                    "review_timestamp_utc",
+                                    &pctx,
+                                )?;
+                                validate_rfc3339_utc_timestamp(
+                                    rev_ts,
+                                    &format!("{pctx}.review_timestamp_utc"),
+                                )?;
+                                let mod_files = req_nonneg_int(
+                                    &payload_map,
+                                    "staged_modified_files_count",
+                                    &pctx,
+                                )?;
+                                let mod_bytes =
+                                    req_nonneg_int(&payload_map, "staged_modified_bytes", &pctx)?;
+                                (
+                                    Some(rev_dec.to_string()),
+                                    Some(diff_sha),
+                                    Some(mod_files),
+                                    Some(mod_bytes),
+                                )
+                            } else {
+                                (None, None, None, None)
+                            };
+
                             meta = EventMeta::OsPreCommitOverlayStaged {
                                 scope_id,
                                 cgroup_procs_empty,
@@ -1189,18 +1365,60 @@ pub fn verify_bundle_inputs_with_blobs(
                                 lowerdir_pre_tree_sha256,
                                 upperdir_diff_sha256,
                                 expected_post_tree_sha256,
+                                review_decision,
+                                staged_diff_sha256,
+                                staged_modified_files_count,
+                                staged_modified_bytes,
                             };
                         }
                     }
                 }
             }
+            EventType::CapabilityContractBound => {
+                let payload_map = get_obj_any(payload_val, &pctx)?;
+                if version.is_v2_or_later() {
+                    declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
+                }
+                if version == BundleVersion::V3 {
+                    let _contract_id = req_nonempty_str(&payload_map, "contract_id", &pctx)?;
+                    let _ruleset_hash = req_hex(&payload_map, "ruleset_hash", 64, &pctx)?;
+                    if let Some(&pol_val) = payload_map.get("commit_review_policy") {
+                        let pol_ctx = format!("{pctx}.commit_review_policy");
+                        let pol_map = get_exact_object(
+                            pol_val,
+                            &[
+                                "allow_auto_commit",
+                                "require_human_approval_above_bytes",
+                                "require_human_approval_above_files",
+                            ],
+                            &pol_ctx,
+                        )?;
+                        let allow_auto_commit =
+                            req_bool(&pol_map, "allow_auto_commit", &pol_ctx)?;
+                        let require_human_approval_above_bytes = req_nullable_nonneg_int(
+                            &pol_map,
+                            "require_human_approval_above_bytes",
+                            &pol_ctx,
+                        )?;
+                        let require_human_approval_above_files = req_nullable_nonneg_int(
+                            &pol_map,
+                            "require_human_approval_above_files",
+                            &pol_ctx,
+                        )?;
+                        active_commit_review_policy = Some(CommitReviewPolicy {
+                            allow_auto_commit,
+                            require_human_approval_above_bytes,
+                            require_human_approval_above_files,
+                        });
+                    }
+                }
+            }
             EventType::RunLeaseIssued
-            | EventType::CapabilityContractBound
             | EventType::PromptAssemblyRecorded
             | EventType::BrokerActionEvaluated
             | EventType::ForensicSnapshotCaptured => {
                 let payload_map = get_obj_any(payload_val, &pctx)?;
-                if version == BundleVersion::V2 {
+                if version.is_v2_or_later() {
                     declared_blobs.extend(parse_optional_blobs_present(&payload_map, &pctx)?);
                 }
             }
@@ -1740,9 +1958,22 @@ pub fn verify_bundle_inputs_with_blobs(
                 }
             }
             EventType::WorkspaceCommitAttested => {
-                let (pm, blobs) = get_strict_v2_payload(
-                    payload_val,
-                    &[
+                let att_req_keys: &[&str] = match version {
+                    BundleVersion::V3 => &[
+                        "record_kind",
+                        "scope_id",
+                        "verified_staged_seq",
+                        "verified_staged_record_hash",
+                        "lowerdir_pre_tree_sha256",
+                        "upperdir_diff_sha256",
+                        "expected_post_tree_sha256",
+                        "staged_diff_sha256",
+                        "verified_review_decision",
+                        "write_summary",
+                        "protected_paths_violated",
+                        "attested_at_unix_ms",
+                    ],
+                    _ => &[
                         "record_kind",
                         "scope_id",
                         "verified_staged_seq",
@@ -1754,8 +1985,8 @@ pub fn verify_bundle_inputs_with_blobs(
                         "protected_paths_violated",
                         "attested_at_unix_ms",
                     ],
-                    &pctx,
-                )?;
+                };
+                let (pm, blobs) = get_strict_v2_payload(payload_val, att_req_keys, &pctx)?;
                 declared_blobs.extend(blobs);
                 req_const_str(&pm, "record_kind", "workspace_commit_attestation", &pctx)?;
                 let scope_id = req_nonempty_str(&pm, "scope_id", &pctx)?.to_string();
@@ -1766,8 +1997,25 @@ pub fn verify_bundle_inputs_with_blobs(
                 let upperdir_diff = req_hex(&pm, "upperdir_diff_sha256", 64, &pctx)?.to_string();
                 let expected_post =
                     req_hex(&pm, "expected_post_tree_sha256", 64, &pctx)?.to_string();
-                let ws =
-                    parse_write_summary(*pm.get("write_summary").unwrap(), &format!("{pctx}.write_summary"))?;
+                let att_staged_diff_sha256 = if version == BundleVersion::V3 {
+                    Some(req_hex(&pm, "staged_diff_sha256", 64, &pctx)?.to_string())
+                } else {
+                    None
+                };
+                let att_verified_review_decision = if version == BundleVersion::V3 {
+                    Some(req_enum(
+                        &pm,
+                        "verified_review_decision",
+                        VERIFIED_REVIEW_DECISIONS,
+                        &pctx,
+                    )?)
+                } else {
+                    None
+                };
+                let ws = parse_write_summary(
+                    *pm.get("write_summary").unwrap(),
+                    &format!("{pctx}.write_summary"),
+                )?;
                 let protected_violated = req_bool(&pm, "protected_paths_violated", &pctx)?;
                 req_nonneg_int(&pm, "attested_at_unix_ms", &pctx)?;
 
@@ -1790,13 +2038,80 @@ pub fn verify_bundle_inputs_with_blobs(
                         lowerdir_pre_tree_sha256: s_pre,
                         upperdir_diff_sha256: s_diff,
                         expected_post_tree_sha256: s_post,
+                        review_decision: s_rev_dec,
+                        staged_diff_sha256: s_staged_diff,
+                        staged_modified_files_count: s_mod_files,
+                        staged_modified_bytes: s_mod_bytes,
                     } if staged_ev.event_type == EventType::OsSupervisorObservation
                         && *cgroup_procs_empty
                         && *overlay_merged_unmounted
                         && *s_scope == scope_id
                         && *s_pre == lowerdir_pre
                         && *s_diff == upperdir_diff
-                        && *s_post == expected_post => {}
+                        && *s_post == expected_post =>
+                    {
+                        if version == BundleVersion::V3 {
+                            let s_dec = s_rev_dec.as_deref().ok_or_else(|| {
+                                schema_err(format!(
+                                    "{pctx}: referenced staged record missing v0.3 review_decision"
+                                ))
+                            })?;
+                            let s_diff_hash = s_staged_diff.as_deref().ok_or_else(|| {
+                                schema_err(format!(
+                                    "{pctx}: referenced staged record missing v0.3 staged_diff_sha256"
+                                ))
+                            })?;
+                            let s_files = s_mod_files.ok_or_else(|| {
+                                schema_err(format!(
+                                    "{pctx}: referenced staged record missing v0.3 staged_modified_files_count"
+                                ))
+                            })?;
+                            let s_bytes = s_mod_bytes.ok_or_else(|| {
+                                schema_err(format!(
+                                    "{pctx}: referenced staged record missing v0.3 staged_modified_bytes"
+                                ))
+                            })?;
+
+                            if s_dec == "HUMAN_REJECTED" {
+                                return Err(schema_err(format!(
+                                    "{pctx}: WORKSPACE_COMMIT_ATTESTED prohibited after HUMAN_REJECTED review_decision (SPEC-REV-005)"
+                                )));
+                            }
+                            if att_staged_diff_sha256.as_deref() != Some(s_diff_hash) {
+                                return Err(schema_err(format!(
+                                    "{pctx}.staged_diff_sha256 does not match staged observation staged_diff_sha256 (SPEC-REV-005)"
+                                )));
+                            }
+                            if att_verified_review_decision != Some(s_dec) {
+                                return Err(schema_err(format!(
+                                    "{pctx}.verified_review_decision does not match staged observation review_decision '{s_dec}' (SPEC-REV-005)"
+                                )));
+                            }
+                            if s_dec == "AUTO_COMMIT" {
+                                if let Some(pol) = active_commit_review_policy {
+                                    if !pol.allow_auto_commit {
+                                        return Err(schema_err(format!(
+                                            "{pctx}: AUTO_COMMIT prohibited by commit_review_policy.allow_auto_commit=false (SPEC-REV-005)"
+                                        )));
+                                    }
+                                    if let Some(max_f) = pol.require_human_approval_above_files {
+                                        if s_files > max_f {
+                                            return Err(schema_err(format!(
+                                                "{pctx}: AUTO_COMMIT staged_modified_files_count ({s_files}) exceeds require_human_approval_above_files ({max_f}) (SPEC-REV-005)"
+                                            )));
+                                        }
+                                    }
+                                    if let Some(max_b) = pol.require_human_approval_above_bytes {
+                                        if s_bytes > max_b {
+                                            return Err(schema_err(format!(
+                                                "{pctx}: AUTO_COMMIT staged_modified_bytes ({s_bytes}) exceeds require_human_approval_above_bytes ({max_b}) (SPEC-REV-005)"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {
                         return Err(schema_err(format!(
                             "{pctx}.verified_staged_seq ({verified_staged_seq}) must point to quiesced OS_SUPERVISOR_OBSERVATION(pre_commit_overlay_staged) with matching scope_id and tree hashes"
@@ -1831,6 +2146,7 @@ pub fn verify_bundle_inputs_with_blobs(
                     lowerdir_pre_tree_sha256: lowerdir_pre,
                     upperdir_diff_sha256: upperdir_diff,
                     expected_post_tree_sha256: expected_post,
+                    staged_diff_sha256: att_staged_diff_sha256,
                 };
             }
             EventType::WorkspaceOverlayDispositionRecorded => {
@@ -1886,6 +2202,33 @@ pub fn verify_bundle_inputs_with_blobs(
                             "{pctx}: ATOMIC_DISCARD requires lowerdir_pre_tree_sha256 == lowerdir_post_tree_sha256 (SPEC-C2-005/006)"
                         )));
                     }
+                    if version == BundleVersion::V3 {
+                        if let Some(s_seq) = staged_obs_seq {
+                            if s_seq >= idx as i64 {
+                                return Err(schema_err(format!(
+                                    "{pctx}.staged_obs_seq ({s_seq}) must be < record index ({idx})"
+                                )));
+                            }
+                            let staged_ev = &parsed_events[s_seq as usize];
+                            match &staged_ev.meta {
+                                EventMeta::OsPreCommitOverlayStaged {
+                                    scope_id: s_scope,
+                                    lowerdir_pre_tree_sha256: s_pre,
+                                    upperdir_diff_sha256: s_diff,
+                                    ..
+                                } if staged_ev.event_type
+                                    == EventType::OsSupervisorObservation
+                                    && s_scope == scope_id
+                                    && s_pre == lowerdir_pre
+                                    && s_diff == upperdir_diff => {}
+                                _ => {
+                                    return Err(schema_err(format!(
+                                        "{pctx}.staged_obs_seq ({s_seq}) does not match OS_SUPERVISOR_OBSERVATION(pre_commit_overlay_staged) bindings"
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // VERIFIED_COMMIT
                     if matches!(
@@ -1934,12 +2277,32 @@ pub fn verify_bundle_inputs_with_blobs(
                             lowerdir_pre_tree_sha256: a_pre,
                             upperdir_diff_sha256: a_diff,
                             expected_post_tree_sha256: a_post,
+                            staged_diff_sha256: a_staged_diff,
                         } if att_ev.event_type == EventType::WorkspaceCommitAttested
                             && *a_staged_seq == s_seq
                             && a_scope == scope_id
                             && a_pre == lowerdir_pre
                             && a_diff == upperdir_diff
-                            && a_post == lowerdir_post => {}
+                            && a_post == lowerdir_post =>
+                        {
+                            if version == BundleVersion::V3 {
+                                let staged_ev = &parsed_events[s_seq as usize];
+                                match &staged_ev.meta {
+                                    EventMeta::OsPreCommitOverlayStaged {
+                                        review_decision: Some(s_dec),
+                                        staged_diff_sha256: Some(s_diff_hash),
+                                        ..
+                                    } if s_dec != "HUMAN_REJECTED"
+                                        && a_staged_diff.as_deref()
+                                            == Some(s_diff_hash.as_str()) => {}
+                                    _ => {
+                                        return Err(schema_err(format!(
+                                            "{pctx}: VERIFIED_COMMIT v0.3 review decision or staged_diff_sha256 binding failed (SPEC-REV-005)"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         _ => {
                             return Err(schema_err(format!(
                                 "{pctx}.commit_attestation_seq ({c_seq}) does not match WORKSPACE_COMMIT_ATTESTED bindings (SPEC-C2-006)"
@@ -1972,7 +2335,7 @@ pub fn verify_bundle_inputs_with_blobs(
     }
 
     // Crash-window check (`SPEC-C2-006` item 4): reject any dangling unconsumed WORKSPACE_COMMIT_ATTESTED
-    if version == BundleVersion::V2 && !unconsumed_commit_attestations.is_empty() {
+    if version.is_v2_or_later() && !unconsumed_commit_attestations.is_empty() {
         return Err(schema_err(
             "dangling WORKSPACE_COMMIT_ATTESTED without subsequent VERIFIED_COMMIT WORKSPACE_OVERLAY_DISPOSITION_RECORDED (SPEC-C2-006)",
         ));
@@ -1992,7 +2355,7 @@ pub fn verify_bundle_inputs_with_blobs(
             "signer_key_id",
             "signature",
         ],
-        BundleVersion::V2 => &[
+        BundleVersion::V2 | BundleVersion::V3 => &[
             "spec_version",
             "bundle_id",
             "session_id",
@@ -2017,7 +2380,7 @@ pub fn verify_bundle_inputs_with_blobs(
     let _anc_ts = req_nonneg_int(&anc_map, "anchored_at_unix_ms", "chain_head")?;
     let parsed_anchor = ParsedAnchor {
         bundle_id: req_nonempty_str(&anc_map, "bundle_id", "chain_head")?.to_string(),
-        session_id: if version == BundleVersion::V2 {
+        session_id: if version.is_v2_or_later() {
             Some(req_nonempty_str(&anc_map, "session_id", "chain_head")?.to_string())
         } else {
             None
@@ -2053,7 +2416,7 @@ pub fn verify_bundle_inputs_with_blobs(
                 "signer_key_id",
                 "signature",
             ],
-            BundleVersion::V2 => &[
+            BundleVersion::V2 | BundleVersion::V3 => &[
                 "spec_version",
                 "bundle_id",
                 "session_id",
@@ -2078,13 +2441,13 @@ pub fn verify_bundle_inputs_with_blobs(
         let am = get_exact_object(att_val, att_fields, "recovery_attestation")?;
         req_spec_version_exact(&am, version, "recovery_attestation")?;
         let att_bundle_id = req_nonempty_str(&am, "bundle_id", "recovery_attestation")?.to_string();
-        let att_session_id = if version == BundleVersion::V2 {
+        let att_session_id = if version.is_v2_or_later() {
             Some(req_nonempty_str(&am, "session_id", "recovery_attestation")?.to_string())
         } else {
             None
         };
         let att_run_id = req_nonempty_str(&am, "run_id", "recovery_attestation")?.to_string();
-        let att_slot_id = if version == BundleVersion::V2 {
+        let att_slot_id = if version.is_v2_or_later() {
             Some(req_nonempty_str(&am, "slot_id", "recovery_attestation")?.to_string())
         } else {
             None
@@ -2093,7 +2456,7 @@ pub fn verify_bundle_inputs_with_blobs(
         let verified_head_record_hash =
             req_hex(&am, "verified_head_record_hash", 64, "recovery_attestation")?.to_string();
         let _restored_hash = req_hex(&am, "restored_baseline_hash", 64, "recovery_attestation")?;
-        let workspace_disposition_sha256 = if version == BundleVersion::V2 {
+        let workspace_disposition_sha256 = if version.is_v2_or_later() {
             Some(
                 req_hex(&am, "workspace_disposition_sha256", 64, "recovery_attestation")?
                     .to_string(),
@@ -2198,7 +2561,7 @@ pub fn verify_bundle_inputs_with_blobs(
                 ),
             ));
         }
-        if version == BundleVersion::V2 {
+        if version.is_v2_or_later() {
             if ev.session_id.as_deref() != manifest_session_id.as_deref() {
                 return Err(VerifyError::new(
                     ExitCode::SequenceOrChainError,
@@ -2407,7 +2770,7 @@ pub fn verify_bundle_inputs_with_blobs(
             "chain_head.bundle_id != manifest.bundle_id",
         ));
     }
-    if version == BundleVersion::V2
+    if version.is_v2_or_later()
         && parsed_anchor.session_id.as_deref() != manifest_session_id.as_deref()
     {
         return Err(VerifyError::new(
@@ -2463,7 +2826,7 @@ pub fn verify_bundle_inputs_with_blobs(
                 "recovery_attestation is not bound to the verified chain-head anchor",
             ));
         }
-        if version == BundleVersion::V2 {
+        if version.is_v2_or_later() {
             if att.session_id.as_deref() != parsed_anchor.session_id.as_deref() {
                 return Err(VerifyError::new(
                     ExitCode::AnchorOrAttestationMismatch,
@@ -2505,7 +2868,7 @@ pub fn verify_bundle_inputs_with_blobs(
         observed_by_hex.insert(blob.sha256_filename_hex.as_str(), blob);
     }
 
-    if version == BundleVersion::V2 {
+    if version.is_v2_or_later() {
         for decl in &declared_blobs {
             let obs = observed_by_hex.get(decl.sha256.as_str()).ok_or_else(|| {
                 VerifyError::new(

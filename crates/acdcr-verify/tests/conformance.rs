@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Runs the standalone `acdcr-verify` binary offline against all 72 vectors in
 //! `acdcr-spec/conformance/v0.1/`, all 33 vectors in `acdcr-spec/conformance/v0.2/`,
+//! all 8 vectors in `acdcr-spec/conformance/v0.3/`,
 //! all 5 `ACDCR-TREE-V2` canonical tree hash vectors, and ephemeral POSIX blob/FIFO/size-cap tests.
 
 use acdcr_evidence::{compute_canonical_tree_v2, CanonicalTreeEntry};
@@ -716,5 +717,240 @@ fn differential_parity_rejects_orig_seq_ge_idx_and_trailing_newline_hex_strings(
         fs::write(bundle.join("events.jcs.ndjson"), out_ndjson).unwrap();
         run_both(&bundle, "trailing-newline-signature");
         let _ = fs::remove_dir_all(&bundle);
+    }
+}
+
+#[test]
+fn passes_entire_v0_3_conformance_corpus() {
+    let bin = env!("CARGO_BIN_EXE_acdcr-verify");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let conformance_root = manifest_dir
+        .join("../../../acdcr-spec/conformance/v0.3")
+        .canonicalize()
+        .expect("conformance/v0.3 directory exists");
+
+    let raw_manifest = fs::read(conformance_root.join("vectors_manifest.json"))
+        .expect("read v0.3 vectors_manifest.json");
+    let doc =
+        acdcr_jcs::parse_restricted_jcs(&raw_manifest).expect("parse v0.3 vectors_manifest.json");
+    let obj = doc.as_object().expect("manifest object");
+
+    let vectors = obj
+        .iter()
+        .find(|(k, _)| k == "vectors")
+        .and_then(|(_, v)| v.as_array())
+        .expect("vectors array");
+
+    assert_eq!(vectors.len(), 8, "expected 8 v0.3 conformance vectors");
+
+    for vec_entry in vectors {
+        let entries = vec_entry.as_object().expect("vector entry object");
+        let get_str = |key: &str| -> String {
+            entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+        let expected_exit = entries
+            .iter()
+            .find(|(k, _)| k == "expected_exit_code")
+            .and_then(|(_, v)| v.as_i64())
+            .unwrap() as i32;
+
+        let vector_id = get_str("vector_id");
+        let bundle_path = conformance_root.join(get_str("bundle_relpath"));
+        let ts_path = conformance_root.join(get_str("trust_store_relpath"));
+
+        let output = Command::new(bin)
+            .arg("--bundle")
+            .arg(&bundle_path)
+            .arg("--trust-store")
+            .arg(&ts_path)
+            .arg("--json")
+            .output()
+            .expect("invoke acdcr-verify");
+
+        let actual_exit = output.status.code().unwrap_or(-1);
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            actual_exit, expected_exit,
+            "v0.3 Vector '{vector_id}' expected exit {expected_exit}, got {actual_exit}. stdout={stdout_str}"
+        );
+
+        parse_wire_canonical_doc(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "v0.3 Vector '{vector_id}' emitted non-canonical --json stdout: {e}; raw={stdout_str}"
+            )
+        });
+    }
+}
+
+#[test]
+fn v0_3_rejects_bad_rfc3339_timestamps_coupling_and_disabled_auto_commit() {
+    use acdcr_jcs::{to_canonical_bytes, JcsValue};
+
+    let bin = env!("CARGO_BIN_EXE_acdcr-verify");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let v3_bundles = manifest_dir
+        .join("../../../acdcr-spec/conformance/v0.3/bundles")
+        .canonicalize()
+        .expect("conformance/v0.3/bundles exists");
+
+    let clone_v3 = |src_name: &str, tag: &str| -> PathBuf {
+        let src = v3_bundles.join(src_name);
+        let dst = std::env::temp_dir().join(format!(
+            "acdcr-v03-neg-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&dst).unwrap();
+        for fname in [
+            "manifest.jcs.json",
+            "events.jcs.ndjson",
+            "chain_head.jcs.json",
+            "trust_store.jcs.json",
+        ] {
+            fs::copy(src.join(fname), dst.join(fname)).unwrap();
+        }
+        dst
+    };
+
+    let mutate_events = |bundle: &Path, mutator: &mut dyn FnMut(&str, &mut Vec<(String, JcsValue)>)| {
+        let raw_ev = fs::read(bundle.join("events.jcs.ndjson")).unwrap();
+        let mut out_ndjson = Vec::new();
+        for line in raw_ev.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let mut doc = parse_wire_canonical_doc(line).unwrap();
+            if let JcsValue::Object(ref mut fields) = doc {
+                let ev_type = fields
+                    .iter()
+                    .find(|(k, _)| k == "event_type")
+                    .and_then(|(_, v)| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some((_, JcsValue::Object(ref mut payload))) =
+                    fields.iter_mut().find(|(k, _)| k == "payload")
+                {
+                    mutator(&ev_type, payload);
+                }
+            }
+            out_ndjson.extend_from_slice(&to_canonical_bytes(&doc).unwrap());
+            out_ndjson.push(b'\n');
+        }
+        fs::write(bundle.join("events.jcs.ndjson"), out_ndjson).unwrap();
+    };
+
+    let assert_exit_11 = |bundle: &Path, label: &str| {
+        let out = Command::new(bin)
+            .args([
+                "--bundle",
+                bundle.to_str().unwrap(),
+                "--trust-store",
+                bundle.join("trust_store.jcs.json").to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("invoke acdcr-verify");
+        assert_eq!(
+            out.status.code(),
+            Some(11),
+            "[{label}] expected Exit 11, got {:?}; stdout={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        parse_wire_canonical_doc(&out.stdout).expect("canonical --json error");
+    };
+
+    // 1. Invalid RFC 3339 UTC timestamps (non-leap Feb 29, month 13, non-Z offset, hour 24)
+    for (tag, bad_ts) in [
+        ("ts-nonleap", "2026-02-29T18:00:00Z"),
+        ("ts-month13", "2026-13-01T00:00:00Z"),
+        ("ts-offset", "2026-12-28T18:00:00+00:00"),
+        ("ts-hour24", "2026-12-28T24:00:00Z"),
+    ] {
+        let b = clone_v3("pos-v3-01-human-approved-verified-commit", tag);
+        mutate_events(&b, &mut |ev_type, payload| {
+            if ev_type == "OS_SUPERVISOR_OBSERVATION" {
+                if let Some((_, v)) = payload
+                    .iter_mut()
+                    .find(|(k, _)| k == "review_timestamp_utc")
+                {
+                    *v = JcsValue::String(bad_ts.to_string());
+                }
+            }
+        });
+        assert_exit_11(&b, tag);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // 2. Decision-to-source coupling violation: HUMAN_APPROVED + CLI_AUTO_COMMIT
+    {
+        let b = clone_v3("pos-v3-01-human-approved-verified-commit", "couple-human-cli");
+        mutate_events(&b, &mut |ev_type, payload| {
+            if ev_type == "OS_SUPERVISOR_OBSERVATION" {
+                if let Some((_, v)) = payload
+                    .iter_mut()
+                    .find(|(k, _)| k == "review_policy_source")
+                {
+                    *v = JcsValue::String("CLI_AUTO_COMMIT".to_string());
+                }
+            }
+        });
+        assert_exit_11(&b, "HUMAN_APPROVED+CLI_AUTO_COMMIT");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // 3. Decision-to-source coupling violation: AUTO_COMMIT + DEFAULT_INTERACTIVE
+    {
+        let b = clone_v3("pos-v3-02-auto-commit-within-policy-thresholds", "couple-auto-interactive");
+        mutate_events(&b, &mut |ev_type, payload| {
+            if ev_type == "OS_SUPERVISOR_OBSERVATION" {
+                if let Some((_, v)) = payload
+                    .iter_mut()
+                    .find(|(k, _)| k == "review_policy_source")
+                {
+                    *v = JcsValue::String("DEFAULT_INTERACTIVE".to_string());
+                }
+            }
+        });
+        assert_exit_11(&b, "AUTO_COMMIT+DEFAULT_INTERACTIVE");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // 4. commit_review_policy.allow_auto_commit == false rejects AUTO_COMMIT
+    {
+        let b = clone_v3("pos-v3-02-auto-commit-within-policy-thresholds", "allow-auto-false");
+        mutate_events(&b, &mut |ev_type, payload| {
+            if ev_type == "CAPABILITY_CONTRACT_BOUND" {
+                if let Some((_, JcsValue::Object(ref mut pol))) = payload
+                    .iter_mut()
+                    .find(|(k, _)| k == "commit_review_policy")
+                {
+                    if let Some((_, v)) = pol.iter_mut().find(|(k, _)| k == "allow_auto_commit") {
+                        *v = JcsValue::Bool(false);
+                    }
+                }
+            }
+        });
+        assert_exit_11(&b, "allow_auto_commit=false");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    // 5. commit_review_policy.require_human_approval_above_files exceeded rejects AUTO_COMMIT
+    {
+        let b = clone_v3("pos-v3-02-auto-commit-within-policy-thresholds", "files-cap-exceeded");
+        mutate_events(&b, &mut |ev_type, payload| {
+            if ev_type == "OS_SUPERVISOR_OBSERVATION" {
+                if let Some((_, v)) = payload
+                    .iter_mut()
+                    .find(|(k, _)| k == "staged_modified_files_count")
+                {
+                    *v = JcsValue::Integer(6);
+                }
+            }
+        });
+        assert_exit_11(&b, "staged_modified_files_count>5");
+        let _ = fs::remove_dir_all(&b);
     }
 }
