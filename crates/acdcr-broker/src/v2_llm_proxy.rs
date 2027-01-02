@@ -31,6 +31,60 @@ pub const DEFAULT_MAX_RETAINED_BLOB_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per
 pub const MAX_UPSTREAM_RESPONSE_HEADER_BYTES: usize = 16_384;
 pub const MAX_UPSTREAM_CHUNK_LINE_BYTES: usize = 1_024;
 pub const COALESCE_OUTBOUND_BODY_MAX_BYTES: usize = 256 * 1024;
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const MAX_NON_2XX_GUEST_ERROR_BYTES: usize = 65_536;
+
+/// Validates an optional guest `anthropic-version` header (`SPEC-ANTH-001(1)`).
+/// Defaults to `2023-06-01` when omitted; otherwise requires strict `YYYY-MM-DD` ASCII digits.
+pub(crate) fn validate_anthropic_version_header(raw: Option<&str>) -> Result<String, String> {
+    let Some(v) = raw else {
+        return Ok(DEFAULT_ANTHROPIC_VERSION.to_string());
+    };
+    let b = v.as_bytes();
+    let valid_date = b.len() == 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit();
+    if !valid_date {
+        return Err(format!(
+            "SPEC-ANTH-001: invalid anthropic-version header '{v}' (expected YYYY-MM-DD)"
+        ));
+    }
+    Ok(v.to_string())
+}
+
+/// Validates an optional guest `anthropic-beta` header (`SPEC-ANTH-001(1)`):
+/// non-empty comma-separated tokens strictly matching `[A-Za-z0-9._-]`, `<= 256` bytes.
+pub(crate) fn validate_anthropic_beta_header(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_empty() || v.len() > 256 {
+        return Err("SPEC-ANTH-001: anthropic-beta header length out of bounds (1..=256)".to_string());
+    }
+    let mut cleaned_parts = Vec::new();
+    for part in v.split(',') {
+        let tok = part.trim();
+        if tok.is_empty()
+            || !tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "SPEC-ANTH-001: invalid anthropic-beta feature token '{part}'"
+            ));
+        }
+        cleaned_parts.push(tok);
+    }
+    Ok(Some(cleaned_parts.join(",")))
+}
 
 // ---------------------------------------------------------------------------
 // Volatile zeroization (prevents dead-store elimination on secret buffers)
@@ -441,6 +495,7 @@ impl UpstreamEndpointPolicy {
         let mut allowed = HashSet::new();
         allowed.insert("/v1/chat/completions".to_string());
         allowed.insert("/v1/responses".to_string());
+        allowed.insert("/v1/messages".to_string());
         let mut pinned = HashSet::new();
         pinned.insert(addr);
         Self {
@@ -861,8 +916,11 @@ pub fn connect_policy_locked_upstream(
         Duration::from_millis(policy.connect_timeout_ms.max(100)),
     )
     .map_err(|e| format!("upstream TCP connect to {target} failed: {e}"))?;
-    let io_timeout = Some(Duration::from_millis(policy.stream_timeout_ms.max(500)));
-    tcp.set_read_timeout(io_timeout)
+    // Use a bounded 100ms SO_RCVTIMEO poll slice so mid-stream HOLD/containment aborts
+    // even completely silent upstream sockets within <= 100ms, while enforcing exact
+    // `policy.stream_timeout_ms` idle deadlines in the read loops (`SPEC-ANTH-001(3)`).
+    let poll_slice = Duration::from_millis(policy.stream_timeout_ms.min(100).max(25));
+    tcp.set_read_timeout(Some(poll_slice))
         .map_err(|e| format!("failed setting upstream SO_RCVTIMEO: {e}"))?;
     tcp.set_write_timeout(Some(Duration::from_millis(5_000)))
         .map_err(|e| format!("failed setting upstream SO_SNDTIMEO: {e}"))?;
@@ -1642,6 +1700,379 @@ impl LlmResponseAccumulator for OpenAiResponseAccumulator {
     }
 }
 
+/// Native Anthropic Messages API (`POST /v1/messages`) wire adapter (`SPEC-ANTH-001`).
+pub struct AnthropicMessagesWireAdapter;
+
+impl UpstreamLlmWireAdapter for AnthropicMessagesWireAdapter {
+    fn adapter_name(&self) -> &'static str {
+        "anthropic_v3_wire_adapter"
+    }
+
+    fn supports_endpoint(&self, endpoint_path: &str) -> Option<ProviderWireFormat> {
+        match endpoint_path {
+            "/v1/messages" => Some(ProviderWireFormat::AnthropicMessages),
+            _ => None,
+        }
+    }
+
+    fn inspect_request(
+        &self,
+        endpoint_path: &str,
+        body: &[u8],
+    ) -> Result<ParsedLlmRequestMeta, String> {
+        let fmt = self.supports_endpoint(endpoint_path).ok_or_else(|| {
+            format!("unsupported Anthropic wire endpoint '{endpoint_path}'")
+        })?;
+        let doc = parse_wire_json_bounded(body, 32_768)
+            .map_err(|e| format!("invalid Anthropic Messages request JSON: {e}"))?;
+        let model_raw = doc
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Anthropic Messages request missing non-empty 'model' string".to_string())?;
+        let model: String = model_raw.nfc().collect();
+        let streaming = doc
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(ParsedLlmRequestMeta {
+            provider_wire_format: fmt,
+            model,
+            streaming,
+        })
+    }
+
+    fn new_response_accumulator(
+        &self,
+        _wire_format: ProviderWireFormat,
+        streaming: bool,
+    ) -> Box<dyn LlmResponseAccumulator> {
+        Box::new(AnthropicResponseAccumulator::new(streaming))
+    }
+}
+
+struct AnthropicResponseAccumulator {
+    streaming: bool,
+    line_buf: Vec<u8>,
+    non_stream_buf: Vec<u8>,
+    current_event_type: Option<String>,
+    assembled_text_hasher: Sha256,
+    chunk_count: i64,
+    tool_call_ids_seen: HashSet<String>,
+    active_tool_indices: HashSet<i64>,
+    tool_input_json_bytes: u64,
+    extracted_tool_call_count: i64,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    finish_reason: Option<String>,
+    saw_message_stop: bool,
+}
+
+impl AnthropicResponseAccumulator {
+    fn new(streaming: bool) -> Self {
+        Self {
+            streaming,
+            line_buf: Vec::new(),
+            non_stream_buf: Vec::new(),
+            current_event_type: None,
+            assembled_text_hasher: Sha256::new(),
+            chunk_count: 0,
+            tool_call_ids_seen: HashSet::new(),
+            active_tool_indices: HashSet::new(),
+            tool_input_json_bytes: 0,
+            extracted_tool_call_count: 0,
+            prompt_tokens: None,
+            completion_tokens: None,
+            finish_reason: None,
+            saw_message_stop: false,
+        }
+    }
+
+    fn record_content_block(&mut self, block: &WireJson, index_opt: Option<i64>) {
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("text") => {
+                if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
+                    if !txt.is_empty() {
+                        self.assembled_text_hasher.update(txt.as_bytes());
+                    }
+                }
+            }
+            Some("tool_use") => {
+                if let Some(idx) = index_opt {
+                    self.active_tool_indices.insert(idx);
+                }
+                if let Some(id) = block
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if self.tool_call_ids_seen.insert(id.to_string()) {
+                        self.extracted_tool_call_count += 1;
+                    }
+                } else {
+                    self.extracted_tool_call_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process_non_streaming_json(&mut self, json_bytes: &[u8]) {
+        let Ok(doc) = parse_wire_json_bounded(json_bytes, 32_768) else {
+            return;
+        };
+        self.chunk_count += 1;
+        if let Some(usage) = doc.get("usage") {
+            if let Some(pt) = usage.get("input_tokens").and_then(|v| v.as_nonneg_i64()) {
+                self.prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = usage.get("output_tokens").and_then(|v| v.as_nonneg_i64()) {
+                self.completion_tokens = Some(ct);
+            }
+        }
+        if let Some(sr) = doc
+            .get("stop_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(sr.nfc().collect());
+        } else if doc.get("type").and_then(|v| v.as_str()) == Some("error")
+            && self.finish_reason.is_none()
+        {
+            self.finish_reason = Some("error".to_string());
+        }
+        if let Some(content) = doc.get("content").and_then(|v| v.as_array()) {
+            for (i, block) in content.iter().enumerate() {
+                self.record_content_block(block, Some(i as i64));
+            }
+        }
+    }
+
+    fn process_sse_json_event(&mut self, json_bytes: &[u8]) {
+        let Ok(doc) = parse_wire_json_bounded(json_bytes, 16_384) else {
+            return;
+        };
+        let event_kind = doc
+            .get("type")
+            .and_then(|v| v.as_str())
+            .or(self.current_event_type.as_deref())
+            .unwrap_or("");
+
+        if event_kind == "ping" {
+            // Safe keepalive frame (`SPEC-ANTH-001(2)`): does not inflate chunk count
+            return;
+        }
+        self.chunk_count += 1;
+
+        match event_kind {
+            "message_start" => {
+                if let Some(msg) = doc.get("message") {
+                    if let Some(usage) = msg.get("usage") {
+                        if let Some(pt) = usage.get("input_tokens").and_then(|v| v.as_nonneg_i64()) {
+                            self.prompt_tokens = Some(pt);
+                        }
+                        if self.completion_tokens.is_none() {
+                            if let Some(ct) =
+                                usage.get("output_tokens").and_then(|v| v.as_nonneg_i64())
+                            {
+                                self.completion_tokens = Some(ct);
+                            }
+                        }
+                    }
+                    if let Some(content) = msg.get("content").and_then(|v| v.as_array()) {
+                        for (i, block) in content.iter().enumerate() {
+                            self.record_content_block(block, Some(i as i64));
+                        }
+                    }
+                }
+            }
+            "content_block_start" => {
+                let idx_opt = doc.get("index").and_then(|v| v.as_nonneg_i64());
+                if let Some(cb) = doc.get("content_block") {
+                    self.record_content_block(cb, idx_opt);
+                }
+            }
+            "content_block_delta" => {
+                let idx_opt = doc.get("index").and_then(|v| v.as_nonneg_i64());
+                if let Some(delta) = doc.get("delta") {
+                    match delta.get("type").and_then(|v| v.as_str()) {
+                        Some("text_delta") => {
+                            if let Some(txt) = delta.get("text").and_then(|v| v.as_str()) {
+                                self.assembled_text_hasher.update(txt.as_bytes());
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                self.tool_input_json_bytes =
+                                    self.tool_input_json_bytes.saturating_add(pj.len() as u64);
+                            }
+                            if let Some(idx) = idx_opt {
+                                if self.active_tool_indices.insert(idx) {
+                                    self.extracted_tool_call_count += 1;
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some(txt) = delta.get("text").and_then(|v| v.as_str()) {
+                                self.assembled_text_hasher.update(txt.as_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(idx) = doc.get("index").and_then(|v| v.as_nonneg_i64()) {
+                    self.active_tool_indices.remove(&idx);
+                }
+            }
+            "message_delta" => {
+                if let Some(delta) = doc.get("delta") {
+                    if let Some(sr) = delta
+                        .get("stop_reason")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.finish_reason = Some(sr.nfc().collect());
+                    }
+                }
+                if let Some(usage) = doc.get("usage") {
+                    if let Some(ct) = usage.get("output_tokens").and_then(|v| v.as_nonneg_i64()) {
+                        self.completion_tokens = Some(ct);
+                    }
+                    if let Some(pt) = usage.get("input_tokens").and_then(|v| v.as_nonneg_i64()) {
+                        self.prompt_tokens = Some(pt);
+                    }
+                }
+            }
+            "message_stop" => {
+                self.saw_message_stop = true;
+            }
+            "error" => {
+                if self.finish_reason.is_none() {
+                    self.finish_reason = Some("error".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process_sse_line(&mut self, line: &[u8]) {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            self.current_event_type = None;
+            return;
+        }
+        if trimmed.starts_with(b":") {
+            return;
+        }
+        if let Some(rest) = trimmed.strip_prefix(b"event:") {
+            let ev = rest.strip_prefix(b" ").unwrap_or(rest);
+            if let Ok(s) = std::str::from_utf8(ev) {
+                let name = s.trim();
+                if !name.is_empty() {
+                    self.current_event_type = Some(name.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix(b"data:") {
+            let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+            if !payload.is_empty() {
+                self.process_sse_json_event(payload);
+            }
+        }
+    }
+}
+
+impl LlmResponseAccumulator for AnthropicResponseAccumulator {
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if !self.streaming {
+            if self.non_stream_buf.len().saturating_add(bytes.len()) <= 4 * 1024 * 1024 {
+                self.non_stream_buf.extend_from_slice(bytes);
+            }
+            return Ok(());
+        }
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line_buf);
+                self.process_sse_line(&line);
+            } else {
+                if self.line_buf.len() >= MAX_SSE_EVENT_FRAME_BYTES {
+                    return Err(format!(
+                        "Anthropic SSE frame exceeds {MAX_SSE_EVENT_FRAME_BYTES} bytes"
+                    ));
+                }
+                self.line_buf.push(b);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> LlmStreamSummary {
+        if !self.streaming && !self.non_stream_buf.is_empty() {
+            let buf = std::mem::take(&mut self.non_stream_buf);
+            self.process_non_streaming_json(&buf);
+        } else if !self.line_buf.is_empty() {
+            let line = std::mem::take(&mut self.line_buf);
+            self.process_sse_line(&line);
+        }
+        let _ = (self.saw_message_stop, self.tool_input_json_bytes);
+        LlmStreamSummary {
+            assembled_text_sha256: hex::encode(self.assembled_text_hasher.finalize()),
+            chunk_count: self.chunk_count,
+            extracted_tool_call_count: self.extracted_tool_call_count,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
+/// Multi-protocol wire adapter dispatching OpenAI (`/v1/chat/completions`, `/v1/responses`)
+/// and Anthropic Messages (`/v1/messages`) behind `UpstreamLlmWireAdapter` (`SPEC-ANTH-001`).
+pub struct MultiProtocolLlmWireAdapter;
+
+impl UpstreamLlmWireAdapter for MultiProtocolLlmWireAdapter {
+    fn adapter_name(&self) -> &'static str {
+        "multi_protocol_llm_wire_adapter"
+    }
+
+    fn supports_endpoint(&self, endpoint_path: &str) -> Option<ProviderWireFormat> {
+        AnthropicMessagesWireAdapter
+            .supports_endpoint(endpoint_path)
+            .or_else(|| OpenAiWireAdapter.supports_endpoint(endpoint_path))
+    }
+
+    fn inspect_request(
+        &self,
+        endpoint_path: &str,
+        body: &[u8],
+    ) -> Result<ParsedLlmRequestMeta, String> {
+        if AnthropicMessagesWireAdapter
+            .supports_endpoint(endpoint_path)
+            .is_some()
+        {
+            AnthropicMessagesWireAdapter.inspect_request(endpoint_path, body)
+        } else {
+            OpenAiWireAdapter.inspect_request(endpoint_path, body)
+        }
+    }
+
+    fn new_response_accumulator(
+        &self,
+        wire_format: ProviderWireFormat,
+        streaming: bool,
+    ) -> Box<dyn LlmResponseAccumulator> {
+        match wire_format {
+            ProviderWireFormat::AnthropicMessages => {
+                AnthropicMessagesWireAdapter.new_response_accumulator(wire_format, streaming)
+            }
+            ProviderWireFormat::OpenAiChatCompletions | ProviderWireFormat::OpenAiResponses => {
+                OpenAiWireAdapter.new_response_accumulator(wire_format, streaming)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Live Upstream HTTP/SSE Proxy Execution (`SPEC-WRAP-004`, `SPEC-STREAM-001..002`)
 // ---------------------------------------------------------------------------
@@ -1752,6 +2183,7 @@ impl Drop for StreamingSecretRedactor {
 
 fn read_upstream_response_headers<R: Read + ?Sized>(
     up: &mut R,
+    gate_open: &AtomicBool,
     deadline: Instant,
 ) -> Result<(u16, &'static str, bool, Option<usize>, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(2048);
@@ -1759,6 +2191,9 @@ fn read_upstream_response_headers<R: Read + ?Sized>(
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
+        }
+        if !gate_open.load(Ordering::Acquire) {
+            return Err("BROKER_GATE_CLOSED_DURING_HEADERS".to_string());
         }
         if Instant::now() >= deadline {
             return Err("upstream response headers timed out".to_string());
@@ -1771,6 +2206,15 @@ fn read_upstream_response_headers<R: Read + ?Sized>(
             Ok(0) => return Err("upstream closed before sending HTTP response headers".to_string()),
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                if !gate_open.load(Ordering::Acquire) {
+                    return Err("BROKER_GATE_CLOSED_DURING_HEADERS".to_string());
+                }
+                if Instant::now() >= deadline {
+                    return Err("upstream response headers timed out".to_string());
+                }
+                continue;
+            }
             Err(e) => return Err(format!("upstream header read error: {e}")),
         }
     };
@@ -1851,10 +2295,32 @@ fn write_to_guest_tracking<W: Write>(guest: &mut W, slice: &[u8]) -> (usize, boo
 /// live `gate_open` flag per read/slice, strictly validating trailing `\r\n` after every chunk,
 /// requiring the final zero-chunk terminator (`0\r\n...\r\n`), and forcing `UPSTREAM_ERROR` on
 /// every non-clean termination so truncated responses never seal as `COMPLETED`.
+#[cfg(test)]
 pub(crate) fn stream_upstream_chunked_body<R, F>(
     up_stream: &mut R,
     leftover: Vec<u8>,
     gate_open: &AtomicBool,
+    stream_status: &mut String,
+    on_slice: F,
+) where
+    R: Read + ?Sized,
+    F: FnMut(&[u8], &mut String) -> bool,
+{
+    stream_upstream_chunked_body_with_timeout(
+        up_stream,
+        leftover,
+        gate_open,
+        Duration::from_secs(15),
+        stream_status,
+        on_slice,
+    );
+}
+
+pub(crate) fn stream_upstream_chunked_body_with_timeout<R, F>(
+    up_stream: &mut R,
+    leftover: Vec<u8>,
+    gate_open: &AtomicBool,
+    idle_timeout: Duration,
     stream_status: &mut String,
     mut on_slice: F,
 ) where
@@ -1865,6 +2331,7 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
     let mut cpos = 0usize;
     let mut tmp = [0u8; 4096];
     let mut saw_clean_zero_terminator = false;
+    let mut last_read = Instant::now();
 
     'chunk_loop: loop {
         if !gate_open.load(Ordering::Acquire) {
@@ -1893,11 +2360,21 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                     *stream_status = "UPSTREAM_ERROR".to_string();
                     break 'chunk_loop;
                 }
-                Ok(n) => cbuf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    last_read = Instant::now();
+                    cbuf.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
-                    *stream_status = "TIMEOUT".to_string();
-                    break 'chunk_loop;
+                    if !gate_open.load(Ordering::Acquire) {
+                        *stream_status = "CLIENT_ABORTED".to_string();
+                        break 'chunk_loop;
+                    }
+                    if last_read.elapsed() >= idle_timeout {
+                        *stream_status = "TIMEOUT".to_string();
+                        break 'chunk_loop;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     *stream_status = "UPSTREAM_ERROR".to_string();
@@ -1951,6 +2428,7 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                         break 'chunk_loop;
                     }
                     Ok(n) => {
+                        last_read = Instant::now();
                         trailer_bytes_seen = trailer_bytes_seen.saturating_add(n);
                         cbuf.extend_from_slice(&tmp[..n]);
                     }
@@ -1961,8 +2439,15 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        *stream_status = "TIMEOUT".to_string();
-                        break 'chunk_loop;
+                        if !gate_open.load(Ordering::Acquire) {
+                            *stream_status = "CLIENT_ABORTED".to_string();
+                            break 'chunk_loop;
+                        }
+                        if last_read.elapsed() >= idle_timeout {
+                            *stream_status = "TIMEOUT".to_string();
+                            break 'chunk_loop;
+                        }
+                        continue;
                     }
                     Err(_) => {
                         *stream_status = "UPSTREAM_ERROR".to_string();
@@ -1993,7 +2478,10 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                         *stream_status = "UPSTREAM_ERROR".to_string();
                         break 'chunk_loop;
                     }
-                    Ok(n) => cbuf.extend_from_slice(&tmp[..n]),
+                    Ok(n) => {
+                        last_read = Instant::now();
+                        cbuf.extend_from_slice(&tmp[..n]);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e)
                         if matches!(
@@ -2001,8 +2489,15 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        *stream_status = "TIMEOUT".to_string();
-                        break 'chunk_loop;
+                        if !gate_open.load(Ordering::Acquire) {
+                            *stream_status = "CLIENT_ABORTED".to_string();
+                            break 'chunk_loop;
+                        }
+                        if last_read.elapsed() >= idle_timeout {
+                            *stream_status = "TIMEOUT".to_string();
+                            break 'chunk_loop;
+                        }
+                        continue;
                     }
                     Err(_) => {
                         *stream_status = "UPSTREAM_ERROR".to_string();
@@ -2023,11 +2518,21 @@ pub(crate) fn stream_upstream_chunked_body<R, F>(
                     *stream_status = "UPSTREAM_ERROR".to_string();
                     break 'chunk_loop;
                 }
-                Ok(n) => cbuf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    last_read = Instant::now();
+                    cbuf.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
-                    *stream_status = "TIMEOUT".to_string();
-                    break 'chunk_loop;
+                    if !gate_open.load(Ordering::Acquire) {
+                        *stream_status = "CLIENT_ABORTED".to_string();
+                        break 'chunk_loop;
+                    }
+                    if last_read.elapsed() >= idle_timeout {
+                        *stream_status = "TIMEOUT".to_string();
+                        break 'chunk_loop;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     *stream_status = "UPSTREAM_ERROR".to_string();
@@ -2098,15 +2603,62 @@ where
         ));
     }
 
-    // 2. Constant-time slot-scoped dummy bearer token verification (`SPEC-WRAP-004`)
-    let auth_hdr = req
-        .header("authorization")
-        .ok_or_else(|| (403, "missing slot-scoped dummy Authorization bearer token".to_string()))?;
-    let provided_tok = auth_hdr
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| (403, "Authorization header must use Bearer scheme".to_string()))?;
-    if !ct_eq_bytes(provided_tok.as_bytes(), expected_dummy_token.as_bytes()) {
-        return Err((403, "invalid or revoked slot dummy bearer token".to_string()));
+    // 2. Constant-time slot-scoped dummy token verification (`SPEC-WRAP-004`, `SPEC-ANTH-001(1)`)
+    // All guest credential headers (`x-api-key`, `Authorization`, `Proxy-Authorization`) are
+    // stripped when outbound headers are reconstructed from scratch below.
+    let auth_headers: Vec<&str> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "authorization")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let x_api_key_headers: Vec<&str> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "x-api-key")
+        .map(|(_, v)| v.as_str())
+        .collect();
+
+    if req.path == "/v1/messages" {
+        if auth_headers.is_empty() && x_api_key_headers.is_empty() {
+            return Err((
+                403,
+                "missing slot-scoped dummy x-api-key or Authorization bearer token".to_string(),
+            ));
+        }
+        for hdr in &x_api_key_headers {
+            if !ct_eq_bytes(hdr.as_bytes(), expected_dummy_token.as_bytes()) {
+                return Err((403, "invalid or revoked slot dummy x-api-key token".to_string()));
+            }
+        }
+        for hdr in &auth_headers {
+            let provided_tok = hdr
+                .strip_prefix("Bearer ")
+                .ok_or_else(|| (403, "Authorization header must use Bearer scheme".to_string()))?;
+            if !ct_eq_bytes(provided_tok.as_bytes(), expected_dummy_token.as_bytes()) {
+                return Err((403, "invalid or revoked slot dummy bearer token".to_string()));
+            }
+        }
+    } else {
+        if auth_headers.is_empty() {
+            return Err((
+                403,
+                "missing slot-scoped dummy Authorization bearer token".to_string(),
+            ));
+        }
+        for hdr in &auth_headers {
+            let provided_tok = hdr
+                .strip_prefix("Bearer ")
+                .ok_or_else(|| (403, "Authorization header must use Bearer scheme".to_string()))?;
+            if !ct_eq_bytes(provided_tok.as_bytes(), expected_dummy_token.as_bytes()) {
+                return Err((403, "invalid or revoked slot dummy bearer token".to_string()));
+            }
+        }
+        for hdr in &x_api_key_headers {
+            if !ct_eq_bytes(hdr.as_bytes(), expected_dummy_token.as_bytes()) {
+                return Err((403, "invalid or revoked slot dummy x-api-key token".to_string()));
+            }
+        }
     }
     // Dummy token is now verified and NEVER forwarded upstream!
 
@@ -2124,6 +2676,41 @@ where
     let req_meta = adapter
         .inspect_request(&req.path, &req.body)
         .map_err(|e| (400, e))?;
+
+    let (anthropic_version_opt, anthropic_beta_opt) =
+        if req_meta.provider_wire_format == ProviderWireFormat::AnthropicMessages {
+            let ver_hdrs: Vec<&str> = req
+                .headers
+                .iter()
+                .filter(|(k, _)| k == "anthropic-version")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if ver_hdrs.len() > 1 {
+                return Err((
+                    400,
+                    "SPEC-ANTH-001: duplicate anthropic-version headers rejected".to_string(),
+                ));
+            }
+            let beta_hdrs: Vec<&str> = req
+                .headers
+                .iter()
+                .filter(|(k, _)| k == "anthropic-beta")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if beta_hdrs.len() > 1 {
+                return Err((
+                    400,
+                    "SPEC-ANTH-001: duplicate anthropic-beta headers rejected".to_string(),
+                ));
+            }
+            let ver = validate_anthropic_version_header(ver_hdrs.first().copied())
+                .map_err(|e| (400, e))?;
+            let beta = validate_anthropic_beta_header(beta_hdrs.first().copied())
+                .map_err(|e| (400, e))?;
+            (Some(ver), beta)
+        } else {
+            (None, None)
+        };
 
     // 4. Hash raw request body (and optionally stage blob) STRICTLY BEFORE reading real API key!
     let request_body_sha256 = hex::encode(Sha256::digest(&req.body));
@@ -2352,11 +2939,29 @@ where
     } else {
         format!("{}:{}", policy.host, policy.port)
     };
-    let mut outbound_hdr = format!(
-        "POST {full_target} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {real_upstream_api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        req.body.len()
-    )
-    .into_bytes();
+    let mut outbound_hdr = match req_meta.provider_wire_format {
+        ProviderWireFormat::AnthropicMessages => {
+            let ver = anthropic_version_opt
+                .as_deref()
+                .unwrap_or(DEFAULT_ANTHROPIC_VERSION);
+            let mut h = format!(
+                "POST {full_target} HTTP/1.1\r\nHost: {host_hdr}\r\nx-api-key: {real_upstream_api_key}\r\nanthropic-version: {ver}\r\n"
+            );
+            if let Some(ref beta) = anthropic_beta_opt {
+                h.push_str(&format!("anthropic-beta: {beta}\r\n"));
+            }
+            h.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                req.body.len()
+            ));
+            h.into_bytes()
+        }
+        ProviderWireFormat::OpenAiChatCompletions | ProviderWireFormat::OpenAiResponses => format!(
+            "POST {full_target} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {real_upstream_api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            req.body.len()
+        )
+        .into_bytes(),
+    };
 
     let send_res = if req.body.len() <= COALESCE_OUTBOUND_BODY_MAX_BYTES {
         let mut combined = Vec::with_capacity(outbound_hdr.len() + req.body.len());
@@ -2400,17 +3005,19 @@ where
     // 8. Read upstream response status & headers under wall-clock deadline; enforce ZERO HTTP 3xx redirects (`max_redirects = 0`)
     let hdr_deadline = Instant::now() + Duration::from_millis(policy.stream_timeout_ms.max(500));
     let (http_status, content_type, is_chunked, content_length, leftover) =
-        match read_upstream_response_headers(&mut *up_stream, hdr_deadline) {
+        match read_upstream_response_headers(&mut *up_stream, gate_open, hdr_deadline) {
             Ok(v) => v,
             Err(e) => {
                 drop(up_stream);
-                let status_label = if e.contains("timed out") {
-                    "TIMEOUT"
+                let (http_err, status_label) = if e.contains("BROKER_GATE_CLOSED") {
+                    (403, "CLIENT_ABORTED")
+                } else if e.contains("timed out") {
+                    (502, "TIMEOUT")
                 } else {
-                    "UPSTREAM_ERROR"
+                    (502, "UPSTREAM_ERROR")
                 };
                 let seal_res = seal_completion(
-                    502,
+                    http_err,
                     status_label,
                     empty_sha.clone(),
                     0,
@@ -2424,7 +3031,7 @@ where
                 } else {
                     drop(stream_guard);
                 }
-                return Err((502, e.replace(real_upstream_api_key, "[REDACTED]")));
+                return Err((http_err, e.replace(real_upstream_api_key, "[REDACTED]")));
             }
         };
 
@@ -2520,15 +3127,24 @@ where
                 return false;
             }
             if !*aborted {
-                let (nw, did_abort) = write_to_guest_tracking(guest_w, out_slice);
-                if nw > 0 {
-                    forwarded_hasher.update(&out_slice[..nw]);
-                    forwarded_to_guest_bytes += nw as i64;
-                }
-                if did_abort {
-                    *aborted = true;
-                    *status_out = "CLIENT_ABORTED".to_string();
-                    return false;
+                let to_forward: &[u8] = if !is_2xx {
+                    let rem = MAX_NON_2XX_GUEST_ERROR_BYTES
+                        .saturating_sub(forwarded_to_guest_bytes as usize);
+                    &out_slice[..out_slice.len().min(rem)]
+                } else {
+                    out_slice
+                };
+                if !to_forward.is_empty() {
+                    let (nw, did_abort) = write_to_guest_tracking(guest_w, to_forward);
+                    if nw > 0 {
+                        forwarded_hasher.update(&to_forward[..nw]);
+                        forwarded_to_guest_bytes += nw as i64;
+                    }
+                    if did_abort {
+                        *aborted = true;
+                        *status_out = "CLIENT_ABORTED".to_string();
+                        return false;
+                    }
                 }
             } else {
                 *status_out = "CLIENT_ABORTED".to_string();
@@ -2538,11 +3154,13 @@ where
         true
     };
 
+    let stream_idle_timeout = Duration::from_millis(policy.stream_timeout_ms.max(500));
     if is_chunked {
-        stream_upstream_chunked_body(
+        stream_upstream_chunked_body_with_timeout(
             &mut *up_stream,
             leftover,
             gate_open,
+            stream_idle_timeout,
             &mut stream_status,
             |slice, status_out| handle_slice(slice, guest, &mut guest_aborted, status_out),
         );
@@ -2550,6 +3168,7 @@ where
         // Non-chunked (Content-Length or EOF-delimited SSE stream)
         let mut remaining_cl = content_length;
         let mut continue_streaming = true;
+        let mut last_read = Instant::now();
         if let Some(cl) = remaining_cl {
             if cl > policy.max_stream_bytes {
                 stream_status = "BOUNDED_CAP_EXCEEDED".to_string();
@@ -2588,6 +3207,7 @@ where
                     break;
                 }
                 Ok(n) => {
+                    last_read = Instant::now();
                     continue_streaming = handle_slice(
                         &tmp[..n],
                         guest,
@@ -2600,8 +3220,15 @@ where
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
-                    stream_status = "TIMEOUT".to_string();
-                    break;
+                    if !gate_open.load(Ordering::Acquire) {
+                        stream_status = "CLIENT_ABORTED".to_string();
+                        break;
+                    }
+                    if last_read.elapsed() >= stream_idle_timeout {
+                        stream_status = "TIMEOUT".to_string();
+                        break;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     stream_status = "UPSTREAM_ERROR".to_string();
@@ -2621,13 +3248,18 @@ where
             && stream_status != "BOUNDED_CAP_EXCEEDED"
         {
             if acc.feed_bytes(&tail).is_ok() {
-                let (nw, did_abort) = write_to_guest_tracking(guest, &tail);
-                if nw > 0 {
-                    forwarded_hasher.update(&tail[..nw]);
-                    forwarded_to_guest_bytes += nw as i64;
-                }
-                if did_abort {
-                    stream_status = "CLIENT_ABORTED".to_string();
+                let rem = MAX_NON_2XX_GUEST_ERROR_BYTES
+                    .saturating_sub(forwarded_to_guest_bytes as usize);
+                let to_forward = &tail[..tail.len().min(rem)];
+                if !to_forward.is_empty() {
+                    let (nw, did_abort) = write_to_guest_tracking(guest, to_forward);
+                    if nw > 0 {
+                        forwarded_hasher.update(&to_forward[..nw]);
+                        forwarded_to_guest_bytes += nw as i64;
+                    }
+                    if did_abort {
+                        stream_status = "CLIENT_ABORTED".to_string();
+                    }
                 }
             } else {
                 stream_status = "BOUNDED_CAP_EXCEEDED".to_string();
@@ -2743,6 +3375,200 @@ mod tests {
         assert_eq!(sum.prompt_tokens, Some(12));
         assert_eq!(sum.completion_tokens, Some(5));
         assert_eq!(sum.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn anthropic_wire_adapter_parses_full_sse_lifecycle_and_non_streaming_json() {
+        let adapter = MultiProtocolLlmWireAdapter;
+        assert_eq!(
+            adapter.supports_endpoint("/v1/messages"),
+            Some(ProviderWireFormat::AnthropicMessages)
+        );
+        let req_body = br#"{"model":"anthropic-sonnet-4-5","max_tokens":256,"temperature":0.2,"stream":true,"system":"You are helpful.","messages":[{"role":"user","content":"Check workspace"}]}"#;
+        let meta = adapter.inspect_request("/v1/messages", req_body).unwrap();
+        assert_eq!(meta.provider_wire_format, ProviderWireFormat::AnthropicMessages);
+        assert_eq!(meta.model, "anthropic-sonnet-4-5");
+        assert!(meta.streaming);
+
+        let mut acc = adapter.new_response_accumulator(meta.provider_wire_format, true);
+        let sse_payload = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"anthropic-sonnet-4-5\",\"usage\":{\"input_tokens\":18,\"output_tokens\":1}}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo!\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"read_doc\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.md\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":27}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        acc.feed_bytes(sse_payload.as_bytes()).unwrap();
+        let sum = acc.finish();
+        assert_eq!(sum.assembled_text_sha256, hex::encode(Sha256::digest(b"Hello!")));
+        assert_eq!(sum.chunk_count, 10); // 11 SSE events minus 1 ping keepalive
+        assert_eq!(sum.extracted_tool_call_count, 1);
+        assert_eq!(sum.prompt_tokens, Some(18));
+        assert_eq!(sum.completion_tokens, Some(27));
+        assert_eq!(sum.finish_reason.as_deref(), Some("tool_use"));
+
+        // Non-streaming Anthropic JSON response
+        let mut ns_acc =
+            adapter.new_response_accumulator(ProviderWireFormat::AnthropicMessages, false);
+        let ns_body = br#"{"id":"msg_02","type":"message","role":"assistant","content":[{"type":"text","text":"Summary ready."},{"type":"tool_use","id":"toolu_02","name":"echo","input":{"x":1}}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":7}}"#;
+        ns_acc.feed_bytes(ns_body).unwrap();
+        let ns_sum = ns_acc.finish();
+        assert_eq!(
+            ns_sum.assembled_text_sha256,
+            hex::encode(Sha256::digest(b"Summary ready."))
+        );
+        assert_eq!(ns_sum.chunk_count, 1);
+        assert_eq!(ns_sum.extracted_tool_call_count, 1);
+        assert_eq!(ns_sum.prompt_tokens, Some(11));
+        assert_eq!(ns_sum.completion_tokens, Some(7));
+        assert_eq!(ns_sum.finish_reason.as_deref(), Some("end_turn"));
+
+        // Header validation checks
+        assert_eq!(validate_anthropic_version_header(None).unwrap(), "2023-06-01");
+        assert_eq!(
+            validate_anthropic_version_header(Some("2023-06-01")).unwrap(),
+            "2023-06-01"
+        );
+        assert!(validate_anthropic_version_header(Some("2023-06-01\r\nX-Evil: 1")).is_err());
+        assert!(validate_anthropic_version_header(Some("latest")).is_err());
+        assert_eq!(
+            validate_anthropic_beta_header(Some("prompt-caching-2024-07-31,tools-2024-04-04"))
+                .unwrap()
+                .as_deref(),
+            Some("prompt-caching-2024-07-31,tools-2024-04-04")
+        );
+        assert!(validate_anthropic_beta_header(Some("bad beta;evil=1")).is_err());
+    }
+
+    #[test]
+    fn anthropic_midstream_hold_aborts_silent_sse_stream_immediately() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_sent = Arc::new(AtomicBool::new(false));
+        let first_sent_srv = Arc::clone(&first_sent);
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_bg = Arc::clone(&srv_done);
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 2048];
+            let _ = s.read(&mut req_buf);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(hdr.as_bytes());
+            let first = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"PRE_HOLD_CHUNK\"}}\n\n";
+            let frame = format!("{:x}\r\n{}\r\n", first.len(), first);
+            let _ = s.write_all(frame.as_bytes());
+            let _ = s.flush();
+            first_sent_srv.store(true, Ordering::SeqCst);
+            // Hold stream silently for 3 seconds (well past our <=100ms HOLD kill threshold!)
+            for _ in 0..60 {
+                if srv_done_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let late = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"POST_HOLD_LEAK\"}}\n\n";
+            let late_frame = format!("{:x}\r\n{}\r\n", late.len(), late);
+            let _ = s.write_all(late_frame.as_bytes());
+            let _ = s.write_all(b"0\r\n\r\n");
+        });
+
+        let gate_open = Arc::new(AtomicBool::new(true));
+        let gate_killer = Arc::clone(&gate_open);
+        let first_wait = Arc::clone(&first_sent);
+        let killer = std::thread::spawn(move || {
+            while !first_wait.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            // Simulate instant HOLD transition mid-stream!
+            gate_killer.store(false, Ordering::SeqCst);
+        });
+
+        let signer = DomainSigner::from_seed(
+            "key-brk-anth-kill",
+            acdcr_evidence::TrustDomain::BrokerGateway,
+            [91u8; 32],
+            false,
+        );
+        let builder = EvidenceLogBuilderV2::new_v3(
+            "b-ak",
+            "s-ak",
+            "r-ak",
+            "primary",
+            "agent-ak",
+            1_798_400_000_000,
+        );
+        let sink = Arc::new(Mutex::new(LiveEvidenceSinkV2::new(builder, None).unwrap()));
+        let barrier = SlotStreamBarrier::new(250);
+        let policy = UpstreamEndpointPolicy::pinned_local_http(addr, "env:ANTHROPIC_API_KEY");
+        let req = StrictHttp11Request {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: vec![
+                ("host".to_string(), "127.0.0.1".to_string()),
+                ("x-api-key".to_string(), "acdcr-slot-v2-dummy-kill".to_string()),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ],
+            body: br#"{"model":"anthropic-sonnet-4-5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+        };
+        let peer = VerifiedSlotPeer::dummy_for_unit_test();
+        let mut guest_out = Vec::new();
+        let started = Instant::now();
+        let outcome = execute_live_llm_proxy_request(
+            &req,
+            &peer,
+            "llm-anth-kill-1",
+            "acdcr-slot-v2-dummy-kill",
+            "sk-ant-real-hold-key",
+            &policy,
+            &MultiProtocolLlmWireAdapter,
+            false,
+            &[],
+            &signer,
+            &sink,
+            &barrier,
+            &gate_open,
+            &mut guest_out,
+            || {},
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        srv_done.store(true, Ordering::SeqCst);
+        killer.join().unwrap();
+        srv.join().unwrap();
+
+        assert_eq!(outcome.stream_status, "CLIENT_ABORTED");
+        assert!(outcome.completion_seq.is_some());
+        assert_eq!(barrier.in_flight_count(), 0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "mid-stream HOLD must abort silent Anthropic stream in <1s, took {:?}",
+            elapsed
+        );
+        let guest_txt = String::from_utf8_lossy(&guest_out);
+        assert!(guest_txt.contains("PRE_HOLD_CHUNK"));
+        assert!(!guest_txt.contains("POST_HOLD_LEAK"));
     }
 
     #[test]

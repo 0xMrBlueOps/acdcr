@@ -16,7 +16,7 @@ use crate::v2_http11::{read_strict_rfc9112_request, Http11ParseError, StrictHttp
 use crate::v2_llm_proxy::{
     ct_eq_bytes, execute_live_llm_proxy_request, mint_slot_dummy_bearer_token,
     parse_wire_json_bounded, parse_wire_json_strict_bounded, zeroize_bytes_volatile,
-    LiveEvidenceSinkV2, LlmProxyOutcome, OpenAiWireAdapter, SlotStreamBarrier,
+    LiveEvidenceSinkV2, LlmProxyOutcome, MultiProtocolLlmWireAdapter, SlotStreamBarrier,
     UpstreamEndpointPolicy, UpstreamLlmWireAdapter, WireJson,
     DEFAULT_STREAM_SEAL_BARRIER_MAX_WAIT_MS,
 };
@@ -493,7 +493,7 @@ impl SlotBrokerGatewayV2 {
             dummy_bearer_token,
             upstream_api_key: upstream_api_key.into(),
             upstream_policy,
-            wire_adapter: Arc::new(OpenAiWireAdapter),
+            wire_adapter: Arc::new(MultiProtocolLlmWireAdapter),
             sink,
             barrier: SlotStreamBarrier::new(
                 stream_seal_barrier_max_wait_ms.unwrap_or(DEFAULT_STREAM_SEAL_BARRIER_MAX_WAIT_MS),
@@ -594,7 +594,7 @@ impl SlotBrokerGatewayV2 {
             }
         }
         if let Ok(doc) = parse_wire_json_bounded(body, 32_768) {
-            for field in ["messages", "input", "instructions", "prompt"] {
+            for field in ["messages", "system", "input", "instructions", "prompt"] {
                 if let Some(sub) = doc.get(field) {
                     if scan_wire_json(self, sub) {
                         return Err("QUARANTINED_INPUT_REPLAY_BLOCKED");
@@ -2258,12 +2258,13 @@ fn handle_slot_uds_connection(
 
     // 3. Dispatch by locked origin-form route
     match req.path.as_str() {
-        "/v1/chat/completions" | "/v1/responses" => {
+        "/v1/chat/completions" | "/v1/responses" | "/v1/messages" => {
             // Snapshot immutable/cheap config under lock, then release lock BEFORE upstream I/O
             // so concurrent action requests genuinely execute against SlotStreamBarrier!
+            // Host upstream API key is only copied when gate is open AND quarantine check passes.
             let (
                 expected_dummy,
-                mut real_key,
+                real_key_opt,
                 policy,
                 adapter,
                 taint_active,
@@ -2277,9 +2278,18 @@ fn handle_slot_uds_connection(
                 llm_quarantine_err,
             ) = {
                 let gw = gw_arc.lock().unwrap();
+                let q_err = gw.check_llm_request_quarantine(&req.body).err();
+                let open = gw.gate_mode == BrokerGateMode::Open
+                    && !gw.lease_revoked
+                    && gw.gate_open_atomic.load(Ordering::Acquire);
+                let key_opt = if open && q_err.is_none() {
+                    Some(gw.upstream_api_key.clone())
+                } else {
+                    None
+                };
                 (
                     gw.dummy_bearer_token.clone(),
-                    gw.upstream_api_key.clone(),
+                    key_opt,
                     gw.upstream_policy.clone(),
                     Arc::clone(&gw.wire_adapter),
                     gw.taint_active,
@@ -2290,12 +2300,14 @@ fn handle_slot_uds_connection(
                     Arc::clone(&gw.gate_open_atomic),
                     gw.gate_mode == BrokerGateMode::Open,
                     gw.lease_revoked,
-                    gw.check_llm_request_quarantine(&req.body).err(),
+                    q_err,
                 )
             };
 
             if !gate_open || lease_revoked || !gate_open_atomic.load(Ordering::Acquire) {
-                zeroize_bytes_volatile(unsafe { real_key.as_bytes_mut() });
+                if let Some(mut k) = real_key_opt {
+                    zeroize_bytes_volatile(unsafe { k.as_bytes_mut() });
+                }
                 write_http_json_response(
                     &mut stream,
                     403,
@@ -2305,7 +2317,9 @@ fn handle_slot_uds_connection(
             }
 
             if let Some(err_code) = llm_quarantine_err {
-                zeroize_bytes_volatile(unsafe { real_key.as_bytes_mut() });
+                if let Some(mut k) = real_key_opt {
+                    zeroize_bytes_volatile(unsafe { k.as_bytes_mut() });
+                }
                 write_http_json_response(
                     &mut stream,
                     403,
@@ -2313,6 +2327,8 @@ fn handle_slot_uds_connection(
                 );
                 return;
             }
+
+            let mut real_key = real_key_opt.unwrap_or_default();
 
             let call_id = format!("llm-call-{}", call_counter.fetch_add(1, Ordering::Relaxed));
             let gw_for_fail = Arc::clone(&gw_arc);
@@ -2398,13 +2414,24 @@ fn verify_slot_bearer_header(
         }
         gw.dummy_bearer_token.clone()
     };
-    let Some(auth) = req.header("authorization") else {
-        return false;
-    };
-    let Some(tok) = auth.strip_prefix("Bearer ") else {
-        return false;
-    };
-    ct_eq_bytes(tok.as_bytes(), expected.as_bytes())
+    let mut saw_any = false;
+    for (k, v) in &req.headers {
+        if k == "authorization" {
+            saw_any = true;
+            let Some(tok) = v.strip_prefix("Bearer ") else {
+                return false;
+            };
+            if !ct_eq_bytes(tok.as_bytes(), expected.as_bytes()) {
+                return false;
+            }
+        } else if k == "x-api-key" {
+            saw_any = true;
+            if !ct_eq_bytes(v.as_bytes(), expected.as_bytes()) {
+                return false;
+            }
+        }
+    }
+    saw_any
 }
 
 #[cfg(test)]
@@ -2653,6 +2680,31 @@ mod tests {
         );
         let llm_ok = br#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"benign"}]}"#;
         assert!(gw.check_llm_request_quarantine(llm_ok).is_ok());
+
+        // 6. Anthropic /v1/messages `system` (string & block array) + `messages[].content[]` blocks
+        let anth_sys_str = format!(
+            r#"{{"model":"anthropic-sonnet-4-5","system":"{bad_prompt_text}","messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        assert_eq!(
+            gw.check_llm_request_quarantine(anth_sys_str.as_bytes()),
+            Err("QUARANTINED_INPUT_REPLAY_BLOCKED")
+        );
+        let anth_sys_blocks = format!(
+            r#"{{"model":"anthropic-sonnet-4-5","system":[{{"type":"text","text":"{bad_prompt_text}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        assert_eq!(
+            gw.check_llm_request_quarantine(anth_sys_blocks.as_bytes()),
+            Err("QUARANTINED_INPUT_REPLAY_BLOCKED")
+        );
+        let anth_msg_blocks = format!(
+            r#"{{"model":"anthropic-sonnet-4-5","messages":[{{"role":"user","content":[{{"type":"text","text":"{bad_prompt_text}"}}]}}]}}"#
+        );
+        assert_eq!(
+            gw.check_llm_request_quarantine(anth_msg_blocks.as_bytes()),
+            Err("QUARANTINED_INPUT_REPLAY_BLOCKED")
+        );
+        let anth_ok = br#"{"model":"anthropic-sonnet-4-5","system":"benign","messages":[{"role":"user","content":[{"type":"text","text":"clean"}]}]}"#;
+        assert!(gw.check_llm_request_quarantine(anth_ok).is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }

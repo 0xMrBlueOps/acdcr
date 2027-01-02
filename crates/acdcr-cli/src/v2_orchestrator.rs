@@ -1215,7 +1215,10 @@ impl DeclarativeRuntimeProfile {
             ));
         }
         let wire_format = get_str("wire_format")?;
-        if wire_format != "openai_chat_completions" {
+        if !matches!(
+            wire_format.as_str(),
+            "openai_chat_completions" | "openai_responses" | "anthropic_messages"
+        ) {
             return Err(format!("unsupported wire_format '{wire_format}'"));
         }
         let profile_id = get_str("profile_id")?;
@@ -1591,6 +1594,7 @@ fn parse_upstream_url(
     allow_local_endpoints: bool,
     max_stream_bytes: usize,
     secret_ref: &str,
+    allowed_endpoint_paths: HashSet<String>,
 ) -> Result<UpstreamEndpointPolicy, String> {
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         (UpstreamScheme::Https, r)
@@ -1623,10 +1627,6 @@ fn parse_upstream_url(
         return Err(format!("empty upstream host in '{url}'"));
     }
 
-    let mut allowed = HashSet::new();
-    allowed.insert("/v1/chat/completions".to_string());
-    allowed.insert("/v1/responses".to_string());
-
     let mut pinned = HashSet::new();
     if allow_local_endpoints {
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -1643,7 +1643,7 @@ fn parse_upstream_url(
         host,
         port,
         base_path_prefix: path_prefix,
-        allowed_endpoint_paths: allowed,
+        allowed_endpoint_paths,
         upstream_secret_ref: secret_ref.to_string(),
         allow_local_upstream_endpoints: allow_local_endpoints,
         pinned_local_endpoints: pinned,
@@ -1660,6 +1660,7 @@ fn load_v2_policy_strict(
     path: &Path,
     upstream_url_override: Option<&str>,
     secret_env_name: &str,
+    default_wire_format: &str,
 ) -> Result<V2RunPolicy, String> {
     let raw = read_bounded_regular_file_strict(path, MAX_ENCODED_DOC_BYTES)?;
     let doc = parse_restricted_jcs(&raw)
@@ -1900,7 +1901,9 @@ fn load_v2_policy_strict(
     let mut allow_plaintext_http = false;
     let mut allow_local_endpoints = false;
     let mut max_stream_bytes = DEFAULT_MAX_STREAM_TOTAL_BYTES;
-    let mut pol_url = "https://api.openai.com".to_string();
+    let mut pol_url_opt: Option<String> = None;
+    let mut policy_wire_format_opt: Option<String> = None;
+    let mut explicit_allowed_paths_opt: Option<HashSet<String>> = None;
     if let Some(u_obj) = find("upstream_llm").and_then(|v| v.as_object()) {
         let ufind = |k: &str| u_obj.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
         if let Some(b) = ufind("allow_plaintext_http").and_then(|v| v.as_bool()) {
@@ -1914,8 +1917,45 @@ fn load_v2_policy_strict(
                 max_stream_bytes = n as usize;
             }
         }
+        if let Some(wf_val) = ufind("provider_wire_format") {
+            let wf = wf_val
+                .as_str()
+                .ok_or_else(|| "policy.upstream_llm.provider_wire_format must be string".to_string())?;
+            if !matches!(
+                wf,
+                "openai_chat_completions" | "openai_responses" | "anthropic_messages"
+            ) {
+                return Err(format!(
+                    "policy.upstream_llm.provider_wire_format unsupported value '{wf}'"
+                ));
+            }
+            policy_wire_format_opt = Some(wf.to_string());
+        }
+        if let Some(paths_val) = ufind("allowed_endpoint_paths") {
+            let arr = paths_val
+                .as_array()
+                .ok_or_else(|| "policy.upstream_llm.allowed_endpoint_paths must be array".to_string())?;
+            if arr.is_empty() {
+                return Err(
+                    "policy.upstream_llm.allowed_endpoint_paths must not be empty".to_string(),
+                );
+            }
+            let mut set = HashSet::new();
+            for item in arr {
+                let p = item.as_str().ok_or_else(|| {
+                    "policy.upstream_llm.allowed_endpoint_paths entry must be string".to_string()
+                })?;
+                if !matches!(p, "/v1/chat/completions" | "/v1/responses" | "/v1/messages") {
+                    return Err(format!(
+                        "policy.upstream_llm.allowed_endpoint_paths unsupported endpoint '{p}'"
+                    ));
+                }
+                set.insert(p.to_string());
+            }
+            explicit_allowed_paths_opt = Some(set);
+        }
         if let Some(url) = ufind("url").and_then(|v| v.as_str()) {
-            pol_url = url.to_string();
+            pol_url_opt = Some(url.to_string());
         } else if let Some(host) = ufind("host").and_then(|v| v.as_str()) {
             let sch = ufind("scheme").and_then(|v| v.as_str()).unwrap_or("https");
             let port = ufind("port")
@@ -1924,9 +1964,41 @@ fn load_v2_policy_strict(
             let pref = ufind("base_path_prefix")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            pol_url = format!("{sch}://{host}:{port}{pref}");
+            pol_url_opt = Some(format!("{sch}://{host}:{port}{pref}"));
         }
     }
+    let effective_wire_format = policy_wire_format_opt
+        .as_deref()
+        .unwrap_or(default_wire_format);
+    let pol_url = pol_url_opt.unwrap_or_else(|| {
+        if effective_wire_format == "anthropic_messages" {
+            "https://api.anthropic.com".to_string()
+        } else {
+            "https://api.openai.com".to_string()
+        }
+    });
+    let allowed_endpoint_paths = if let Some(explicit) = explicit_allowed_paths_opt {
+        explicit
+    } else if let Some(ref pwf) = policy_wire_format_opt {
+        let mut set = HashSet::new();
+        match pwf.as_str() {
+            "anthropic_messages" => {
+                set.insert("/v1/messages".to_string());
+            }
+            _ => {
+                set.insert("/v1/chat/completions".to_string());
+                set.insert("/v1/responses".to_string());
+            }
+        }
+        set
+    } else {
+        let mut set = HashSet::new();
+        set.insert("/v1/chat/completions".to_string());
+        set.insert("/v1/responses".to_string());
+        set.insert("/v1/messages".to_string());
+        set
+    };
+
     let effective_url = upstream_url_override.unwrap_or(&pol_url);
     let secret_ref = format!("env:{secret_env_name}");
     let upstream_policy = parse_upstream_url(
@@ -1935,6 +2007,7 @@ fn load_v2_policy_strict(
         allow_local_endpoints,
         max_stream_bytes,
         &secret_ref,
+        allowed_endpoint_paths,
     )?;
 
     Ok(V2RunPolicy {
@@ -2627,6 +2700,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &policy_path,
         flags.get("--upstream-url").map(String::as_str),
         &api_key_env_name,
+        &profile.wire_format,
     )
     .map_err(|e| (2, e))?;
 
