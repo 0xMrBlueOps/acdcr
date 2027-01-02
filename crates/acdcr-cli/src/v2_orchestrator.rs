@@ -33,10 +33,10 @@ use acdcr_custody::{
 };
 use acdcr_detector::{DeterministicDetector, TaskProvenanceSinkContract};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
-use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION_V2};
+use acdcr_evidence::{EventType, TrustDomain, SPEC_VERSION_V2, SPEC_VERSION_V3};
 use acdcr_jcs::{
     parse_restricted_jcs, parse_wire_canonical_doc, parse_wire_canonical_ndjson,
-    to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES,
+    to_canonical_bytes, JcsValue, MAX_ENCODED_DOC_BYTES, MAX_ENCODED_NDJSON_BYTES, MAX_SAFE_INT,
 };
 use acdcr_recovery_verifier::{
     append_v2_containment_transition, atomic_write_file, check_regular_file_existence,
@@ -45,9 +45,12 @@ use acdcr_recovery_verifier::{
     ContainmentController, MonotonicState, V2RecoveryRequest,
 };
 use acdcr_supervisor::{
-    inspect_upperdir_for_commit_with_lowerdir, walk_lowerdir_canonical_tree_v2, ActiveOverlaySlot,
-    OsSupervisor, OverlaySlotConfig, WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES,
-    DEFAULT_SLOT_PIDS_MAX,
+    compute_canonical_staged_changeset_v3, format_rfc3339_utc_ms,
+    inspect_upperdir_for_commit_with_lowerdir, render_pinned_staged_diff_for_terminal,
+    walk_lowerdir_canonical_tree_v2, walk_lowerdir_pinned_fd_canonical_tree_v2, ActiveOverlaySlot,
+    OsSupervisor, OverlaySlotConfig, V3PreCommitReviewRecord, WorkspaceCommitPolicy,
+    DEFAULT_SLOT_MEMORY_MAX_BYTES, DEFAULT_SLOT_PIDS_MAX, MAX_RENDERED_DIFF_BYTES,
+    MAX_RENDERED_FILE_LINES,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -344,9 +347,9 @@ fn load_and_verify_v2_oob_quarantine_state(
     };
 
     let spec_version = get_str("spec_version")?;
-    if spec_version != SPEC_VERSION_V2 {
+    if spec_version != SPEC_VERSION_V2 && spec_version != SPEC_VERSION_V3 {
         return Err(format!(
-            "OOB_QUARANTINE_STATE_INVALID: spec_version '{spec_version}' != '{SPEC_VERSION_V2}'"
+            "OOB_QUARANTINE_STATE_INVALID: spec_version '{spec_version}' must be '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}'"
         ));
     }
     let agent_id = get_str("agent_id")?;
@@ -634,8 +637,9 @@ fn stop_gateway_server_zeroized(server: SlotBrokerGatewayServerV2) {
     let _ = stop_gateway_server_zeroized_bounded(server, Duration::from_secs(5));
 }
 
-/// Async-signal-safe `SIGINT` / `SIGTERM` trap so active slots route cleanly through 6-step
-/// containment + `ATOMIC_DISCARD` + cgroup/OverlayFS teardown instead of leaking live guests.
+/// Async-signal-safe `SIGINT` / `SIGTERM` / `SIGHUP` trap so active slots and interactive review
+/// prompts route cleanly through 6-step containment + `ATOMIC_DISCARD` + cgroup/OverlayFS teardown
+/// instead of leaking live guests (`SPEC-REV-003(5)`).
 static RECEIVED_TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn v2_host_term_signal_handler(sig: libc::c_int) {
@@ -645,6 +649,7 @@ extern "C" fn v2_host_term_signal_handler(sig: libc::c_int) {
 struct HostSignalTrapGuard {
     prev_sigint: libc::sigaction,
     prev_sigterm: libc::sigaction,
+    prev_sighup: libc::sigaction,
     installed: bool,
 }
 
@@ -659,12 +664,15 @@ impl HostSignalTrapGuard {
 
             let mut prev_sigint: libc::sigaction = std::mem::zeroed();
             let mut prev_sigterm: libc::sigaction = std::mem::zeroed();
+            let mut prev_sighup: libc::sigaction = std::mem::zeroed();
             let ok_int = libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) == 0;
             let ok_term = libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) == 0;
+            let ok_hup = libc::sigaction(libc::SIGHUP, &sa, &mut prev_sighup) == 0;
             Self {
                 prev_sigint,
                 prev_sigterm,
-                installed: ok_int && ok_term,
+                prev_sighup,
+                installed: ok_int && ok_term && ok_hup,
             }
         }
     }
@@ -676,9 +684,300 @@ impl Drop for HostSignalTrapGuard {
             unsafe {
                 let _ = libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
                 let _ = libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGHUP, &self.prev_sighup, std::ptr::null_mut());
             }
         }
         RECEIVED_TERM_SIGNAL.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Loads an optional trusted host-global review policy configuration file (`SPEC-REV-001(2..3)`).
+/// Rejects any path inside `workspace_lowerdir`, symlinks, non-regular files, overly permissive
+/// permissions (`mode & 0o077 != 0`), wrong ownership, or unknown fields fail-closed.
+fn load_trusted_host_global_review_config(
+    cfg_path: &Path,
+    workspace_lowerdir: &Path,
+) -> Result<bool, (i32, String)> {
+    let ws_canon = fs::canonicalize(workspace_lowerdir)
+        .map_err(|e| (2, format!("canonicalize workspace {}: {e}", workspace_lowerdir.display())))?;
+
+    if cfg_path.starts_with(workspace_lowerdir) || cfg_path.starts_with(&ws_canon) {
+        return Err((
+            2,
+            format!(
+                "WORKSPACE_LOCAL_REVIEW_CONFIG_FORBIDDEN: '{}' resides inside workspace '{}'",
+                cfg_path.display(),
+                ws_canon.display()
+            ),
+        ));
+    }
+    if let Some(parent) = cfg_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(parent_canon) = fs::canonicalize(parent) {
+                if parent_canon.starts_with(&ws_canon) {
+                    return Err((
+                        2,
+                        format!(
+                            "WORKSPACE_LOCAL_REVIEW_CONFIG_FORBIDDEN: '{}' resides inside workspace '{}'",
+                            cfg_path.display(),
+                            ws_canon.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let lmeta = fs::symlink_metadata(cfg_path).map_err(|e| {
+        (
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: lstat '{}': {e}",
+                cfg_path.display()
+            ),
+        )
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' must be a regular non-symlink file",
+                cfg_path.display()
+            ),
+        ));
+    }
+    let cfg_canon = fs::canonicalize(cfg_path).map_err(|e| {
+        (
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: canonicalize '{}': {e}",
+                cfg_path.display()
+            ),
+        )
+    })?;
+    if cfg_canon.starts_with(&ws_canon) {
+        return Err((
+            2,
+            format!(
+                "WORKSPACE_LOCAL_REVIEW_CONFIG_FORBIDDEN: '{}' resolves inside workspace '{}'",
+                cfg_path.display(),
+                ws_canon.display()
+            ),
+        ));
+    }
+
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(cfg_path)
+        .map_err(|e| {
+            (
+                2,
+                format!(
+                    "HOST_GLOBAL_REVIEW_CONFIG_INVALID: open O_NOFOLLOW '{}': {e}",
+                    cfg_path.display()
+                ),
+            )
+        })?;
+    let meta = f.metadata().map_err(|e| {
+        (
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: fstat '{}': {e}",
+                cfg_path.display()
+            ),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' is not a regular file",
+                cfg_path.display()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' has overly permissive mode 0o{mode:03o} (must satisfy mode & 0o077 == 0)",
+                cfg_path.display()
+            ),
+        ));
+    }
+    use std::os::unix::fs::MetadataExt;
+    let cur_uid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != cur_uid {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' owned by uid {} (expected 0 or {cur_uid})",
+                cfg_path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_PROFILE_DOC_BYTES as u64 {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' length {} out of bounds",
+                cfg_path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_PROFILE_DOC_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            (
+                2,
+                format!(
+                    "HOST_GLOBAL_REVIEW_CONFIG_INVALID: read '{}': {e}",
+                    cfg_path.display()
+                ),
+            )
+        })?;
+    if raw.is_empty() || raw.len() > MAX_PROFILE_DOC_BYTES {
+        return Err((
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: '{}' read length {} out of bounds",
+                cfg_path.display(),
+                raw.len()
+            ),
+        ));
+    }
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let doc = parse_restricted_jcs(trimmed).map_err(|e| {
+        (
+            2,
+            format!(
+                "HOST_GLOBAL_REVIEW_CONFIG_INVALID: JCS parse '{}': {e}",
+                cfg_path.display()
+            ),
+        )
+    })?;
+    let obj = doc.as_object().ok_or_else(|| {
+        (
+            2,
+            "HOST_GLOBAL_REVIEW_CONFIG_INVALID: root must be JSON object".to_string(),
+        )
+    })?;
+    if obj.len() != 1 || obj[0].0 != "auto_commit" {
+        return Err((
+            2,
+            "HOST_GLOBAL_REVIEW_CONFIG_INVALID: object must contain exactly {\"auto_commit\": bool}"
+                .to_string(),
+        ));
+    }
+    let auto_commit = obj[0].1.as_bool().ok_or_else(|| {
+        (
+            2,
+            "HOST_GLOBAL_REVIEW_CONFIG_INVALID: 'auto_commit' must be boolean".to_string(),
+        )
+    })?;
+    Ok(auto_commit)
+}
+
+/// Renders the sanitized staged diff on `stderr` and reads a single `[y/N]` line from `stdin`
+/// using non-restarting `poll` + `read` while the slot cgroup stays `FROZEN` (`SPEC-REV-002..003`).
+/// Returns `"HUMAN_APPROVED"` strictly on `y` / `yes` (case-insensitive); any other input, empty
+/// Enter, `EOF`, I/O error, or `SIGINT`/`SIGTERM`/`SIGHUP` returns `"HUMAN_REJECTED"`.
+fn prompt_interactive_diff_review_while_frozen(rendered_diff: &str) -> &'static str {
+    let mut err = std::io::stderr();
+    if err.write_all(rendered_diff.as_bytes()).is_err()
+        || err
+            .write_all(b"Apply staged changes to workspace? [y/N]: ")
+            .is_err()
+        || err.flush().is_err()
+    {
+        return "HUMAN_REJECTED";
+    }
+
+    let mut line: Vec<u8> = Vec::with_capacity(32);
+    loop {
+        if RECEIVED_TERM_SIGNAL.load(Ordering::SeqCst) != 0 {
+            let _ = err.write_all(b"\n");
+            let _ = err.flush();
+            return "HUMAN_REJECTED";
+        }
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            let errno = unsafe { *libc::__errno_location() };
+            if errno == libc::EINTR {
+                if RECEIVED_TERM_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    let _ = err.write_all(b"\n");
+                    let _ = err.flush();
+                    return "HUMAN_REJECTED";
+                }
+                continue;
+            }
+            return "HUMAN_REJECTED";
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            let mut b = 0u8;
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    &mut b as *mut u8 as *mut libc::c_void,
+                    1,
+                )
+            };
+            if n == 0 {
+                let _ = err.write_all(b"\n");
+                let _ = err.flush();
+                return "HUMAN_REJECTED";
+            }
+            if n < 0 {
+                let errno = unsafe { *libc::__errno_location() };
+                if errno == libc::EINTR {
+                    if RECEIVED_TERM_SIGNAL.load(Ordering::SeqCst) != 0 {
+                        let _ = err.write_all(b"\n");
+                        let _ = err.flush();
+                        return "HUMAN_REJECTED";
+                    }
+                    continue;
+                }
+                return "HUMAN_REJECTED";
+            }
+            if b == b'\n' {
+                break;
+            }
+            if b == 0x04 {
+                let _ = err.write_all(b"\n");
+                let _ = err.flush();
+                return "HUMAN_REJECTED";
+            }
+            if line.len() >= 64 {
+                return "HUMAN_REJECTED";
+            }
+            line.push(b);
+        }
+    }
+
+    if RECEIVED_TERM_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return "HUMAN_REJECTED";
+    }
+    let trimmed = std::str::from_utf8(&line)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if trimmed == "y" || trimmed == "yes" {
+        "HUMAN_APPROVED"
+    } else {
+        "HUMAN_REJECTED"
     }
 }
 
@@ -811,8 +1110,9 @@ impl V2StateConfig {
                 .map(|s| s.to_string())
                 .ok_or_else(|| format!("v2_state_config missing '{k}'"))
         };
-        if req("spec_version")? != SPEC_VERSION_V2 {
-            return Err("v2_state_config spec_version mismatch".to_string());
+        let sv = req("spec_version")?;
+        if sv != SPEC_VERSION_V2 && sv != SPEC_VERSION_V3 {
+            return Err(format!("v2_state_config spec_version mismatch '{sv}'"));
         }
         Ok(Self {
             agent_id: req("agent_id")?,
@@ -909,9 +1209,9 @@ impl DeclarativeRuntimeProfile {
             ));
         }
         let sv = get_str("spec_version")?;
-        if sv != SPEC_VERSION_V2 {
+        if sv != SPEC_VERSION_V2 && sv != SPEC_VERSION_V3 {
             return Err(format!(
-                "unsupported profile spec_version '{sv}' (expected '{SPEC_VERSION_V2}')"
+                "unsupported profile spec_version '{sv}' (expected '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}')"
             ));
         }
         let wire_format = get_str("wire_format")?;
@@ -1241,8 +1541,16 @@ fn resolve_profile_path(name_or_path: &str, profiles_dir: Option<&Path>) -> Resu
 // V2 Policy File Loader
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+struct V3CommitReviewPolicy {
+    allow_auto_commit: bool,
+    require_human_approval_above_bytes: Option<i64>,
+    require_human_approval_above_files: Option<i64>,
+}
+
 struct V2RunPolicy {
     contract: TaskProvenanceSinkContract,
+    commit_review_policy: Option<V3CommitReviewPolicy>,
     allowed_shell_interpreters: Vec<String>,
     shell_privileged: bool,
     shell_write_class: V2WriteClass,
@@ -1389,6 +1697,51 @@ fn load_v2_policy_strict(
         hold_tainted,
     )?;
     let contract = TaskProvenanceSinkContract::from_canonical_bytes(&contract_bytes)?;
+
+    let commit_review_policy = if let Some(crp_val) = find("commit_review_policy") {
+        let crp_obj = crp_val
+            .as_object()
+            .ok_or_else(|| "policy.commit_review_policy must be JSON object".to_string())?;
+        for (k, _) in crp_obj {
+            if !matches!(
+                k.as_str(),
+                "allow_auto_commit"
+                    | "require_human_approval_above_bytes"
+                    | "require_human_approval_above_files"
+            ) {
+                return Err(format!(
+                    "policy.commit_review_policy contains unknown key '{k}'"
+                ));
+            }
+        }
+        let allow_auto_commit = crp_obj
+            .iter()
+            .find(|(k, _)| k == "allow_auto_commit")
+            .and_then(|(_, v)| v.as_bool())
+            .ok_or_else(|| {
+                "policy.commit_review_policy.allow_auto_commit must be boolean".to_string()
+            })?;
+        let parse_opt_nonneg_i64 = |field: &str| -> Result<Option<i64>, String> {
+            match crp_obj.iter().find(|(k, _)| k == field).map(|(_, v)| v) {
+                None | Some(JcsValue::Null) => Ok(None),
+                Some(JcsValue::Integer(n)) if *n >= 0 && *n <= MAX_SAFE_INT => Ok(Some(*n)),
+                Some(_) => Err(format!(
+                    "policy.commit_review_policy.{field} must be non-negative safe integer or null"
+                )),
+            }
+        };
+        let require_human_approval_above_bytes =
+            parse_opt_nonneg_i64("require_human_approval_above_bytes")?;
+        let require_human_approval_above_files =
+            parse_opt_nonneg_i64("require_human_approval_above_files")?;
+        Some(V3CommitReviewPolicy {
+            allow_auto_commit,
+            require_human_approval_above_bytes,
+            require_human_approval_above_files,
+        })
+    } else {
+        None
+    };
 
     let allowed_shell_interpreters = get_str_arr_opt("allowed_shell_interpreters")?;
     let mut shell_privileged = true;
@@ -1586,6 +1939,7 @@ fn load_v2_policy_strict(
 
     Ok(V2RunPolicy {
         contract,
+        commit_review_policy,
         allowed_shell_interpreters,
         shell_privileged,
         shell_write_class,
@@ -1798,8 +2152,12 @@ fn write_v2_bundle_atomic(
         .build_signed_anchor_bytes(anchor_signer)
         .map_err(|e| e.to_string())?;
     anc.push(b'\n');
-    let mut ts = EvidenceLogBuilderV2::build_trust_store_bytes(trust_signers, extra_pubkeys)
-        .map_err(|e| e.to_string())?;
+    let mut ts = EvidenceLogBuilderV2::build_trust_store_bytes_for_version(
+        log.spec_version(),
+        trust_signers,
+        extra_pubkeys,
+    )
+    .map_err(|e| e.to_string())?;
     ts.push(b'\n');
 
     atomic_write_file(&bundle_dir.join("manifest.jcs.json"), &man)?;
@@ -2180,14 +2538,24 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             "--pids-max",
             "--memory-max-bytes",
             "--reentry-step-up-approvals",
+            "--host-global-config",
         ],
         &[
             "--v2",
             "--simulate-crash-after-k-plus-1",
             "--contain-on-peer-anomaly",
+            "--review",
+            "--auto-commit",
         ],
     )
     .map_err(|e| (2, e))?;
+
+    if bools.contains("--review") && bools.contains("--auto-commit") {
+        return Err((
+            2,
+            "CONFLICTING_FLAGS: --review and --auto-commit cannot be combined".to_string(),
+        ));
+    }
 
     if bools.contains("--simulate-crash-after-k-plus-1")
         && env::var("ACDCR_ALLOW_FAULT_INJECTION").as_deref() != Ok("1")
@@ -2209,6 +2577,32 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     let workspace_lowerdir = PathBuf::from(req_map_flag(&flags, "--workspace").map_err(|e| (2, e))?);
     let bundle_out = PathBuf::from(req_map_flag(&flags, "--bundle-out").map_err(|e| (2, e))?);
     validate_non_symlink_dir(&workspace_lowerdir).map_err(|e| (2, e))?;
+
+    // Load optional trusted host-global review configuration strictly outside workspace_lowerdir
+    // (`SPEC-REV-001(2..3)`). Workspace-local configs are NEVER read and are rejected fail-closed.
+    let host_global_cfg_path: Option<PathBuf> = match flags.get("--host-global-config") {
+        Some(raw) => Some(PathBuf::from(raw)),
+        None => match env::var("ACDCR_HOST_GLOBAL_CONFIG") {
+            Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+            _ => None,
+        },
+    };
+    let host_global_auto_commit: Option<bool> = match host_global_cfg_path {
+        Some(ref p) => Some(load_trusted_host_global_review_config(p, &workspace_lowerdir)?),
+        None => None,
+    };
+    let (wants_auto_commit, review_policy_source): (bool, &'static str) =
+        if bools.contains("--auto-commit") {
+            (true, "CLI_AUTO_COMMIT")
+        } else if bools.contains("--review") {
+            (false, "DEFAULT_INTERACTIVE")
+        } else if host_global_auto_commit == Some(true) {
+            (true, "HOST_GLOBAL_CONFIG")
+        } else if host_global_auto_commit == Some(false) {
+            (false, "HOST_GLOBAL_CONFIG")
+        } else {
+            (false, "DEFAULT_INTERACTIVE")
+        };
 
     let cfg = V2StateConfig::load_strict(&state_dir.join("v2_state_config.jcs.json"))
         .map_err(|e| (2, e))?;
@@ -2402,10 +2796,13 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     .map_err(|e| (13, format!("V2_SELF_TEST_FAILED_FAIL_CLOSED: {e}")))?;
     let supervisor = Arc::new(supervisor_raw);
 
-    // 4. Create EvidenceLogBuilderV2 + durable LiveEvidenceSinkV2
+    // 4. Create v0.3-draft EvidenceLogBuilderV2 + durable LiveEvidenceSinkV2
     fs::create_dir_all(&bundle_out)
         .map_err(|e| (2, format!("create bundle_out {}: {e}", bundle_out.display())))?;
-    let mut init_log = EvidenceLogBuilderV2::new(
+    let (_, _, workspace_baseline_tree_sha256) =
+        walk_lowerdir_canonical_tree_v2(&workspace_lowerdir)
+            .map_err(|e| (2, format!("walk baseline workspace lowerdir: {e}")))?;
+    let mut init_log = EvidenceLogBuilderV2::new_v3(
         &spec.bundle_id,
         &spec.session_id,
         &spec.run_id,
@@ -2413,6 +2810,69 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &spec.agent_id,
         now_ms,
     );
+
+    // seq = 0: policy_authority RUN_LEASE_ISSUED
+    init_log
+        .append_signed_event(
+            &signers.policy,
+            EventType::RunLeaseIssued,
+            vec![
+                ("lease_id".to_string(), JcsValue::String(spec.lease_id.clone())),
+                ("slot_id".to_string(), JcsValue::String(spec.slot_id.clone())),
+                (
+                    "workspace_baseline_tree_sha256".to_string(),
+                    JcsValue::String(workspace_baseline_tree_sha256),
+                ),
+            ],
+        )
+        .map_err(|e| (13, e.to_string()))?;
+
+    // seq = 1: policy_authority CAPABILITY_CONTRACT_BOUND (+ optional commit_review_policy)
+    let mut contract_payload = vec![
+        (
+            "contract_id".to_string(),
+            JcsValue::String(v2_policy.contract.contract_id.clone()),
+        ),
+        (
+            "ruleset_hash".to_string(),
+            JcsValue::String(v2_policy.contract.ruleset_hash.clone()),
+        ),
+    ];
+    if let Some(crp) = v2_policy.commit_review_policy {
+        contract_payload.insert(
+            0,
+            (
+                "commit_review_policy".to_string(),
+                JcsValue::Object(vec![
+                    (
+                        "allow_auto_commit".to_string(),
+                        JcsValue::Bool(crp.allow_auto_commit),
+                    ),
+                    (
+                        "require_human_approval_above_bytes".to_string(),
+                        match crp.require_human_approval_above_bytes {
+                            Some(v) => JcsValue::Integer(v),
+                            None => JcsValue::Null,
+                        },
+                    ),
+                    (
+                        "require_human_approval_above_files".to_string(),
+                        match crp.require_human_approval_above_files {
+                            Some(v) => JcsValue::Integer(v),
+                            None => JcsValue::Null,
+                        },
+                    ),
+                ]),
+            ),
+        );
+    }
+    init_log
+        .append_signed_event(
+            &signers.policy,
+            EventType::CapabilityContractBound,
+            contract_payload,
+        )
+        .map_err(|e| (13, e.to_string()))?;
 
     if matches!(
         containment.current_state(),
@@ -2785,11 +3245,18 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &signers.detector,
     ];
 
-    // If clean so far: FIRST freeze cgroup.freeze=1 (confirming frozen 1 without killing/thawing)
-    // and inspect upperdir while frozen; ONLY if upperdir passes inspection do we quiesce/unmount
-    // and enter VERIFIED_COMMIT. Any failure routes cleanly to finish_containment_and_atomic_discard!
+    // If clean so far (`SPEC-REV-001..004`):
+    // 1. Freeze cgroup.freeze=1 (independently confirming `frozen 1` via O_NOFOLLOW|O_NONBLOCK)
+    //    strictly BEFORE inspecting upperdir, computing diff, or prompting the operator.
+    // 2. Verify pinned lowerdir integrity (0 drift from spawn) and run upperdir sanitization,
+    //    protected-path defaults (`SPEC-PROT-001`), and blast-radius caps.
+    // 3. Compute canonical staged changeset & `staged_diff_sha256`.
+    // 4. While cgroup remains FROZEN, evaluate auto-commit policy thresholds OR render bounded
+    //    ANSI-sanitized pinned-fd diff and prompt `[y/N]` on interactive TTY (fail-closed on non-TTY).
+    // 5. Quiesce/unmount overlay slot before committing `seq = K` review decision.
     let mut slot_already_quiesced = false;
     let mut quiescence_opt = None;
+    let mut review_record_opt: Option<V3PreCommitReviewRecord> = None;
     let mut containment_reason = if !workers_joined_cleanly {
         "GATEWAY_WORKER_JOIN_TIMEOUT"
     } else {
@@ -2798,39 +3265,138 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
     if !must_contain {
         match supervisor.freeze_scope_bounded(&spec.scope_id, slot.agent_pid, 2_000) {
             Ok(fr) if fr.frozen_confirmed => {
-                match inspect_upperdir_for_commit_with_lowerdir(
-                    &slot.upperdir,
-                    &slot.lowerdir_pre_entries,
-                    &v2_policy.workspace_commit_policy,
-                    &HashSet::new(),
-                ) {
-                    Ok(insp) if insp.commit_allowed() => {
-                        match supervisor.quiesce_and_unmount_overlay_slot(&mut slot, false) {
-                            Ok(q) => {
-                                slot_already_quiesced = true;
-                                quiescence_opt = Some(q);
+                match walk_lowerdir_pinned_fd_canonical_tree_v2(slot.lowerdir_opath_fd.as_raw_fd()) {
+                    Ok((pinned_lower_entries, _, pinned_lower_sha))
+                        if pinned_lower_sha == slot.lowerdir_pre_tree_sha256 =>
+                    {
+                        match inspect_upperdir_for_commit_with_lowerdir(
+                            &slot.upperdir,
+                            &pinned_lower_entries,
+                            &v2_policy.workspace_commit_policy,
+                            &HashSet::new(),
+                        ) {
+                            Ok(insp) if insp.commit_allowed() => {
+                                match compute_canonical_staged_changeset_v3(
+                                    &pinned_lower_entries,
+                                    &insp.upperdir_entries,
+                                    &slot.lowerdir_pre_tree_sha256,
+                                    &insp.upperdir_diff_sha256,
+                                ) {
+                                    Ok(changeset) => {
+                                        let review_decision_res: Result<&'static str, &'static str> =
+                                            if wants_auto_commit {
+                                                let threshold_exceeded = v2_policy
+                                                    .commit_review_policy
+                                                    .is_some_and(|crp| {
+                                                        !crp.allow_auto_commit
+                                                            || crp
+                                                                .require_human_approval_above_files
+                                                                .is_some_and(|max_f| {
+                                                                    changeset
+                                                                        .staged_modified_files_count
+                                                                        > max_f
+                                                                })
+                                                            || crp
+                                                                .require_human_approval_above_bytes
+                                                                .is_some_and(|max_b| {
+                                                                    changeset.staged_modified_bytes
+                                                                        > max_b
+                                                                })
+                                                    });
+                                                if threshold_exceeded {
+                                                    Err("AUTO_COMMIT_POLICY_THRESHOLD_EXCEEDED")
+                                                } else {
+                                                    Ok("AUTO_COMMIT")
+                                                }
+                                            } else {
+                                                let is_interactive_tty = unsafe {
+                                                    libc::isatty(libc::STDIN_FILENO) == 1
+                                                        && libc::isatty(libc::STDOUT_FILENO) == 1
+                                                        && libc::isatty(libc::STDERR_FILENO) == 1
+                                                };
+                                                if !is_interactive_tty {
+                                                    Err("NON_TTY_INTERACTIVE_REVIEW_REQUIRED")
+                                                } else {
+                                                    match render_pinned_staged_diff_for_terminal(
+                                                        slot.lowerdir_opath_fd.as_raw_fd(),
+                                                        &slot.upperdir,
+                                                        &changeset,
+                                                        &v2_policy.workspace_commit_policy,
+                                                        MAX_RENDERED_DIFF_BYTES,
+                                                        MAX_RENDERED_FILE_LINES,
+                                                    ) {
+                                                        Ok(rendered) => Ok(
+                                                            prompt_interactive_diff_review_while_frozen(
+                                                                &rendered,
+                                                            ),
+                                                        ),
+                                                        Err(_) => Err("STAGED_DIFF_RENDER_FAILED"),
+                                                    }
+                                                }
+                                            };
+
+                                        match review_decision_res {
+                                            Ok(decision) => {
+                                                review_record_opt = Some(V3PreCommitReviewRecord {
+                                                    review_decision: decision.to_string(),
+                                                    review_policy_source: review_policy_source
+                                                        .to_string(),
+                                                    staged_diff_sha256: changeset
+                                                        .staged_diff_sha256,
+                                                    review_timestamp_utc: format_rfc3339_utc_ms(
+                                                        wall_unix_ms(),
+                                                    ),
+                                                    staged_modified_files_count: changeset
+                                                        .staged_modified_files_count,
+                                                    staged_modified_bytes: changeset
+                                                        .staged_modified_bytes,
+                                                });
+                                                match supervisor
+                                                    .quiesce_and_unmount_overlay_slot(&mut slot, false)
+                                                {
+                                                    Ok(q) => {
+                                                        slot_already_quiesced = true;
+                                                        quiescence_opt = Some(q);
+                                                    }
+                                                    Err(_) => {
+                                                        must_contain = true;
+                                                        containment_reason = "SLOT_QUIESCENCE_FAILED";
+                                                    }
+                                                }
+                                            }
+                                            Err(reason) => {
+                                                must_contain = true;
+                                                containment_reason = reason;
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        must_contain = true;
+                                        containment_reason = "STAGED_CHANGESET_COMPUTE_FAILED";
+                                    }
+                                }
+                            }
+                            Ok(insp) => {
+                                must_contain = true;
+                                containment_reason = if insp.blast_radius_exceeded {
+                                    "UPPERDIR_BLAST_RADIUS_EXCEEDED"
+                                } else if insp.protected_paths_violated {
+                                    "UPPERDIR_PROTECTED_PATH_VIOLATION"
+                                } else if insp.hard_entry_type_violated {
+                                    "UPPERDIR_FORBIDDEN_ENTRY_OR_XATTR"
+                                } else {
+                                    "UPPERDIR_VALIDATION_FAILED"
+                                };
                             }
                             Err(_) => {
                                 must_contain = true;
-                                containment_reason = "SLOT_QUIESCENCE_FAILED";
+                                containment_reason = "UPPERDIR_INSPECTION_FAILED";
                             }
                         }
                     }
-                    Ok(insp) => {
+                    _ => {
                         must_contain = true;
-                        containment_reason = if insp.blast_radius_exceeded {
-                            "UPPERDIR_BLAST_RADIUS_EXCEEDED"
-                        } else if insp.protected_paths_violated {
-                            "UPPERDIR_PROTECTED_PATH_VIOLATION"
-                        } else if insp.hard_entry_type_violated {
-                            "UPPERDIR_FORBIDDEN_ENTRY_OR_XATTR"
-                        } else {
-                            "UPPERDIR_VALIDATION_FAILED"
-                        };
-                    }
-                    Err(_) => {
-                        must_contain = true;
-                        containment_reason = "UPPERDIR_INSPECTION_FAILED";
+                        containment_reason = "LOWERDIR_PRE_COMMIT_DRIFT";
                     }
                 }
             }
@@ -2843,32 +3409,86 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
 
     if !must_contain {
         // =====================================================================
-        // CLEAN EXIT -> ACYCLIC `K -> K + 1 -> K + 2` `VERIFIED_COMMIT`
-        // Every post-quiesce failure BEFORE K + 2 promotion routes cleanly to
-        // `finish_containment_and_atomic_discard` (never skipping containment!).
+        // CLEAN EXIT -> ACYCLIC `v0.3-draft` `K -> K + 1 -> K + 2`
+        // (`VERIFIED_COMMIT` on HUMAN_APPROVED / AUTO_COMMIT, or monotonic
+        // containment + `ATOMIC_DISCARD` with `staged_obs_seq: K` on HUMAN_REJECTED).
         // =====================================================================
         let quiescence = quiescence_opt.expect("quiescence captured on clean exit");
-        let pre_promote_res: Result<(acdcr_supervisor::PreCommitStageReceipt, i64), (&'static str, String)> = (|| {
-            let staged = {
-                let mut sink = live_sink.lock().unwrap();
-                supervisor
-                    .stage_pre_commit_overlay_at_k(
-                        &slot,
-                        &quiescence,
-                        &v2_policy.workspace_commit_policy,
-                        &HashSet::new(),
-                        &mut sink.builder,
-                    )
-                    .map_err(|err| {
-                        let r = if err.to_string().contains("UPPERDIR_BLAST_RADIUS_EXCEEDED") {
-                            "UPPERDIR_BLAST_RADIUS_EXCEEDED"
-                        } else {
-                            "PRE_COMMIT_STAGING_FAILED"
-                        };
-                        (r, err.to_string())
-                    })?
-            };
+        let review_record = review_record_opt.expect("v3 review record captured on clean exit");
 
+        let staged_res = {
+            let mut sink = live_sink.lock().unwrap();
+            supervisor
+                .stage_pre_commit_overlay_at_k_v3(
+                    &slot,
+                    &quiescence,
+                    &v2_policy.workspace_commit_policy,
+                    &HashSet::new(),
+                    &review_record,
+                    &mut sink.builder,
+                )
+                .map_err(|err| {
+                    let r = if err.to_string().contains("UPPERDIR_BLAST_RADIUS_EXCEEDED") {
+                        "UPPERDIR_BLAST_RADIUS_EXCEEDED"
+                    } else if err.to_string().contains("STAGED_DIFF") {
+                        "STAGED_DIFF_TOCTOU_MISMATCH"
+                    } else {
+                        "PRE_COMMIT_STAGING_FAILED"
+                    };
+                    (r, err.to_string())
+                })
+        };
+        let staged = match staged_res {
+            Ok(s) => s,
+            Err((reason, _detail)) => {
+                return finish_containment_and_atomic_discard(
+                    &spec,
+                    &state_dir,
+                    &bundle_out,
+                    &run_scratch,
+                    &preserve_run_scratch,
+                    &v2_policy.workspace_commit_policy,
+                    &mut containment,
+                    &supervisor,
+                    &mut slot,
+                    slot_already_quiesced,
+                    None,
+                    &live_sink,
+                    &signers,
+                    &trust_signers,
+                    &extra_pub,
+                    &profile.profile_id,
+                    reason,
+                );
+            }
+        };
+
+        // Operator rejected staged diff (decline / Enter / EOF / SIGINT / SIGTERM / SIGHUP):
+        // omit WORKSPACE_COMMIT_ATTESTED and complete monotonic containment -> ATOMIC_DISCARD
+        // referencing `staged_obs_seq: K` (`SPEC-REV-003(5)`, `SPEC-REV-005(6)`).
+        if review_record.review_decision == "HUMAN_REJECTED" {
+            return finish_containment_and_atomic_discard(
+                &spec,
+                &state_dir,
+                &bundle_out,
+                &run_scratch,
+                &preserve_run_scratch,
+                &v2_policy.workspace_commit_policy,
+                &mut containment,
+                &supervisor,
+                &mut slot,
+                slot_already_quiesced,
+                Some(staged.staged_obs_seq),
+                &live_sink,
+                &signers,
+                &trust_signers,
+                &extra_pub,
+                &profile.profile_id,
+                "INTERACTIVE_DIFF_REVIEW_REJECTED",
+            );
+        }
+
+        let pre_promote_res: Result<i64, (&'static str, String)> = (|| {
             // Write pre-commit bundle 0..=K so separate-process recovery verifier can verify offline
             {
                 let mut sink = live_sink.lock().unwrap();
@@ -3026,6 +3646,8 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
                     || p_str("lowerdir_pre_tree_sha256")? != staged.lowerdir_pre_tree_sha256
                     || p_str("upperdir_diff_sha256")? != staged.upperdir_diff_sha256
                     || p_str("expected_post_tree_sha256")? != staged.expected_post_tree_sha256
+                    || p_str("staged_diff_sha256")? != review_record.staged_diff_sha256
+                    || p_str("verified_review_decision")? != review_record.review_decision
                     || p_bool("protected_paths_violated")?
                 {
                     return Err(
@@ -3051,10 +3673,10 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
             })()
             .map_err(|e| ("INVALID_K1_COMMIT_ATTESTATION", e))?;
 
-            Ok((staged, k1_seq))
+            Ok(k1_seq)
         })();
 
-        let (staged, k1_seq) = match pre_promote_res {
+        let k1_seq = match pre_promote_res {
             Ok(v) => v,
             Err((reason, _detail)) => {
                 return finish_containment_and_atomic_discard(
@@ -3068,6 +3690,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
                     &supervisor,
                     &mut slot,
                     slot_already_quiesced,
+                    Some(staged.staged_obs_seq),
                     &live_sink,
                     &signers,
                     &trust_signers,
@@ -3178,6 +3801,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
                     &supervisor,
                     &mut slot,
                     slot_already_quiesced,
+                    Some(staged.staged_obs_seq),
                     &live_sink,
                     &signers,
                     &trust_signers,
@@ -3214,10 +3838,22 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
                 JcsValue::String(disp.lowerdir_pre_tree_sha256),
             ),
             ("profile_id".to_string(), JcsValue::String(profile.profile_id)),
+            (
+                "review_decision".to_string(),
+                JcsValue::String(review_record.review_decision),
+            ),
+            (
+                "review_policy_source".to_string(),
+                JcsValue::String(review_record.review_policy_source),
+            ),
             ("run_id".to_string(), JcsValue::String(spec.run_id)),
             ("session_id".to_string(), JcsValue::String(spec.session_id)),
             ("slot_id".to_string(), JcsValue::String(spec.slot_id)),
-            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+            ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V3.to_string())),
+            (
+                "staged_diff_sha256".to_string(),
+                JcsValue::String(review_record.staged_diff_sha256),
+            ),
         ]);
         let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
         println!("{}", String::from_utf8_lossy(&sb));
@@ -3238,6 +3874,7 @@ pub fn cmd_run_v2(args: &[String]) -> Result<(), (i32, String)> {
         &supervisor,
         &mut slot,
         slot_already_quiesced,
+        None,
         &live_sink,
         &signers,
         &trust_signers,
@@ -3259,6 +3896,7 @@ fn finish_containment_and_atomic_discard(
     supervisor: &Arc<OsSupervisor>,
     slot: &mut ActiveOverlaySlot,
     slot_already_quiesced: bool,
+    staged_obs_seq: Option<i64>,
     live_sink: &Arc<Mutex<LiveEvidenceSinkV2>>,
     signers: &V2HostSigners,
     trust_signers: &[&DomainSigner],
@@ -3359,7 +3997,7 @@ fn finish_containment_and_atomic_discard(
         // Execute ATOMIC_DISCARD strictly via spawn-pinned lowerdir fd, verifying lowerdir_post ==
         // lowerdir_pre BEFORE deleting upperdir/workdir. On lowerdir drift, flush the signed
         // failure disposition and preserve run_scratch/upperdir for forensics.
-        let disp = match supervisor.execute_atomic_discard_disposition(
+        let disp = match supervisor.execute_atomic_discard_disposition_with_staged_obs(
             &spec.scope_id,
             &slot.lowerdir,
             slot.lowerdir_opath_fd.as_raw_fd(),
@@ -3369,6 +4007,7 @@ fn finish_containment_and_atomic_discard(
             &snap_insp.upperdir_diff_sha256,
             snap_insp.modified_files_count,
             snap_insp.whiteouts_count,
+            staged_obs_seq,
             &mut sink.builder,
         ) {
             Ok(d) => d,
@@ -3439,7 +4078,7 @@ fn finish_containment_and_atomic_discard(
         ("session_id".to_string(), JcsValue::String(spec.session_id.clone())),
         ("slot_id".to_string(), JcsValue::String(spec.slot_id.clone())),
         ("snapshot_sha256".to_string(), JcsValue::String(snapshot_sha256)),
-        ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+        ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V3.to_string())),
     ]);
     let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
     println!("{}", String::from_utf8_lossy(&sb));
@@ -3611,6 +4250,15 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
             .map(|s| s.to_string())
             .ok_or_else(|| (11, format!("pre-recovery manifest missing '{k}'")))
     };
+    let pre_spec_version = mstr("spec_version")?;
+    if pre_spec_version != SPEC_VERSION_V2 && pre_spec_version != SPEC_VERSION_V3 {
+        return Err((
+            11,
+            format!(
+                "pre-recovery manifest spec_version '{pre_spec_version}' must be '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}'"
+            ),
+        ));
+    }
     let bundle_id = mstr("bundle_id")?;
     let session_id = mstr("session_id")?;
     let run_id = mstr("run_id")?;
@@ -3663,7 +4311,8 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         &slot_id,
         &agent_id,
         created_at_unix_ms,
-    );
+    )
+    .with_spec_version(&pre_spec_version);
     for raw_line in pre_events_bytes.split(|&b| b == b'\n') {
         if raw_line.is_empty() {
             continue;
@@ -3837,7 +4486,7 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         merged_quarantined_hashes.insert(h.to_ascii_lowercase());
     }
     let oob_q_state = V2OobQuarantineState {
-        spec_version: SPEC_VERSION_V2.to_string(),
+        spec_version: pre_spec_version.clone(),
         agent_id: agent_id.clone(),
         source_containment_epoch: parsed_auth.containment_epoch,
         target_containment_epoch: parsed_auth.containment_epoch.saturating_add(1),
@@ -3935,7 +4584,7 @@ pub fn cmd_recover_v2(args: &[String]) -> Result<(), (i32, String)> {
         ),
         ("recovery_operation_id".to_string(), JcsValue::String(recovery_op_id)),
         ("restored_baseline_hash".to_string(), JcsValue::String(restored_baseline_hash)),
-        ("spec_version".to_string(), JcsValue::String(SPEC_VERSION_V2.to_string())),
+        ("spec_version".to_string(), JcsValue::String(pre_spec_version)),
     ]);
     let sb = to_canonical_bytes(&summary).map_err(|e| (10, e.to_string()))?;
     println!("{}", String::from_utf8_lossy(&sb));

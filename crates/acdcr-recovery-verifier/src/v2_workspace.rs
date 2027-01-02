@@ -13,7 +13,7 @@ use acdcr_custody::{validate_local_seed_assurance, CustodyKeyRegistry};
 use acdcr_evidence::writer::{DomainSigner, EvidenceLogBuilderV2};
 use acdcr_evidence::{
     compute_record_hash, verify_bundle_inputs_with_blobs, BundleRawInputs, EventType,
-    ObservedBlob, TrustDomain, SPEC_VERSION, SPEC_VERSION_V2,
+    ObservedBlob, TrustDomain, SPEC_VERSION, SPEC_VERSION_V2, SPEC_VERSION_V3,
 };
 use acdcr_jcs::{
     parse_wire_canonical_doc, parse_wire_canonical_ndjson, to_canonical_bytes, JcsValue,
@@ -65,6 +65,10 @@ pub struct WorkspaceCommitAttestationResult {
     pub write_summary_must_compensate: i64,
     pub write_summary_compensated: i64,
     pub write_summary_unknown: i64,
+}
+
+fn is_v2_or_v3_spec(sv: &str) -> bool {
+    sv == SPEC_VERSION_V2 || sv == SPEC_VERSION_V3
 }
 
 fn find_field<'a>(obj: &'a [(String, JcsValue)], key: &str) -> Option<&'a JcsValue> {
@@ -139,10 +143,10 @@ fn verify_v2_recovery_signer_in_trust_store(
         .as_object()
         .ok_or_else(|| VerifierRejection::new(11, "trust_store must be JSON object"))?;
     let sv = req_str_field(ts_obj, "spec_version", "trust_store")?;
-    if sv != SPEC_VERSION_V2 {
+    if !is_v2_or_v3_spec(sv) {
         return Err(VerifierRejection::new(
             11,
-            format!("trust_store.spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+            format!("trust_store.spec_version '{sv}' must be '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}'"),
         ));
     }
     let keys = find_field(ts_obj, "keys")
@@ -241,17 +245,21 @@ pub fn attest_workspace_commit_v2(
         .as_object()
         .ok_or_else(|| VerifierRejection::new(11, "manifest must be JSON object"))?;
     let spec_ver = req_str_field(man_obj, "spec_version", "manifest")?;
-    if spec_ver != SPEC_VERSION_V2 {
+    if !is_v2_or_v3_spec(spec_ver) {
         return Err(VerifierRejection::new(
             11,
-            format!("workspace commit attestation requires '{SPEC_VERSION_V2}', got '{spec_ver}'"),
+            format!(
+                "workspace commit attestation requires '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}', got '{spec_ver}'"
+            ),
         ));
     }
+    let is_v3 = spec_ver == SPEC_VERSION_V3;
     let session_id = req_str_field(man_obj, "session_id", "manifest")?;
     let slot_id = req_str_field(man_obj, "slot_id", "manifest")?;
     let agent_id = req_str_field(man_obj, "agent_id", "manifest")?;
 
-    // 2. Scan 0..=K for containment state, verdicts, open LLM streams, UNKNOWN writes & protected paths
+    // 2. Scan 0..=K for containment state, verdicts, open LLM streams, UNKNOWN writes,
+    //    protected paths, and (v0.3-draft) policy_authority commit_review_policy
     let events = parse_wire_canonical_ndjson(events_bytes)
         .map_err(|e| VerifierRejection::new(10, e.to_string()))?;
     if events.is_empty() {
@@ -267,6 +275,7 @@ pub fn attest_workspace_commit_v2(
     let mut unknown_writes: i64 = 0;
     let mut audited_allowed_protected_paths: HashSet<String> = HashSet::new();
     let mut protected_paths_violated = false;
+    let mut active_commit_review_policy: Option<(bool, Option<i64>, Option<i64>)> = None;
 
     for (idx, ev) in events.iter().enumerate() {
         let obj = ev
@@ -278,6 +287,36 @@ pub fn attest_workspace_commit_v2(
             .ok_or_else(|| VerifierRejection::new(11, format!("event[{idx}].payload not object")))?;
 
         match et {
+            "CAPABILITY_CONTRACT_BOUND" if is_v3 => {
+                if let Some(pol) = find_field(payload, "commit_review_policy")
+                    .and_then(|v| v.as_object())
+                {
+                    let allow_auto = req_bool_field(
+                        pol,
+                        "allow_auto_commit",
+                        "capability_contract.commit_review_policy",
+                    )?;
+                    let max_files = match find_field(pol, "require_human_approval_above_files") {
+                        Some(JcsValue::Null) | None => None,
+                        Some(v) => Some(v.as_i64().ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                "commit_review_policy.require_human_approval_above_files must be int/null",
+                            )
+                        })?),
+                    };
+                    let max_bytes = match find_field(pol, "require_human_approval_above_bytes") {
+                        Some(JcsValue::Null) | None => None,
+                        Some(v) => Some(v.as_i64().ok_or_else(|| {
+                            VerifierRejection::new(
+                                11,
+                                "commit_review_policy.require_human_approval_above_bytes must be int/null",
+                            )
+                        })?),
+                    };
+                    active_commit_review_policy = Some((allow_auto, max_files, max_bytes));
+                }
+            }
             "CONTAINMENT_STATE_TRANSITION" => {
                 let to_s = req_str_field(payload, "to_state", "containment")?;
                 let st = MonotonicState::from_str(to_s).ok_or_else(|| {
@@ -477,10 +516,66 @@ pub fn attest_workspace_commit_v2(
     let verified_staged_record_hash = report.head_record_hash.clone();
     let k_ts = req_i64_field(k_obj, "timestamp_unix_ms", "head_event")?;
 
+    // v0.3-draft (`ACDCR-SPEC-13` `SPEC-REV-004..005`): validate review_decision & policy thresholds
+    let v3_review_binding: Option<(String, String)> = if is_v3 {
+        let rev_dec = req_str_field(k_payload, "review_decision", "head_event.payload")?;
+        let staged_diff_sha =
+            req_hex64_field(k_payload, "staged_diff_sha256", "head_event.payload")?.to_string();
+        let staged_files =
+            req_i64_field(k_payload, "staged_modified_files_count", "head_event.payload")?;
+        let staged_bytes =
+            req_i64_field(k_payload, "staged_modified_bytes", "head_event.payload")?;
+        if rev_dec == "HUMAN_REJECTED" {
+            return Err(VerifierRejection::new(
+                11,
+                "REFUSED_COMMIT: seq=K pre_commit_overlay_staged has review_decision='HUMAN_REJECTED' (SPEC-REV-005)",
+            ));
+        }
+        if rev_dec != "HUMAN_APPROVED" && rev_dec != "AUTO_COMMIT" {
+            return Err(VerifierRejection::new(
+                11,
+                format!("REFUSED_COMMIT: invalid review_decision '{rev_dec}'"),
+            ));
+        }
+        if rev_dec == "AUTO_COMMIT" {
+            if let Some((allow_auto, max_files, max_bytes)) = active_commit_review_policy {
+                if !allow_auto {
+                    return Err(VerifierRejection::new(
+                        11,
+                        "REFUSED_COMMIT: AUTO_COMMIT prohibited by commit_review_policy.allow_auto_commit=false (SPEC-REV-005)",
+                    ));
+                }
+                if let Some(mf) = max_files {
+                    if staged_files > mf {
+                        return Err(VerifierRejection::new(
+                            11,
+                            format!(
+                                "REFUSED_COMMIT: AUTO_COMMIT staged_modified_files_count ({staged_files}) exceeds require_human_approval_above_files ({mf})"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(mb) = max_bytes {
+                    if staged_bytes > mb {
+                        return Err(VerifierRejection::new(
+                            11,
+                            format!(
+                                "REFUSED_COMMIT: AUTO_COMMIT staged_modified_bytes ({staged_bytes}) exceeds require_human_approval_above_bytes ({mb})"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Some((staged_diff_sha, rev_dec.to_string()))
+    } else {
+        None
+    };
+
     // 4. Construct & sign wire-canonical WORKSPACE_COMMIT_ATTESTED for seq = K + 1
     let seq_k_plus_1 = k_seq + 1;
     let rec_ts = attested_at_unix_ms.max(k_ts + 10);
-    let payload_val = JcsValue::Object(vec![
+    let mut payload_fields = vec![
         (
             "attested_at_unix_ms".to_string(),
             JcsValue::Integer(attested_at_unix_ms),
@@ -502,28 +597,41 @@ pub fn attest_workspace_commit_v2(
             "scope_id".to_string(),
             JcsValue::String(expected_scope_id.to_string()),
         ),
-        (
-            "upperdir_diff_sha256".to_string(),
-            JcsValue::String(upperdir_diff_sha256.clone()),
-        ),
-        (
-            "verified_staged_record_hash".to_string(),
-            JcsValue::String(verified_staged_record_hash.clone()),
-        ),
-        ("verified_staged_seq".to_string(), JcsValue::Integer(k_seq)),
-        (
-            "write_summary".to_string(),
-            JcsValue::Object(vec![
-                ("compensated".to_string(), JcsValue::Integer(compensated)),
-                (
-                    "must_compensate".to_string(),
-                    JcsValue::Integer(must_compensate),
-                ),
-                ("safe_to_keep".to_string(), JcsValue::Integer(safe_to_keep)),
-                ("unknown".to_string(), JcsValue::Integer(unknown_writes)),
-            ]),
-        ),
-    ]);
+    ];
+    if let Some((ref diff_sha, _)) = v3_review_binding {
+        payload_fields.push((
+            "staged_diff_sha256".to_string(),
+            JcsValue::String(diff_sha.clone()),
+        ));
+    }
+    payload_fields.push((
+        "upperdir_diff_sha256".to_string(),
+        JcsValue::String(upperdir_diff_sha256.clone()),
+    ));
+    if let Some((_, ref ver_dec)) = v3_review_binding {
+        payload_fields.push((
+            "verified_review_decision".to_string(),
+            JcsValue::String(ver_dec.clone()),
+        ));
+    }
+    payload_fields.push((
+        "verified_staged_record_hash".to_string(),
+        JcsValue::String(verified_staged_record_hash.clone()),
+    ));
+    payload_fields.push(("verified_staged_seq".to_string(), JcsValue::Integer(k_seq)));
+    payload_fields.push((
+        "write_summary".to_string(),
+        JcsValue::Object(vec![
+            ("compensated".to_string(), JcsValue::Integer(compensated)),
+            (
+                "must_compensate".to_string(),
+                JcsValue::Integer(must_compensate),
+            ),
+            ("safe_to_keep".to_string(), JcsValue::Integer(safe_to_keep)),
+            ("unknown".to_string(), JcsValue::Integer(unknown_writes)),
+        ]),
+    ));
+    let payload_val = JcsValue::Object(payload_fields);
 
     let unsigned = JcsValue::Object(vec![
         ("agent_id".to_string(), JcsValue::String(agent_id.to_string())),
@@ -549,7 +657,7 @@ pub fn attest_workspace_commit_v2(
         ("slot_id".to_string(), JcsValue::String(slot_id.to_string())),
         (
             "spec_version".to_string(),
-            JcsValue::String(SPEC_VERSION_V2.to_string()),
+            JcsValue::String(spec_ver.to_string()),
         ),
         ("timestamp_unix_ms".to_string(), JcsValue::Integer(rec_ts)),
         (
@@ -994,6 +1102,7 @@ impl ContainmentController {
         // Verify the embedded recovery_verifier-signed in-log RECOVERY_ATTESTATION record
         verify_v2_in_log_recovery_record(
             parsed.in_log_attestation_line.as_bytes(),
+            log.spec_version(),
             trusted_recovery_key_id,
             trusted_recovery_vk,
             expected_session_id,
@@ -1005,7 +1114,7 @@ impl ContainmentController {
         )?;
 
         let consumed_rec = RecoveryOpsRecord {
-            spec_version: SPEC_VERSION_V2.to_string(),
+            spec_version: parsed.spec_version.clone(),
             recovery_operation_id: parsed.recovery_operation_id.clone(),
             original_agent_id: parsed.original_agent_id.clone(),
             pre_recovery_run_id: parsed.run_id.clone(),
@@ -1118,10 +1227,12 @@ impl V2RecoveryRequest {
             .as_object()
             .ok_or_else(|| VerifierRejection::new(11, "v2 recovery request must be JSON object"))?;
         let sv = req_str_field(obj, "spec_version", "v2_recovery_request")?;
-        if sv != SPEC_VERSION_V2 {
+        if !is_v2_or_v3_spec(sv) {
             return Err(VerifierRejection::new(
                 11,
-                format!("v2_recovery_request.spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+                format!(
+                    "v2_recovery_request.spec_version '{sv}' must be '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}'"
+                ),
             ));
         }
         let attested_at_unix_ms = req_i64_field(obj, "attested_at_unix_ms", "v2_recovery_request")?;
@@ -1251,7 +1362,7 @@ pub fn parse_v2_recovery_ops_ndjson(bytes: &[u8]) -> Result<Vec<RecoveryOpsRecor
             VerifierRejection::new(11, format!("recovery_ops[{idx}] must be JSON object"))
         })?;
         let sv = req_str_field(obj, "spec_version", "recovery_ops")?;
-        if sv != SPEC_VERSION && sv != SPEC_VERSION_V2 {
+        if sv != SPEC_VERSION && !is_v2_or_v3_spec(sv) {
             return Err(VerifierRejection::new(
                 11,
                 format!("recovery_ops[{idx}].spec_version unsupported '{sv}'"),
@@ -1281,8 +1392,10 @@ pub fn parse_v2_recovery_ops_ndjson(bytes: &[u8]) -> Result<Vec<RecoveryOpsRecor
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_v2_in_log_recovery_record(
     raw_line: &[u8],
+    expected_spec_version: &str,
     expected_key_id: &str,
     trusted_recovery_vk: &VerifyingKey,
     expected_session_id: &str,
@@ -1302,7 +1415,7 @@ fn verify_v2_in_log_recovery_record(
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("in-log RECOVERY_ATTESTATION missing '{k}'"))
     };
-    if gstr("spec_version")? != SPEC_VERSION_V2
+    if gstr("spec_version")? != expected_spec_version
         || gstr("event_type")? != "RECOVERY_ATTESTATION"
         || gstr("trust_domain")? != "recovery_verifier"
         || gstr("signer_key_id")? != expected_key_id
@@ -1380,10 +1493,10 @@ pub fn authorize_v2_recovery_bundle(
         .as_object()
         .ok_or_else(|| VerifierRejection::new(11, "manifest must be object"))?;
     let sv = req_str_field(man_obj, "spec_version", "manifest")?;
-    if sv != SPEC_VERSION_V2 {
+    if !is_v2_or_v3_spec(sv) {
         return Err(VerifierRejection::new(
             11,
-            format!("V2 recovery requires '{SPEC_VERSION_V2}', got '{sv}'"),
+            format!("V2/V3 recovery requires '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}', got '{sv}'"),
         ));
     }
     let session_id = req_str_field(man_obj, "session_id", "manifest")?.to_string();
@@ -1740,7 +1853,7 @@ pub fn authorize_v2_recovery_bundle(
         ("slot_id".to_string(), JcsValue::String(slot_id.clone())),
         (
             "spec_version".to_string(),
-            JcsValue::String(SPEC_VERSION_V2.to_string()),
+            JcsValue::String(sv.to_string()),
         ),
         ("timestamp_unix_ms".to_string(), JcsValue::Integer(in_log_ts)),
         (
@@ -1851,7 +1964,7 @@ pub fn authorize_v2_recovery_bundle(
         ("slot_id".to_string(), JcsValue::String(slot_id.clone())),
         (
             "spec_version".to_string(),
-            JcsValue::String(SPEC_VERSION_V2.to_string()),
+            JcsValue::String(sv.to_string()),
         ),
         (
             "workspace_disposition_sha256".to_string(),
@@ -1879,7 +1992,7 @@ pub fn authorize_v2_recovery_bundle(
     let authorization_sha256 = hex::encode(Sha256::digest(&auth_jcs_bytes));
 
     let authorization = V2RecoveryAuthorization {
-        spec_version: SPEC_VERSION_V2.to_string(),
+        spec_version: sv.to_string(),
         recovery_operation_id: req.recovery_operation_id.clone(),
         bundle_id: report.bundle_id,
         session_id,
@@ -1910,7 +2023,7 @@ pub fn authorize_v2_recovery_bundle(
     };
 
     let ops_record = RecoveryOpsRecord {
-        spec_version: SPEC_VERSION_V2.to_string(),
+        spec_version: sv.to_string(),
         recovery_operation_id: req.recovery_operation_id,
         original_agent_id: agent_id,
         pre_recovery_run_id: report.run_id,
@@ -2012,10 +2125,12 @@ pub fn parse_and_verify_v2_recovery_authorization(
         .as_object()
         .ok_or_else(|| VerifierRejection::new(11, "v2 recovery auth must be object"))?;
     let sv = req_str_field(obj, "spec_version", "v2_recovery_auth")?;
-    if sv != SPEC_VERSION_V2 {
+    if !is_v2_or_v3_spec(sv) {
         return Err(VerifierRejection::new(
             11,
-            format!("v2_recovery_auth.spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+            format!(
+                "v2_recovery_auth.spec_version '{sv}' must be '{SPEC_VERSION_V2}' or '{SPEC_VERSION_V3}'"
+            ),
         ));
     }
     let signer_key_id = req_str_field(obj, "signer_key_id", "v2_recovery_auth")?.to_string();
@@ -2160,6 +2275,16 @@ pub fn attest_v2_recovered_bundle(
     let man_obj = man_doc
         .as_object()
         .ok_or_else(|| VerifierRejection::new(11, "manifest must be object"))?;
+    let man_sv = req_str_field(man_obj, "spec_version", "manifest")?;
+    if !is_v2_or_v3_spec(man_sv) || man_sv != auth.spec_version {
+        return Err(VerifierRejection::new(
+            11,
+            format!(
+                "post-recovery manifest spec_version '{man_sv}' incompatible with authorization spec_version '{}'",
+                auth.spec_version
+            ),
+        ));
+    }
     let bundle_id = req_str_field(man_obj, "bundle_id", "manifest")?;
     let session_id = req_str_field(man_obj, "session_id", "manifest")?;
     let run_id = req_str_field(man_obj, "run_id", "manifest")?;
@@ -2255,7 +2380,7 @@ pub fn attest_v2_recovered_bundle(
         ("slot_id".to_string(), JcsValue::String(slot_id.to_string())),
         (
             "spec_version".to_string(),
-            JcsValue::String(SPEC_VERSION_V2.to_string()),
+            JcsValue::String(man_sv.to_string()),
         ),
         (
             "verified_head_record_hash".to_string(),

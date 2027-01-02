@@ -1755,6 +1755,33 @@ impl UpperdirInspectionReport {
     }
 }
 
+fn segment_wildcard_match(seg: &str, pat: &str) -> bool {
+    let p = pat.as_bytes();
+    let s = seg.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = si;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            si = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub fn match_workspace_pattern(path: &str, pattern: &str) -> bool {
     if let Some(subpat) = pattern.strip_prefix("**/") {
         if match_workspace_pattern(path, subpat) {
@@ -1776,13 +1803,28 @@ pub fn match_workspace_pattern(path: &str, pattern: &str) -> bool {
             false
         }
     } else if let Some(suffix) = pattern.strip_prefix('*') {
-        path.ends_with(suffix)
+        if !suffix.contains('*') && !suffix.contains('/') {
+            path.ends_with(suffix)
+        } else {
+            !path.contains('/') && segment_wildcard_match(path, pattern)
+        }
+    } else if pattern.contains('*') {
+        let p_segs: Vec<&str> = pattern.split('/').collect();
+        let s_segs: Vec<&str> = path.split('/').collect();
+        if p_segs.len() != s_segs.len() {
+            return false;
+        }
+        p_segs
+            .iter()
+            .zip(s_segs.iter())
+            .all(|(ps, ss)| segment_wildcard_match(ss, ps))
     } else {
         path == pattern
     }
 }
 
 const DEFAULT_PROTECTED_PATTERNS: &[&str] = &[
+    // Repository metadata & automation (`SPEC-C2-006(2)`)
     ".git",
     ".git/**",
     "**/.git",
@@ -1820,10 +1862,31 @@ const DEFAULT_PROTECTED_PATTERNS: &[&str] = &[
     "**/.cargo/config.toml",
     "**/.cargo/config",
     ".gdbinit",
+    "**/.gdbinit",
     ".lldbinit",
+    "**/.lldbinit",
+    // Secret & credential material defaults (`SPEC-PROT-001`)
+    ".env",
+    "**/.env",
+    ".env.*",
+    "**/.env.*",
+    ".npmrc",
+    "**/.npmrc",
+    ".pypirc",
+    "**/.pypirc",
+    // Root & nested shell startup / RC files (`SPEC-PROT-001`)
     ".bashrc",
-    ".profile",
+    "**/.bashrc",
+    ".bash_profile",
+    "**/.bash_profile",
     ".zshrc",
+    "**/.zshrc",
+    ".zshenv",
+    "**/.zshenv",
+    ".zprofile",
+    "**/.zprofile",
+    ".profile",
+    "**/.profile",
 ];
 
 pub fn check_protected_workspace_path(
@@ -4978,6 +5041,36 @@ impl OsSupervisor {
         whiteouts_count: i64,
         log: &mut EvidenceLogBuilderV2,
     ) -> Result<OverlayDispositionReceipt, SupervisorError> {
+        self.execute_atomic_discard_disposition_with_staged_obs(
+            scope_id,
+            lowerdir,
+            pinned_lowerdir_fd,
+            upperdir,
+            workdir,
+            lowerdir_pre_tree_sha256,
+            upperdir_diff_sha256,
+            modified_files_count,
+            whiteouts_count,
+            None,
+            log,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_atomic_discard_disposition_with_staged_obs(
+        &self,
+        scope_id: &str,
+        lowerdir: &Path,
+        pinned_lowerdir_fd: RawFd,
+        upperdir: &Path,
+        workdir: &Path,
+        lowerdir_pre_tree_sha256: &str,
+        upperdir_diff_sha256: &str,
+        modified_files_count: i64,
+        whiteouts_count: i64,
+        staged_obs_seq: Option<i64>,
+        log: &mut EvidenceLogBuilderV2,
+    ) -> Result<OverlayDispositionReceipt, SupervisorError> {
         validate_scope_id(scope_id)?;
 
         // Verify st_dev/st_ino match and lowerdir_post == lowerdir_pre via pinned fd BEFORE deleting upperdir/workdir!
@@ -5065,7 +5158,13 @@ impl OsSupervisor {
                 "scope_id".to_string(),
                 JcsValue::String(scope_id.to_string()),
             ),
-            ("staged_obs_seq".to_string(), JcsValue::Null),
+            (
+                "staged_obs_seq".to_string(),
+                match staged_obs_seq {
+                    Some(s) => JcsValue::Integer(s),
+                    None => JcsValue::Null,
+                },
+            ),
             (
                 "upperdir_diff_sha256".to_string(),
                 JcsValue::String(upperdir_diff_sha256.to_string()),
@@ -5172,6 +5271,149 @@ impl OsSupervisor {
             (
                 "scope_id".to_string(),
                 JcsValue::String(scope_id.to_string()),
+            ),
+            (
+                "upperdir_diff_sha256".to_string(),
+                JcsValue::String(inspection.upperdir_diff_sha256.clone()),
+            ),
+        ];
+        let (staged_obs_seq, staged_obs_record_hash) =
+            self.sign_v2_supervisor_event(log, EventType::OsSupervisorObservation, payload)?;
+
+        Ok(PreCommitStageReceipt {
+            staged_obs_seq,
+            staged_obs_record_hash,
+            lowerdir_pre_tree_sha256,
+            upperdir_diff_sha256: inspection.upperdir_diff_sha256.clone(),
+            expected_post_tree_sha256,
+            modified_files_count: inspection.modified_files_count,
+            whiteouts_count: inspection.whiteouts_count,
+            inspection,
+        })
+    }
+
+    /// Acyclic `v0.3-draft` Pre-Commit Staging (`seq = K`, `ACDCR-SPEC-13` `SPEC-REV-004`):
+    /// validates quiescence, spawn-pinned `lowerdir` integrity, `upperdir` sanitization, and
+    /// verifies `review.staged_diff_sha256` against a fresh pinned-fd `compute_canonical_staged_changeset_v3`
+    /// calculation (defeating any TOCTOU drift between review and `seq = K`), then emits the
+    /// 13-field `pre_commit_overlay_staged` observation signed by `os_supervisor`.
+    pub fn stage_pre_commit_overlay_at_k_v3(
+        &self,
+        slot: &ActiveOverlaySlot,
+        quiescence: &QuiescenceReceipt,
+        policy: &WorkspaceCommitPolicy,
+        audited_allowed_protected_paths: &HashSet<String>,
+        review: &V3PreCommitReviewRecord,
+        log: &mut EvidenceLogBuilderV2,
+    ) -> Result<PreCommitStageReceipt, SupervisorError> {
+        let scope_id = slot.scope_id.as_str();
+        validate_scope_id(scope_id)?;
+        if !quiescence.cgroup_frozen_confirmed
+            || !quiescence.cgroup_procs_empty
+            || !quiescence.overlay_merged_unmounted
+        {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "FAIL_CLOSED: cannot stage v0.3 overlay commit before cgroup freeze, cgroup.procs empty, and merged unmounted"
+                    .to_string(),
+            ));
+        }
+
+        let pinned_lower =
+            PinnedWorkspaceRoot::from_pinned_dir_fd(slot.lowerdir_opath_fd.as_raw_fd())?;
+        verify_pinned_lowerdir_matches_path(&pinned_lower, &slot.lowerdir)?;
+        let (lower_entries, _, pinned_lower_sha256) =
+            walk_pinned_workspace_canonical_tree_v2(&pinned_lower)?;
+        if pinned_lower_sha256 != slot.lowerdir_pre_tree_sha256 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "LOWERDIR_PRE_COMMIT_DRIFT: spawn={} != pinned_current={pinned_lower_sha256}",
+                slot.lowerdir_pre_tree_sha256
+            )));
+        }
+        let lowerdir_pre_tree_sha256 = pinned_lower_sha256;
+
+        let inspection = inspect_upperdir_for_commit_with_lowerdir(
+            &slot.upperdir,
+            &lower_entries,
+            policy,
+            audited_allowed_protected_paths,
+        )?;
+        if !inspection.commit_allowed() {
+            if inspection.blast_radius_exceeded {
+                return Err(SupervisorError::ScopeOperationFailed(format!(
+                    "UPPERDIR_BLAST_RADIUS_EXCEEDED (route to ATOMIC_DISCARD): {:?}",
+                    inspection.violations
+                )));
+            }
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "UPPERDIR_VALIDATION_FAILED (route to ATOMIC_DISCARD): {:?}",
+                inspection.violations
+            )));
+        }
+
+        let (_, _, expected_post_tree_sha256) =
+            compute_expected_post_tree_v2(&lower_entries, &inspection.upperdir_entries)?;
+        let fresh_changeset = compute_canonical_staged_changeset_v3(
+            &lower_entries,
+            &inspection.upperdir_entries,
+            &lowerdir_pre_tree_sha256,
+            &inspection.upperdir_diff_sha256,
+        )?;
+        if fresh_changeset.staged_diff_sha256 != review.staged_diff_sha256 {
+            return Err(SupervisorError::ScopeOperationFailed(format!(
+                "STAGED_DIFF_TOCTOU_MISMATCH: reviewed={} != staged={}",
+                review.staged_diff_sha256, fresh_changeset.staged_diff_sha256
+            )));
+        }
+        if fresh_changeset.staged_modified_files_count != review.staged_modified_files_count
+            || fresh_changeset.staged_modified_bytes != review.staged_modified_bytes
+        {
+            return Err(SupervisorError::ScopeOperationFailed(
+                "STAGED_DIFF_COUNT_OR_BYTES_TOCTOU_MISMATCH".to_string(),
+            ));
+        }
+
+        let payload = vec![
+            ("cgroup_procs_empty".to_string(), JcsValue::Bool(true)),
+            (
+                "expected_post_tree_sha256".to_string(),
+                JcsValue::String(expected_post_tree_sha256.clone()),
+            ),
+            (
+                "lowerdir_pre_tree_sha256".to_string(),
+                JcsValue::String(lowerdir_pre_tree_sha256.clone()),
+            ),
+            (
+                "observation_kind".to_string(),
+                JcsValue::String("pre_commit_overlay_staged".to_string()),
+            ),
+            ("overlay_merged_unmounted".to_string(), JcsValue::Bool(true)),
+            (
+                "review_decision".to_string(),
+                JcsValue::String(review.review_decision.clone()),
+            ),
+            (
+                "review_policy_source".to_string(),
+                JcsValue::String(review.review_policy_source.clone()),
+            ),
+            (
+                "review_timestamp_utc".to_string(),
+                JcsValue::String(review.review_timestamp_utc.clone()),
+            ),
+            (
+                "scope_id".to_string(),
+                JcsValue::String(scope_id.to_string()),
+            ),
+            (
+                "staged_diff_sha256".to_string(),
+                JcsValue::String(review.staged_diff_sha256.clone()),
+            ),
+            (
+                "staged_modified_bytes".to_string(),
+                JcsValue::Integer(review.staged_modified_bytes),
+            ),
+            (
+                "staged_modified_files_count".to_string(),
+                JcsValue::Integer(review.staged_modified_files_count),
             ),
             (
                 "upperdir_diff_sha256".to_string(),
@@ -5317,3 +5559,829 @@ impl OsSupervisor {
 /// Ensures unused imports do not trigger `-D warnings` if refactored.
 #[allow(dead_code)]
 fn _assert_io_traits_used(_: ErrorKind, _: &mut dyn Read) {}
+
+// ---------------------------------------------------------------------------
+// `v0.3-draft` Canonical Staged Changeset, Pinned-FD Unified Diff &
+// Terminal-Escape Sanitizer (`ACDCR-SPEC-13` `SPEC-REV-003` & `SPEC-REV-004`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_RENDERED_DIFF_BYTES: usize = 262_144;
+pub const MAX_RENDERED_FILE_LINES: usize = 500;
+pub const MAX_DIFF_READ_FILE_BYTES: usize = 1_048_576;
+
+const STAGED_DIFF_V3_SCHEMA: &str = "acdcr-staged-diff-v3";
+const STAGED_DIFF_V3_DOMAIN_PREFIX: &[u8] = b"ACDCR-STAGED-DIFF-V3\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+impl StagedChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedChangesetEntry {
+    pub change_kind: StagedChangeKind,
+    pub path: String,
+    pub pre_mode: Option<u32>,
+    pub pre_sha256: Option<String>,
+    pub pre_size_bytes: Option<u64>,
+    pub post_mode: Option<u32>,
+    pub post_sha256: Option<String>,
+    pub post_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CanonicalStagedChangesetResult {
+    pub entries: Vec<StagedChangesetEntry>,
+    pub added_count: usize,
+    pub modified_count: usize,
+    pub deleted_count: usize,
+    pub staged_modified_files_count: i64,
+    pub staged_modified_bytes: i64,
+    pub canonical_jcs_bytes: Vec<u8>,
+    pub staged_diff_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct V3PreCommitReviewRecord {
+    pub review_decision: String,
+    pub review_policy_source: String,
+    pub staged_diff_sha256: String,
+    pub review_timestamp_utc: String,
+    pub staged_modified_files_count: i64,
+    pub staged_modified_bytes: i64,
+}
+
+/// Formats a non-negative Unix epoch millisecond timestamp into canonical RFC 3339 UTC
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`) using pure Gregorian arithmetic (zero external deps).
+pub fn format_rfc3339_utc_ms(unix_ms: i64) -> String {
+    let clamped = unix_ms.max(0);
+    let secs = clamped.div_euclid(1_000);
+    let millis = clamped.rem_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let rem_secs = secs.rem_euclid(86_400);
+    let hour = rem_secs / 3_600;
+    let minute = (rem_secs % 3_600) / 60;
+    let second = rem_secs % 60;
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Computes the normative `ACDCR-SPEC-13` `SPEC-REV-004(2)` canonical staged changeset and
+/// `staged_diff_sha256 = hex_lower(SHA256("ACDCR-STAGED-DIFF-V3\0" || RestrictedJCS(changeset)))`
+/// strictly from pinned `lowerdir` and `upperdir` canonical tree entries.
+pub fn compute_canonical_staged_changeset_v3(
+    lower_entries: &[CanonicalTreeEntry],
+    upper_entries: &[CanonicalTreeEntry],
+    lowerdir_pre_tree_sha256: &str,
+    upperdir_diff_sha256: &str,
+) -> Result<CanonicalStagedChangesetResult, SupervisorError> {
+    let (post_entries, _, _) = compute_expected_post_tree_v2(lower_entries, upper_entries)?;
+
+    let mut pre_files: BTreeMap<&str, (u32, u64, &str)> = BTreeMap::new();
+    for le in lower_entries {
+        if let CanonicalTreeEntry::File {
+            path,
+            mode,
+            size_bytes,
+            content_sha256,
+        } = le
+        {
+            pre_files.insert(
+                path.as_str(),
+                (*mode & 0o777, *size_bytes, content_sha256.as_str()),
+            );
+        }
+    }
+
+    let mut post_files: BTreeMap<&str, (u32, u64, &str)> = BTreeMap::new();
+    for pe in &post_entries {
+        if let CanonicalTreeEntry::File {
+            path,
+            mode,
+            size_bytes,
+            content_sha256,
+        } = pe
+        {
+            post_files.insert(
+                path.as_str(),
+                (*mode & 0o777, *size_bytes, content_sha256.as_str()),
+            );
+        }
+    }
+
+    let mut all_paths: HashSet<&str> = HashSet::with_capacity(pre_files.len() + post_files.len());
+    all_paths.extend(pre_files.keys().copied());
+    all_paths.extend(post_files.keys().copied());
+
+    let mut entries: Vec<StagedChangesetEntry> = Vec::new();
+    let mut added_count: usize = 0;
+    let mut modified_count: usize = 0;
+    let mut deleted_count: usize = 0;
+    let mut total_changed_bytes: u64 = 0;
+
+    for p in all_paths {
+        match (pre_files.get(p), post_files.get(p)) {
+            (None, Some(&(pm, psz, psha))) => {
+                added_count += 1;
+                total_changed_bytes = total_changed_bytes.saturating_add(psz);
+                entries.push(StagedChangesetEntry {
+                    change_kind: StagedChangeKind::Added,
+                    path: p.to_string(),
+                    pre_mode: None,
+                    pre_sha256: None,
+                    pre_size_bytes: None,
+                    post_mode: Some(pm),
+                    post_sha256: Some(psha.to_string()),
+                    post_size_bytes: Some(psz),
+                });
+            }
+            (Some(&(lm, lsz, lsha)), None) => {
+                deleted_count += 1;
+                total_changed_bytes = total_changed_bytes.saturating_add(lsz);
+                entries.push(StagedChangesetEntry {
+                    change_kind: StagedChangeKind::Deleted,
+                    path: p.to_string(),
+                    pre_mode: Some(lm),
+                    pre_sha256: Some(lsha.to_string()),
+                    pre_size_bytes: Some(lsz),
+                    post_mode: None,
+                    post_sha256: None,
+                    post_size_bytes: None,
+                });
+            }
+            (Some(&(lm, lsz, lsha)), Some(&(pm, psz, psha))) => {
+                if lm != pm || lsz != psz || lsha != psha {
+                    modified_count += 1;
+                    total_changed_bytes = total_changed_bytes.saturating_add(psz);
+                    entries.push(StagedChangesetEntry {
+                        change_kind: StagedChangeKind::Modified,
+                        path: p.to_string(),
+                        pre_mode: Some(lm),
+                        pre_sha256: Some(lsha.to_string()),
+                        pre_size_bytes: Some(lsz),
+                        post_mode: Some(pm),
+                        post_sha256: Some(psha.to_string()),
+                        post_size_bytes: Some(psz),
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Normative UTF-16 code-unit sort (`SPEC-JCS-008`, `SPEC-REV-004(2)`)
+    entries.sort_by(|a, b| acdcr_jcs::cmp_utf16_code_units(&a.path, &b.path));
+
+    let jcs_entries: Vec<JcsValue> = entries
+        .iter()
+        .map(|e| {
+            let opt_int = |v: Option<u64>| match v {
+                Some(n) => JcsValue::Integer(n.min(acdcr_jcs::MAX_SAFE_INT as u64) as i64),
+                None => JcsValue::Null,
+            };
+            let opt_mode = |v: Option<u32>| match v {
+                Some(m) => JcsValue::Integer((m & 0o777) as i64),
+                None => JcsValue::Null,
+            };
+            let opt_str = |v: &Option<String>| match v {
+                Some(s) => JcsValue::String(s.clone()),
+                None => JcsValue::Null,
+            };
+            JcsValue::Object(vec![
+                (
+                    "change_kind".to_string(),
+                    JcsValue::String(e.change_kind.as_str().to_string()),
+                ),
+                ("path".to_string(), JcsValue::String(e.path.clone())),
+                ("post_mode".to_string(), opt_mode(e.post_mode)),
+                ("post_sha256".to_string(), opt_str(&e.post_sha256)),
+                ("post_size_bytes".to_string(), opt_int(e.post_size_bytes)),
+                ("pre_mode".to_string(), opt_mode(e.pre_mode)),
+                ("pre_sha256".to_string(), opt_str(&e.pre_sha256)),
+                ("pre_size_bytes".to_string(), opt_int(e.pre_size_bytes)),
+            ])
+        })
+        .collect();
+
+    let changeset_doc = JcsValue::Object(vec![
+        (
+            "changeset_schema".to_string(),
+            JcsValue::String(STAGED_DIFF_V3_SCHEMA.to_string()),
+        ),
+        ("entries".to_string(), JcsValue::Array(jcs_entries)),
+        (
+            "lowerdir_pre_tree_sha256".to_string(),
+            JcsValue::String(lowerdir_pre_tree_sha256.to_string()),
+        ),
+        (
+            "upperdir_diff_sha256".to_string(),
+            JcsValue::String(upperdir_diff_sha256.to_string()),
+        ),
+    ]);
+    let canonical_jcs_bytes = acdcr_jcs::to_canonical_bytes(&changeset_doc)
+        .map_err(|e| SupervisorError::ScopeOperationFailed(e.to_string()))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(STAGED_DIFF_V3_DOMAIN_PREFIX);
+    hasher.update(&canonical_jcs_bytes);
+    let staged_diff_sha256 = hex::encode(hasher.finalize());
+
+    let staged_modified_files_count = entries.len() as i64;
+    let staged_modified_bytes = total_changed_bytes.min(acdcr_jcs::MAX_SAFE_INT as u64) as i64;
+
+    Ok(CanonicalStagedChangesetResult {
+        entries,
+        added_count,
+        modified_count,
+        deleted_count,
+        staged_modified_files_count,
+        staged_modified_bytes,
+        canonical_jcs_bytes,
+        staged_diff_sha256,
+    })
+}
+
+/// Sanitizes a single line or filename for safe terminal output (`SPEC-REV-003(2)`):
+/// neutralizes raw C0 controls (`0x00..=0x1F` including `ESC`, `CR`, `BS`, `BEL`, `NUL`),
+/// `DEL` (`0x7F`), C1 controls (`U+0080..=U+009F` including 8-bit CSI/OSC), and Unicode
+/// bidirectional overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`).
+/// Horizontal tabs (`\t`) expand safely to 4 spaces.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        match ch {
+            '\t' => out.push_str("    "),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\x07' => out.push_str("\\x07"),
+            '\x08' => out.push_str("\\x08"),
+            '\x1b' => out.push_str("\\x1b"),
+            '\x7f' => out.push_str("\\x7f"),
+            c if (c as u32) <= 0x1F => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            _ if (0x0080..=0x009F).contains(&code)
+                || (0x202A..=0x202E).contains(&code)
+                || (0x2066..=0x2069).contains(&code)
+                || code == 0x200E
+                || code == 0x200F =>
+            {
+                out.push_str(&format!("\\u{{{:04x}}}", code));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+enum BoundedPinnedFile {
+    Text(String),
+    Binary { size_bytes: u64 },
+    Oversized { size_bytes: u64 },
+}
+
+fn read_pinned_file_bounded_for_diff(
+    root: &PinnedWorkspaceRoot,
+    relpath: &str,
+    max_bytes: usize,
+) -> Result<BoundedPinnedFile, SupervisorError> {
+    let (fd, st) = root.open_reg_read_beneath(relpath)?;
+    let size_bytes = st.st_size.max(0) as u64;
+    if size_bytes > max_bytes as u64 {
+        return Ok(BoundedPinnedFile::Oversized { size_bytes });
+    }
+    let file = File::from(fd);
+    let mut buf = Vec::with_capacity((size_bytes as usize).min(max_bytes + 1));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            SupervisorError::ScopeOperationFailed(format!("read pinned file '{relpath}': {e}"))
+        })?;
+    if buf.len() > max_bytes {
+        return Ok(BoundedPinnedFile::Oversized {
+            size_bytes: buf.len() as u64,
+        });
+    }
+    if buf.contains(&0u8) {
+        return Ok(BoundedPinnedFile::Binary { size_bytes });
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(BoundedPinnedFile::Text(s)),
+        Err(_) => Ok(BoundedPinnedFile::Binary { size_bytes }),
+    }
+}
+
+fn split_lines_preserve_cr(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = s.split('\n').collect();
+    if matches!(lines.last(), Some(&"")) {
+        lines.pop();
+    }
+    lines
+}
+
+fn build_unified_diff_lines(pre_lines: &[&str], post_lines: &[&str]) -> Vec<String> {
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    let n = pre_lines.len();
+    let m = post_lines.len();
+
+    if n.saturating_mul(m) <= 250_000 {
+        // Exact LCS diff for normal text files
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if pre_lines[i] == post_lines[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if pre_lines[i] == post_lines[j] {
+                ops.push((' ', pre_lines[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(('-', pre_lines[i]));
+                i += 1;
+            } else {
+                ops.push(('+', post_lines[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(('-', pre_lines[i]));
+            i += 1;
+        }
+        while j < m {
+            ops.push(('+', post_lines[j]));
+            j += 1;
+        }
+    } else {
+        // Bounded O(N+M) prefix/suffix trim for very large text files
+        let mut prefix = 0usize;
+        while prefix < n && prefix < m && pre_lines[prefix] == post_lines[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix + prefix < n
+            && suffix + prefix < m
+            && pre_lines[n - 1 - suffix] == post_lines[m - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let ctx_start = prefix.saturating_sub(3);
+        for &l in &pre_lines[ctx_start..prefix] {
+            ops.push((' ', l));
+        }
+        for &l in &pre_lines[prefix..(n - suffix)] {
+            ops.push(('-', l));
+        }
+        for &l in &post_lines[prefix..(m - suffix)] {
+            ops.push(('+', l));
+        }
+        let ctx_end = ((n - suffix) + 3).min(n);
+        for &l in &pre_lines[(n - suffix)..ctx_end] {
+            ops.push((' ', l));
+        }
+    }
+
+    // Group changes into hunks with 3 lines of surrounding context
+    let mut changed_indices = Vec::new();
+    for (idx, (tag, _)) in ops.iter().enumerate() {
+        if *tag != ' ' {
+            changed_indices.push(idx);
+        }
+    }
+    if changed_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed_indices {
+        let start = idx.saturating_sub(3);
+        let end = (idx + 4).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    let mut out = Vec::new();
+    for (start, end) in ranges {
+        let mut pre_start = 1usize;
+        let mut post_start = 1usize;
+        for (tag, _) in &ops[..start] {
+            match tag {
+                ' ' => {
+                    pre_start += 1;
+                    post_start += 1;
+                }
+                '-' => pre_start += 1,
+                '+' => post_start += 1,
+                _ => {}
+            }
+        }
+        let mut pre_cnt = 0usize;
+        let mut post_cnt = 0usize;
+        for (tag, _) in &ops[start..end] {
+            match tag {
+                ' ' => {
+                    pre_cnt += 1;
+                    post_cnt += 1;
+                }
+                '-' => pre_cnt += 1,
+                '+' => post_cnt += 1,
+                _ => {}
+            }
+        }
+        out.push(format!(
+            "@@ -{pre_start},{pre_cnt} +{post_start},{post_cnt} @@"
+        ));
+        for &(tag, line) in &ops[start..end] {
+            out.push(format!("{tag}{}", sanitize_terminal_text(line)));
+        }
+    }
+    out
+}
+
+/// Renders the concise `SPEC-REV-003(4)` summary header and bounded, ANSI/control-sanitized
+/// unified diff strictly from pinned host `lowerdir` and `upperdir` descriptors.
+pub fn render_pinned_staged_diff_for_terminal(
+    pinned_lowerdir_fd: RawFd,
+    upperdir: &Path,
+    changeset: &CanonicalStagedChangesetResult,
+    policy: &WorkspaceCommitPolicy,
+    max_diff_bytes: usize,
+    max_file_lines: usize,
+) -> Result<String, SupervisorError> {
+    let pinned_lower = PinnedWorkspaceRoot::from_pinned_dir_fd(pinned_lowerdir_fd)?;
+    let pinned_upper = PinnedWorkspaceRoot::open(upperdir)?;
+
+    let mut out = String::new();
+    out.push_str("=== ACDCR Pre-Commit Workspace Review (cgroup FROZEN) ===\n");
+    out.push_str(&format!(
+        "Changeset: +{} added, ~{} modified, -{} deleted ({}/{} files, whiteouts_cap={})\n",
+        changeset.added_count,
+        changeset.modified_count,
+        changeset.deleted_count,
+        changeset.staged_modified_files_count,
+        policy.max_modified_files,
+        policy.max_whiteouts,
+    ));
+    out.push_str(&format!(
+        "Bytes changed: {} / {} B\n",
+        changeset.staged_modified_bytes, policy.max_modified_bytes
+    ));
+    out.push_str("Protected paths: CLEAN\n");
+    out.push_str(&format!(
+        "staged_diff_sha256: {}\n",
+        changeset.staged_diff_sha256
+    ));
+    out.push_str("---------------------------------------------------------\n");
+
+    if changeset.entries.is_empty() {
+        out.push_str("(no workspace file changes staged)\n");
+        out.push_str("---------------------------------------------------------\n");
+        return Ok(out);
+    }
+
+    let diff_body_start = out.len();
+    let mut truncated_total = false;
+    let mut omitted_files: usize = 0;
+
+    for (idx, entry) in changeset.entries.iter().enumerate() {
+        if out.len().saturating_sub(diff_body_start) >= max_diff_bytes {
+            truncated_total = true;
+            omitted_files = changeset.entries.len() - idx;
+            break;
+        }
+        let safe_path = sanitize_terminal_text(&entry.path);
+        let pre_sha_str = entry.pre_sha256.as_deref().unwrap_or("none");
+        let post_sha_str = entry.post_sha256.as_deref().unwrap_or("none");
+        let pre_sz = entry.pre_size_bytes.unwrap_or(0);
+        let post_sz = entry.post_size_bytes.unwrap_or(0);
+
+        let mut section = String::new();
+        match entry.change_kind {
+            StagedChangeKind::Added => {
+                section.push_str(&format!("--- /dev/null\n+++ b/{safe_path}\n"));
+                match read_pinned_file_bounded_for_diff(
+                    &pinned_upper,
+                    &entry.path,
+                    MAX_DIFF_READ_FILE_BYTES,
+                )? {
+                    BoundedPinnedFile::Binary { size_bytes } => {
+                        section.push_str(&format!(
+                            "Binary file /dev/null -> b/{safe_path} added (post={size_bytes} B sha256:{post_sha_str})\n"
+                        ));
+                    }
+                    BoundedPinnedFile::Oversized { size_bytes } => {
+                        section.push_str(&format!(
+                            "[oversized file diff omitted for {safe_path}: post={size_bytes} B sha256:{post_sha_str}; exceeds {MAX_DIFF_READ_FILE_BYTES} B cap]\n"
+                        ));
+                    }
+                    BoundedPinnedFile::Text(txt) => {
+                        let post_lines = split_lines_preserve_cr(&txt);
+                        let rendered = build_unified_diff_lines(&[], &post_lines);
+                        append_bounded_file_lines(
+                            &mut section,
+                            &rendered,
+                            max_file_lines,
+                            &safe_path,
+                            post_sha_str,
+                        );
+                    }
+                }
+            }
+            StagedChangeKind::Deleted => {
+                section.push_str(&format!("--- a/{safe_path}\n+++ /dev/null\n"));
+                match read_pinned_file_bounded_for_diff(
+                    &pinned_lower,
+                    &entry.path,
+                    MAX_DIFF_READ_FILE_BYTES,
+                )? {
+                    BoundedPinnedFile::Binary { size_bytes } => {
+                        section.push_str(&format!(
+                            "Binary file a/{safe_path} -> /dev/null deleted (pre={size_bytes} B sha256:{pre_sha_str})\n"
+                        ));
+                    }
+                    BoundedPinnedFile::Oversized { size_bytes } => {
+                        section.push_str(&format!(
+                            "[oversized file diff omitted for {safe_path}: pre={size_bytes} B sha256:{pre_sha_str}; exceeds {MAX_DIFF_READ_FILE_BYTES} B cap]\n"
+                        ));
+                    }
+                    BoundedPinnedFile::Text(txt) => {
+                        let pre_lines = split_lines_preserve_cr(&txt);
+                        let rendered = build_unified_diff_lines(&pre_lines, &[]);
+                        append_bounded_file_lines(
+                            &mut section,
+                            &rendered,
+                            max_file_lines,
+                            &safe_path,
+                            pre_sha_str,
+                        );
+                    }
+                }
+            }
+            StagedChangeKind::Modified => {
+                section.push_str(&format!("--- a/{safe_path}\n+++ b/{safe_path}\n"));
+                let pre_f = read_pinned_file_bounded_for_diff(
+                    &pinned_lower,
+                    &entry.path,
+                    MAX_DIFF_READ_FILE_BYTES,
+                )?;
+                let post_f = read_pinned_file_bounded_for_diff(
+                    &pinned_upper,
+                    &entry.path,
+                    MAX_DIFF_READ_FILE_BYTES,
+                )?;
+                match (pre_f, post_f) {
+                    (BoundedPinnedFile::Text(pre_txt), BoundedPinnedFile::Text(post_txt)) => {
+                        let pre_lines = split_lines_preserve_cr(&pre_txt);
+                        let post_lines = split_lines_preserve_cr(&post_txt);
+                        let rendered = build_unified_diff_lines(&pre_lines, &post_lines);
+                        if rendered.is_empty() {
+                            section.push_str(&format!(
+                                "(mode change only: {:03o} -> {:03o}, sha256:{post_sha_str})\n",
+                                entry.pre_mode.unwrap_or(0),
+                                entry.post_mode.unwrap_or(0)
+                            ));
+                        } else {
+                            append_bounded_file_lines(
+                                &mut section,
+                                &rendered,
+                                max_file_lines,
+                                &safe_path,
+                                post_sha_str,
+                            );
+                        }
+                    }
+                    (BoundedPinnedFile::Oversized { .. }, _)
+                    | (_, BoundedPinnedFile::Oversized { .. }) => {
+                        section.push_str(&format!(
+                            "[oversized file diff omitted for {safe_path}: pre={pre_sz} B sha256:{pre_sha_str}, post={post_sz} B sha256:{post_sha_str}; exceeds {MAX_DIFF_READ_FILE_BYTES} B cap]\n"
+                        ));
+                    }
+                    _ => {
+                        section.push_str(&format!(
+                            "Binary file a/{safe_path} -> b/{safe_path} differs (pre={pre_sz} B sha256:{pre_sha_str}, post={post_sz} B sha256:{post_sha_str})\n"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let used = out.len().saturating_sub(diff_body_start);
+        if used.saturating_add(section.len()) > max_diff_bytes {
+            let remaining = max_diff_bytes.saturating_sub(used);
+            let mut take = remaining.min(section.len());
+            while take > 0 && !section.is_char_boundary(take) {
+                take -= 1;
+            }
+            out.push_str(&section[..take]);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            truncated_total = true;
+            omitted_files = changeset.entries.len() - idx - 1;
+            break;
+        }
+        out.push_str(&section);
+    }
+
+    if truncated_total {
+        out.push_str(&format!(
+            "... [diff output truncated at {max_diff_bytes} bytes ({omitted_files} remaining file(s) omitted); staged_diff_sha256={}] ...\n",
+            changeset.staged_diff_sha256
+        ));
+    }
+    out.push_str("---------------------------------------------------------\n");
+    Ok(out)
+}
+
+fn append_bounded_file_lines(
+    section: &mut String,
+    lines: &[String],
+    max_file_lines: usize,
+    safe_path: &str,
+    digest_hex: &str,
+) {
+    let take = lines.len().min(max_file_lines);
+    for l in &lines[..take] {
+        section.push_str(l);
+        section.push('\n');
+    }
+    if lines.len() > max_file_lines {
+        let omitted = lines.len() - max_file_lines;
+        section.push_str(&format!(
+            "... [truncated {omitted} diff line(s) for {safe_path}; sha256={digest_hex}] ...\n"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod v3_diff_review_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_neutralizes_ansi_csi_osc52_c1_cr_and_bidi() {
+        let attack = "ok\x1b[2A\x1b[2K\x1b]52;c;cHdu\x07\u{009b}31m\u{009d}52;c;x\x08\r\x7f\u{202e}evil\u{2066}\tindented";
+        let safe = sanitize_terminal_text(attack);
+        assert!(!safe.contains('\x1b'), "raw ESC leaked: {safe}");
+        assert!(!safe.contains('\r'), "raw CR leaked: {safe}");
+        assert!(!safe.contains('\x07'), "raw BEL leaked: {safe}");
+        assert!(!safe.contains('\x08'), "raw BS leaked: {safe}");
+        assert!(!safe.contains('\x7f'), "raw DEL leaked: {safe}");
+        assert!(!safe.contains('\u{009b}'), "raw C1 CSI leaked: {safe}");
+        assert!(!safe.contains('\u{009d}'), "raw C1 OSC leaked: {safe}");
+        assert!(!safe.contains('\u{202e}'), "raw BiDi RLO leaked: {safe}");
+        assert!(!safe.contains('\u{2066}'), "raw BiDi LRI leaked: {safe}");
+        assert!(safe.contains("\\x1b[2A"));
+        assert!(safe.contains("\\x1b]52;c;cHdu\\x07"));
+        assert!(safe.contains("\\u{009b}"));
+        assert!(safe.contains("\\u{009d}"));
+        assert!(safe.contains("\\u{202e}"));
+        assert!(safe.contains("    indented"));
+    }
+
+    #[test]
+    fn spec_prot_001_secret_files_and_nested_shell_rc_blocked_by_default() {
+        let pol = WorkspaceCommitPolicy::default();
+        let audited = HashSet::new();
+        for p in [
+            ".env",
+            "sub/.env",
+            ".env.local",
+            ".env.production",
+            "apps/web/.env.staging",
+            ".npmrc",
+            "pkg/.npmrc",
+            ".pypirc",
+            "tools/.pypirc",
+            ".bashrc",
+            "home/.bashrc",
+            ".bash_profile",
+            "home/.bash_profile",
+            ".zshrc",
+            "nested/deep/.zshrc",
+            ".zshenv",
+            "nested/.zshenv",
+            ".zprofile",
+            "nested/.zprofile",
+            ".profile",
+            "nested/.profile",
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+        ] {
+            assert!(
+                check_protected_workspace_path(p, &pol, &audited).is_some(),
+                "SPEC-PROT-001 MUST block '{p}' by default"
+            );
+        }
+        // Normal source files remain allowed
+        for ok_p in ["src/main.rs", "README.md", "env_helper.py", "my.envfile"] {
+            assert!(
+                check_protected_workspace_path(ok_p, &pol, &audited).is_none(),
+                "normal file '{ok_p}' must not be falsely blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn format_rfc3339_utc_ms_handles_epoch_and_leap_year() {
+        assert_eq!(format_rfc3339_utc_ms(0), "1970-01-01T00:00:00.000Z");
+        // 2024-02-29T12:34:56.789Z = 1709210096789 ms
+        assert_eq!(
+            format_rfc3339_utc_ms(1_709_210_096_789),
+            "2024-02-29T12:34:56.789Z"
+        );
+    }
+
+    #[test]
+    fn render_pinned_diff_handles_binary_and_truncation_safely() {
+        let base = std::env::temp_dir().join(format!("acdcr-v3-diff-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lower = base.join("lower");
+        let upper = base.join("upper");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+
+        fs::write(lower.join("app.txt"), "line1\nline2\n").unwrap();
+        // Modified text file with ANSI + OSC 52 + > 20 lines
+        let mut big = String::from("line1\n\x1b[2A\x1b]52;c;QUJD\x07\n");
+        for i in 0..40 {
+            big.push_str(&format!("added_line_{i}\n"));
+        }
+        fs::write(upper.join("app.txt"), &big).unwrap();
+        // Binary file with NUL bytes
+        fs::write(upper.join("blob.bin"), [0x89u8, b'P', b'N', b'G', 0x00, 0xFF, 0x01]).unwrap();
+
+        let (lower_entries, _, pre_sha) = walk_lowerdir_canonical_tree_v2(&lower).unwrap();
+        let pol = WorkspaceCommitPolicy::default();
+        let insp = inspect_upperdir_for_commit_with_lowerdir(&upper, &lower_entries, &pol, &HashSet::new()).unwrap();
+        let cs = compute_canonical_staged_changeset_v3(
+            &lower_entries,
+            &insp.upperdir_entries,
+            &pre_sha,
+            &insp.upperdir_diff_sha256,
+        )
+        .unwrap();
+        assert_eq!(cs.added_count, 1);
+        assert_eq!(cs.modified_count, 1);
+        assert_eq!(cs.deleted_count, 0);
+        assert_eq!(cs.staged_modified_files_count, 2);
+        assert_eq!(cs.staged_diff_sha256.len(), 64);
+
+        let pinned_lower = PinnedWorkspaceRoot::open(&lower).unwrap();
+        let rendered = render_pinned_staged_diff_for_terminal(
+            pinned_lower.raw_fd(),
+            &upper,
+            &cs,
+            &pol,
+            MAX_RENDERED_DIFF_BYTES,
+            10,
+        )
+        .unwrap();
+        assert!(!rendered.contains('\x1b'), "raw ESC must never appear in rendered diff");
+        assert!(!rendered.contains('\x07'), "raw BEL must never appear in rendered diff");
+        assert!(rendered.contains("\\x1b[2A\\x1b]52;c;QUJD\\x07"));
+        assert!(rendered.contains("Binary file /dev/null -> b/blob.bin added"));
+        assert!(rendered.contains("truncated"));
+        assert!(rendered.contains(&cs.staged_diff_sha256));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

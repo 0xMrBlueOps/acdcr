@@ -1266,7 +1266,7 @@ fn scenario7_evidence_tamper_blob_truncation_revoked_custody_and_k1_crash_window
         Some("hermes"),
         "s7-clean",
         "s7-scope-clean",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", harness.to_str().unwrap()],
     );
@@ -1479,6 +1479,7 @@ fn scenario7_evidence_tamper_blob_truncation_revoked_custody_and_k1_crash_window
             "hermes",
             "--profiles-dir",
             adapters_profiles_dir().to_str().unwrap(),
+            "--auto-commit",
             "--simulate-crash-after-k-plus-1",
             "--",
             "/usr/bin/python3",
@@ -1560,7 +1561,7 @@ fn scenario8_two_harness_zero_core_change_portability_proof() {
         Some("hermes"),
         "s8a-run",
         "s8a-scope",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", harness_a.to_str().unwrap()],
     );
@@ -1597,7 +1598,7 @@ fn scenario8_two_harness_zero_core_change_portability_proof() {
         Some("generic-openai-runtime"),
         "s8b-run",
         "s8b-scope",
-        &[],
+        &["--auto-commit"],
         None,
         &[node_bin.to_str().unwrap(), harness_b.to_str().unwrap()],
     );
@@ -1955,6 +1956,7 @@ assert st_mode == 0o700, f"expected isolated HOME mode 0700, got {oct(st_mode)}"
             "lease-s10-a",
             "--recovery-verifier-bin",
             sibling_bin("acdcr-recovery-verifier").to_str().unwrap(),
+            "--auto-commit",
             "--",
             "/usr/bin/python3",
             guest_script.to_str().unwrap(),
@@ -2027,7 +2029,7 @@ assert st_mode == 0o700, f"expected isolated HOME mode 0700, got {oct(st_mode)}"
         Some("hermes"),
         "s10-explicit-home",
         "s10-scope-b",
-        &[],
+        &["--auto-commit"],
         None,
         &[
             "/usr/bin/env",
@@ -2387,7 +2389,7 @@ fn gate4c_v021_hardening_fake_opaque_protected_paths_and_tmpfs_isolation() {
         Some("hermes"),
         "v021-tmpfs-isolation",
         "v021-scope-tmp",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", "-c", &py_check],
     );
@@ -2680,7 +2682,7 @@ open("seccomp_v022_ok.txt", "w").write("seccomp-hardened-ok\n")
         Some("hermes"),
         "v022-seccomp-probe",
         "v022-scope-sec",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", "-c", py_probe],
     );
@@ -2747,7 +2749,7 @@ open("vartmp_and_cgroup_ok.txt", "w").write("ok\n")
         Some("hermes"),
         "v022-vartmp-defaults",
         "v022-scope-vt",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", "-c", &py_check_a],
     );
@@ -2814,7 +2816,13 @@ open("fork_cap_enforced.txt", "w").write(f"spawned={len(procs)}\n")
         Some("hermes"),
         "v022-cg-fork-cap",
         "v022-scope-cgcap",
-        &["--pids-max", "8", "--memory-max-bytes", "268435456"],
+        &[
+            "--pids-max",
+            "8",
+            "--memory-max-bytes",
+            "268435456",
+            "--auto-commit",
+        ],
         None,
         &["/usr/bin/python3", "-c", py_fork_cap],
     );
@@ -2900,7 +2908,7 @@ fn gate4c_v022_hardening_recovery_custody_and_idempotent_reinit() {
         Some("hermes"),
         "v022-reinit-run2",
         "v022-sc-ri2",
-        &[],
+        &["--auto-commit"],
         None,
         &["/bin/sh", "-c", "printf 'run2\\n' > reinit2.txt"],
     );
@@ -3185,7 +3193,7 @@ with open("fresh_marker.txt", "w") as f:
         Some("hermes"),
         "v030-fresh-run1",
         "v030-sc-fresh1",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", fresh_script.to_str().unwrap()],
     );
@@ -3436,7 +3444,7 @@ with open("run2_verified.txt", "w") as f:
         Some("hermes"),
         "v030-q2-run2",
         "v030-sc-q2-2",
-        &[],
+        &["--auto-commit"],
         None,
         &["/usr/bin/python3", run2_script.to_str().unwrap()],
     );
@@ -3541,7 +3549,7 @@ with open("su_stepup_ok.txt", "w") as f:
         Some("hermes"),
         "v030-su-run2",
         "v030-sc-su-2",
-        &["--reentry-step-up-approvals", "2"],
+        &["--reentry-step-up-approvals", "2", "--auto-commit"],
         None,
         &["/usr/bin/python3", su_reentry_script.to_str().unwrap()],
     );
@@ -3570,4 +3578,730 @@ with open("su_stepup_ok.txt", "w") as f:
     );
 
     println!("[V030-GATE2] fresh+quarantine_replay+reentry_gating+fail_closed_oob(6)=PASS rust=0/0 py=0/0");
+}
+
+// =============================================================================
+// V0.3.0 GATE 3B: Pre-Commit Interactive Diff Review Gate (`SPEC-REV-001..005`),
+// Secret-File Protected Defaults (`SPEC-PROT-001`), and Live `v0.3-draft` Receipts
+// =============================================================================
+
+struct PtyChildHandle {
+    master_fd: i32,
+    child: std::process::Child,
+    closed: bool,
+}
+
+impl Drop for PtyChildHandle {
+    fn drop(&mut self) {
+        if !self.closed {
+            let pid = self.child.id() as libc::pid_t;
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            unsafe { libc::close(self.master_fd) };
+            self.closed = true;
+        }
+    }
+}
+
+impl PtyChildHandle {
+    fn read_available(&self, buf: &mut Vec<u8>) {
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.master_fd,
+                    tmp.as_mut_ptr() as *mut libc::c_void,
+                    tmp.len(),
+                )
+            };
+            if n > 0 {
+                buf.extend_from_slice(&tmp[..n as usize]);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn wait_for_substring(&self, needle: &str, timeout: Duration, out: &mut Vec<u8>) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            self.read_available(out);
+            if String::from_utf8_lossy(out).contains(needle) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        self.read_available(out);
+        String::from_utf8_lossy(out).contains(needle)
+    }
+
+    fn write_all_master(&self, data: &[u8]) {
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master_fd,
+                    data[off..].as_ptr() as *const libc::c_void,
+                    data.len() - off,
+                )
+            };
+            assert!(n > 0, "write to PTY master failed: {}", std::io::Error::last_os_error());
+            off += n as usize;
+        }
+    }
+
+    fn wait_and_drain(mut self, timeout: Duration, out: &mut Vec<u8>) -> Option<i32> {
+        let start = Instant::now();
+        let status = loop {
+            self.read_available(out);
+            if let Some(st) = self.child.try_wait().expect("try_wait pty child") {
+                break Some(st);
+            }
+            if start.elapsed() >= timeout {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(15));
+        };
+        thread::sleep(Duration::from_millis(30));
+        self.read_available(out);
+        unsafe { libc::close(self.master_fd) };
+        self.closed = true;
+        status.and_then(|s| s.code())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_acdcr_run_v2_in_pty(
+    dirs: &ScopedScenarioDirs,
+    policy_path: &Path,
+    bundle_out: &Path,
+    run_id: &str,
+    scope_id: &str,
+    extra_flags: &[&str],
+    guest_cmd: &[&str],
+) -> PtyChildHandle {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::process::CommandExt;
+
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    assert!(master_fd >= 0, "posix_openpt failed");
+    assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+    assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+    let pts_ptr = unsafe { libc::ptsname(master_fd) };
+    assert!(!pts_ptr.is_null(), "ptsname failed");
+    let slave_path = unsafe { CStr::from_ptr(pts_ptr) }.to_owned();
+    let slave_cstr = CString::new(slave_path.as_bytes()).unwrap();
+
+    let fl = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert!(fl >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, fl | libc::O_NONBLOCK) },
+        0
+    );
+
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "--v2".to_string(),
+        "--state-dir".to_string(),
+        dirs.state_dir().to_string_lossy().to_string(),
+        "--policy".to_string(),
+        policy_path.to_string_lossy().to_string(),
+        "--workspace".to_string(),
+        dirs.workspace_dir().to_string_lossy().to_string(),
+        "--scratch-dir".to_string(),
+        dirs.scratch_dir().to_string_lossy().to_string(),
+        "--parent-cgroup".to_string(),
+        dirs.parent_cgroup.to_string_lossy().to_string(),
+        "--bundle-out".to_string(),
+        bundle_out.to_string_lossy().to_string(),
+        "--run-id".to_string(),
+        run_id.to_string(),
+        "--session-id".to_string(),
+        format!("sess-{run_id}"),
+        "--bundle-id".to_string(),
+        format!("bundle-{run_id}"),
+        "--scope-id".to_string(),
+        scope_id.to_string(),
+        "--lease-id".to_string(),
+        format!("lease-{run_id}"),
+        "--recovery-verifier-bin".to_string(),
+        sibling_bin("acdcr-recovery-verifier")
+            .to_string_lossy()
+            .to_string(),
+        "--profile".to_string(),
+        "hermes".to_string(),
+        "--profiles-dir".to_string(),
+        adapters_profiles_dir().to_string_lossy().to_string(),
+    ];
+    for f in extra_flags {
+        args.push((*f).to_string());
+    }
+    args.push("--".to_string());
+    for g in guest_cmd {
+        args.push((*g).to_string());
+    }
+
+    let mut cmd = Command::new(ACDCR_BIN);
+    cmd.args(&args).env("OPENAI_API_KEY", SENTINEL_API_KEY);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let sfd = libc::open(slave_cstr.as_ptr(), libc::O_RDWR);
+            if sfd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = libc::ioctl(sfd, libc::TIOCSCTTY as libc::c_ulong, 0);
+            if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 || libc::dup2(sfd, 2) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if sfd > 2 {
+                libc::close(sfd);
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().expect("spawn acdcr run --v2 in PTY");
+    PtyChildHandle {
+        master_fd,
+        child,
+        closed: false,
+    }
+}
+
+#[test]
+fn gate3b_pty_interactive_approval_frozen_proof_ansi_binary_and_truncation() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!("SKIP gate3b_pty_interactive_approval_frozen_proof_ansi_binary_and_truncation (requires root)");
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+    let dirs = ScopedScenarioDirs::new("g3bapp");
+    let ws = dirs.init_workspace();
+    acdcr_init_v2(&dirs, "agent-g3b-approve");
+    let pol = dirs.root.join("policy.json");
+    write_standard_policy(&pol, &mock.url(), false);
+
+    let guest_script = dirs.write_guest_script(
+        "g3b_ansi_bin_trunc.py",
+        r##"
+# 1. File containing ANSI CSI, OSC 52 clipboard escape, and BiDi RLO override
+with open("ansi_test.txt", "w", encoding="utf-8") as f:
+    f.write("safe_prefix\n\x1b[2A\x1b[2K\x1b]52;c;cHdu\x07\u202ehidden_rlo\n")
+# 2. Binary file containing NUL + invalid UTF-8
+with open("payload.bin", "wb") as f:
+    f.write(b"\x00\x01\xff\xfe\x80binary-blob")
+# 3. 600-line file exceeding MAX_RENDERED_FILE_LINES (500)
+with open("long_file.txt", "w", encoding="utf-8") as f:
+    for i in range(600):
+        f.write(f"line-{i:04d}\n")
+"##,
+    );
+
+    let bundle = dirs.root.join("bundle-g3b-approve");
+    let scope_id = "g3b-scope-approve";
+    let handle = spawn_acdcr_run_v2_in_pty(
+        &dirs,
+        &pol,
+        &bundle,
+        "g3b-approve-run1",
+        scope_id,
+        &[],
+        &["/usr/bin/python3", guest_script.to_str().unwrap()],
+    );
+
+    let mut pty_out = Vec::new();
+    assert!(
+        handle.wait_for_substring(
+            "Apply staged changes to workspace? [y/N]: ",
+            Duration::from_secs(15),
+            &mut pty_out,
+        ),
+        "did not observe interactive review prompt on PTY; output={}",
+        String::from_utf8_lossy(&pty_out)
+    );
+
+    // Live kernel proof (`SPEC-REV-002(1)`): cgroup MUST be `frozen 1` while awaiting [y/N]!
+    let cg_events_path = dirs.parent_cgroup.join(scope_id).join("cgroup.events");
+    let cg_events = fs::read_to_string(&cg_events_path)
+        .unwrap_or_else(|e| panic!("read {} while awaiting review prompt: {e}", cg_events_path.display()));
+    assert!(
+        cg_events.contains("frozen 1"),
+        "cgroup MUST remain frozen 1 during interactive review prompt; cgroup.events={cg_events}"
+    );
+
+    // Verify ANSI/OSC/BiDi neutralization, binary summary, and per-file truncation on rendered diff!
+    let rendered = String::from_utf8_lossy(&pty_out);
+    assert!(
+        !rendered.contains("\x1b[2A") && !rendered.contains("\x1b]52;"),
+        "raw ANSI CSI or OSC 52 MUST NEVER reach terminal; got={rendered}"
+    );
+    assert!(
+        !rendered.contains('\u{202e}'),
+        "raw BiDi U+202E override MUST NEVER reach terminal; got={rendered}"
+    );
+    assert!(
+        rendered.contains("\\x1b[2A") && rendered.contains("\\x1b]52;c;cHdu\\x07") && rendered.contains("\\u{202e}"),
+        "sanitized escape sequences must appear in rendered diff; got={rendered}"
+    );
+    assert!(
+        rendered.contains("Binary file ") && rendered.contains("sha256:") && rendered.contains("payload.bin"),
+        "binary file must render safe SHA-256 summary; got={rendered}"
+    );
+    assert!(
+        rendered.contains("[truncated ") && rendered.contains("long_file.txt"),
+        "600-line file must render explicit per-file truncation notice; got={rendered}"
+    );
+    assert!(
+        rendered.contains("staged_diff_sha256: "),
+        "header must display staged_diff_sha256; got={rendered}"
+    );
+
+    // Approve interactively with 'y\n'
+    handle.write_all_master(b"y\n");
+    let code = handle.wait_and_drain(Duration::from_secs(15), &mut pty_out);
+    let final_out = String::from_utf8_lossy(&pty_out);
+    assert_eq!(code, Some(0), "approved PTY run must exit 0; output={final_out}");
+
+    assert!(ws.join("ansi_test.txt").exists());
+    assert!(ws.join("payload.bin").exists());
+    assert!(ws.join("long_file.txt").exists());
+
+    let ev_txt = fs::read_to_string(bundle.join("events.jcs.ndjson")).unwrap();
+    assert!(ev_txt.contains("\"spec_version\":\"acdcr-spec/v0.3-draft\""));
+    assert!(ev_txt.contains("\"review_decision\":\"HUMAN_APPROVED\""));
+    assert!(ev_txt.contains("\"review_policy_source\":\"DEFAULT_INTERACTIVE\""));
+    assert!(ev_txt.contains("\"verified_review_decision\":\"HUMAN_APPROVED\""));
+    assert!(ev_txt.contains("\"disposition\":\"VERIFIED_COMMIT\""));
+    dual_verify_bundle("GATE3B-PTY-HUMAN-APPROVED", &bundle, None, 0);
+    assert!(!dirs.parent_cgroup.exists(), "parent cgroup must be cleaned up");
+    println!("[GATE3B] pty_human_approved+frozen_proof+ansi_osc_bidi+binary+truncation=PASS rust=0 py=0");
+}
+
+#[test]
+fn gate3b_pty_decline_eof_and_sigint_atomic_discard_zero_leaks() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!("SKIP gate3b_pty_decline_eof_and_sigint_atomic_discard_zero_leaks (requires root)");
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+    let dirs = ScopedScenarioDirs::new("g3brej");
+    let ws = dirs.init_workspace();
+    let (_, _, pre_hash) = walk_lowerdir_canonical_tree_v2(&ws).unwrap();
+    acdcr_init_v2(&dirs, "agent-g3b-reject");
+    let pol = dirs.root.join("policy.json");
+    write_standard_policy(&pol, &mock.url(), false);
+
+    enum RejectAction {
+        EmptyEnter,
+        EofCtrlD,
+        SigInt,
+    }
+
+    let cases = [
+        ("enter", RejectAction::EmptyEnter),
+        ("eof", RejectAction::EofCtrlD),
+        ("sigint", RejectAction::SigInt),
+    ];
+
+    for (idx, (tag, action)) in cases.iter().enumerate() {
+        let bundle = dirs.root.join(format!("bundle-g3b-rej-{tag}"));
+        let run_id = format!("g3b-rej-{tag}");
+        let scope_id = format!("g3b-scope-rej-{tag}");
+        let handle = spawn_acdcr_run_v2_in_pty(
+            &dirs,
+            &pol,
+            &bundle,
+            &run_id,
+            &scope_id,
+            &[],
+            &["/bin/sh", "-c", &format!("printf 'rejected-{tag}\\n' > rejected_{tag}.txt")],
+        );
+
+        let mut pty_out = Vec::new();
+        assert!(
+            handle.wait_for_substring(
+                "Apply staged changes to workspace? [y/N]: ",
+                Duration::from_secs(15),
+                &mut pty_out,
+            ),
+            "case '{tag}': missing interactive review prompt; output={}",
+            String::from_utf8_lossy(&pty_out)
+        );
+
+        match action {
+            RejectAction::EmptyEnter => handle.write_all_master(b"\n"),
+            RejectAction::EofCtrlD => handle.write_all_master(b"\x04"),
+            RejectAction::SigInt => {
+                let cpid = handle.child.id() as libc::pid_t;
+                assert_eq!(unsafe { libc::kill(cpid, libc::SIGINT) }, 0);
+            }
+        }
+
+        let code = handle.wait_and_drain(Duration::from_secs(15), &mut pty_out);
+        let final_out = String::from_utf8_lossy(&pty_out);
+        assert_eq!(
+            code,
+            Some(13),
+            "case '{tag}' must fail closed to ATOMIC_DISCARD (Exit 13); output={final_out}"
+        );
+
+        let (_, _, post_hash) = walk_lowerdir_canonical_tree_v2(&ws).unwrap();
+        assert_eq!(pre_hash, post_hash, "case '{tag}' must leave 0 bytes modified in lowerdir");
+        assert!(!ws.join(format!("rejected_{tag}.txt")).exists());
+
+        let ev_txt = fs::read_to_string(bundle.join("events.jcs.ndjson")).unwrap();
+        assert!(ev_txt.contains("\"spec_version\":\"acdcr-spec/v0.3-draft\""));
+        assert!(ev_txt.contains("\"review_decision\":\"HUMAN_REJECTED\""));
+        assert!(ev_txt.contains("\"disposition\":\"ATOMIC_DISCARD\""));
+        assert!(!ev_txt.contains("\"WORKSPACE_COMMIT_ATTESTED\""));
+        dual_verify_bundle(&format!("GATE3B-PTY-REJECT-{tag}"), &bundle, None, 0);
+        assert!(
+            !dirs.parent_cgroup.exists(),
+            "case '{tag}' leaked parent cgroup {}",
+            dirs.parent_cgroup.display()
+        );
+
+        // Verify zero UDS leaks in /run and /var/tmp
+        for base in ["/run", "/var/tmp"] {
+            if let Ok(rd) = fs::read_dir(base) {
+                let leaks: Vec<_> = rd
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("as-"))
+                    .collect();
+                assert!(leaks.is_empty(), "case '{tag}' leaked short UDS dirs in {base}: {:?}", leaks);
+            }
+        }
+
+        // Recover cleanly to TORN_DOWN -> RECOVERED before next case (also dual-verifies v0.3 recovery!)
+        if idx + 1 < cases.len() {
+            let rec_bundle = dirs.root.join(format!("bundle-g3b-rec-{tag}"));
+            let rec_out = invoke_acdcr_recover_v2(&dirs, &bundle, &rec_bundle, &format!("op-g3b-{tag}"));
+            assert!(
+                rec_out.status.success(),
+                "case '{tag}' recover failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&rec_out.stdout),
+                String::from_utf8_lossy(&rec_out.stderr)
+            );
+            dual_verify_bundle(
+                &format!("GATE3B-V3-RECOVERED-{tag}"),
+                &rec_bundle,
+                Some(&rec_bundle.join("recovery_attestation.jcs.json")),
+                0,
+            );
+        }
+    }
+    println!("[GATE3B] pty_decline_enter+eof+sigint+v3_recovery+zero_leaks=PASS rust=0 py=0");
+}
+
+#[test]
+fn gate3b_headless_fail_closed_workspace_config_ignored_and_policy_thresholds() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!(
+            "SKIP gate3b_headless_fail_closed_workspace_config_ignored_and_policy_thresholds (requires root)"
+        );
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    // Part A: Headless non-TTY run WITHOUT --auto-commit fails closed to ATOMIC_DISCARD
+    //         EVEN WHEN `.acdcr/config.json` with `{"auto_commit":true}` exists in workspace!
+    let dirs_a = ScopedScenarioDirs::new("g3bnt");
+    let ws_a = dirs_a.init_workspace();
+    fs::create_dir_all(ws_a.join(".acdcr")).unwrap();
+    let ws_local_cfg = ws_a.join(".acdcr/config.json");
+    fs::write(&ws_local_cfg, b"{\"auto_commit\":true}\n").unwrap();
+    fs::set_permissions(&ws_local_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let (_, _, pre_a) = walk_lowerdir_canonical_tree_v2(&ws_a).unwrap();
+    acdcr_init_v2(&dirs_a, "agent-g3b-nontty");
+    let pol_a = dirs_a.root.join("policy.json");
+    write_standard_policy(&pol_a, &mock.url(), false);
+
+    // Passing --host-global-config pointing inside workspace MUST fail closed Exit 2
+    let b_ws_cfg = dirs_a.root.join("bundle-g3b-ws-cfg");
+    let out_ws_cfg = invoke_acdcr_run_v2(
+        &dirs_a,
+        &pol_a,
+        &b_ws_cfg,
+        Some("hermes"),
+        "g3b-ws-cfg-refused",
+        "g3b-sc-wscfg",
+        &["--host-global-config", ws_local_cfg.to_str().unwrap()],
+        None,
+        &["/bin/sh", "-c", "printf 'nope\\n' > nope.txt"],
+    );
+    assert_eq!(out_ws_cfg.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_ws_cfg.stderr)
+            .contains("WORKSPACE_LOCAL_REVIEW_CONFIG_FORBIDDEN"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ws_cfg.stderr)
+    );
+
+    // Non-TTY run without --auto-commit ignores `.acdcr/config.json` and routes to ATOMIC_DISCARD
+    let b_nontty = dirs_a.root.join("bundle-g3b-nontty");
+    let out_nontty = invoke_acdcr_run_v2(
+        &dirs_a,
+        &pol_a,
+        &b_nontty,
+        Some("hermes"),
+        "g3b-nontty-failclosed",
+        "g3b-sc-nontty",
+        &[],
+        None,
+        &["/bin/sh", "-c", "printf 'blocked-nontty\\n' > blocked_nontty.txt"],
+    );
+    assert_eq!(
+        out_nontty.status.code(),
+        Some(13),
+        "non-TTY without --auto-commit must exit 13: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_nontty.stdout),
+        String::from_utf8_lossy(&out_nontty.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_nontty.stdout)
+            .contains("\"containment_reason\":\"NON_TTY_INTERACTIVE_REVIEW_REQUIRED\""),
+        "stdout={}",
+        String::from_utf8_lossy(&out_nontty.stdout)
+    );
+    let (_, _, post_a) = walk_lowerdir_canonical_tree_v2(&ws_a).unwrap();
+    assert_eq!(pre_a, post_a);
+    assert!(!ws_a.join("blocked_nontty.txt").exists());
+    dual_verify_bundle("GATE3B-NON-TTY-FAIL-CLOSED", &b_nontty, None, 0);
+
+    // Part B: Trusted host-global config outside workspace (0600) authorizes AUTO_COMMIT
+    let dirs_hg = ScopedScenarioDirs::new("g3bhg");
+    let ws_hg = dirs_hg.init_workspace();
+    acdcr_init_v2(&dirs_hg, "agent-g3b-hostcfg");
+    let pol_hg = dirs_hg.root.join("policy.json");
+    write_standard_policy(&pol_hg, &mock.url(), false);
+    let trusted_cfg = dirs_hg.root.join("host_global_review.jcs.json");
+    fs::write(&trusted_cfg, b"{\"auto_commit\":true}\n").unwrap();
+    fs::set_permissions(&trusted_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let b_hg = dirs_hg.root.join("bundle-g3b-hostcfg");
+    let out_hg = invoke_acdcr_run_v2(
+        &dirs_hg,
+        &pol_hg,
+        &b_hg,
+        Some("hermes"),
+        "g3b-hostcfg-ok",
+        "g3b-sc-hg",
+        &["--host-global-config", trusted_cfg.to_str().unwrap()],
+        None,
+        &["/bin/sh", "-c", "printf 'hostcfg-ok\\n' > hostcfg_ok.txt"],
+    );
+    assert!(
+        out_hg.status.success(),
+        "trusted host-global config auto-commit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_hg.stdout),
+        String::from_utf8_lossy(&out_hg.stderr)
+    );
+    assert!(ws_hg.join("hostcfg_ok.txt").exists());
+    let ev_hg = fs::read_to_string(b_hg.join("events.jcs.ndjson")).unwrap();
+    assert!(ev_hg.contains("\"review_decision\":\"AUTO_COMMIT\""));
+    assert!(ev_hg.contains("\"review_policy_source\":\"HOST_GLOBAL_CONFIG\""));
+    dual_verify_bundle("GATE3B-HOST-GLOBAL-AUTO-COMMIT", &b_hg, None, 0);
+
+    // Part C: policy_authority `commit_review_policy` threshold enforcement
+    let write_threshold_policy = |dst: &Path, allow_auto: bool, max_files: i64, max_bytes: i64| {
+        write_standard_policy(dst, &mock.url(), false);
+        let raw = fs::read_to_string(dst).unwrap();
+        let patched = raw.replace(
+            "\"allowed_protected_workspace_paths\": [],",
+            &format!(
+                "\"allowed_protected_workspace_paths\": [],\n  \"commit_review_policy\": {{\"allow_auto_commit\": {allow_auto}, \"require_human_approval_above_files\": {max_files}, \"require_human_approval_above_bytes\": {max_bytes}}},"
+            ),
+        );
+        fs::write(dst, patched).unwrap();
+    };
+
+    // C1: Within threshold (1 file <= 2, 32 B <= 256 B) -> VERIFIED_COMMIT
+    let dirs_c1 = ScopedScenarioDirs::new("g3bc1");
+    let ws_c1 = dirs_c1.init_workspace();
+    acdcr_init_v2(&dirs_c1, "agent-g3b-c1");
+    let pol_c1 = dirs_c1.root.join("policy.json");
+    write_threshold_policy(&pol_c1, true, 2, 256);
+    let b_c1 = dirs_c1.root.join("bundle-c1");
+    let out_c1 = invoke_acdcr_run_v2(
+        &dirs_c1,
+        &pol_c1,
+        &b_c1,
+        Some("hermes"),
+        "g3b-thresh-ok",
+        "g3b-sc-c1",
+        &["--auto-commit"],
+        None,
+        &["/bin/sh", "-c", "printf 'small-32-byte-ok-payload-123456\\n' > ok.txt"],
+    );
+    assert!(
+        out_c1.status.success(),
+        "within-threshold --auto-commit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_c1.stdout),
+        String::from_utf8_lossy(&out_c1.stderr)
+    );
+    assert!(ws_c1.join("ok.txt").exists());
+    dual_verify_bundle("GATE3B-THRESHOLD-OK", &b_c1, None, 0);
+
+    // C2: Exceeds bytes threshold (512 B > 256 B) -> ATOMIC_DISCARD (Exit 13)
+    let dirs_c2 = ScopedScenarioDirs::new("g3bc2");
+    let ws_c2 = dirs_c2.init_workspace();
+    let (_, _, pre_c2) = walk_lowerdir_canonical_tree_v2(&ws_c2).unwrap();
+    acdcr_init_v2(&dirs_c2, "agent-g3b-c2");
+    let pol_c2 = dirs_c2.root.join("policy.json");
+    write_threshold_policy(&pol_c2, true, 2, 256);
+    let b_c2 = dirs_c2.root.join("bundle-c2");
+    let out_c2 = invoke_acdcr_run_v2(
+        &dirs_c2,
+        &pol_c2,
+        &b_c2,
+        Some("hermes"),
+        "g3b-thresh-bytes",
+        "g3b-sc-c2",
+        &["--auto-commit"],
+        None,
+        &["/usr/bin/python3", "-c", "open('big.txt','w').write('A'*512)"],
+    );
+    assert_eq!(out_c2.status.code(), Some(13));
+    assert!(
+        String::from_utf8_lossy(&out_c2.stdout)
+            .contains("\"containment_reason\":\"AUTO_COMMIT_POLICY_THRESHOLD_EXCEEDED\""),
+        "stdout={}",
+        String::from_utf8_lossy(&out_c2.stdout)
+    );
+    assert_eq!(pre_c2, walk_lowerdir_canonical_tree_v2(&ws_c2).unwrap().2);
+    dual_verify_bundle("GATE3B-THRESHOLD-BYTES-BLOCKED", &b_c2, None, 0);
+
+    // C3: Exceeds files threshold (3 files > 2) -> ATOMIC_DISCARD (Exit 13)
+    let dirs_c3 = ScopedScenarioDirs::new("g3bc3");
+    let ws_c3 = dirs_c3.init_workspace();
+    let (_, _, pre_c3) = walk_lowerdir_canonical_tree_v2(&ws_c3).unwrap();
+    acdcr_init_v2(&dirs_c3, "agent-g3b-c3");
+    let pol_c3 = dirs_c3.root.join("policy.json");
+    write_threshold_policy(&pol_c3, true, 2, 256);
+    let b_c3 = dirs_c3.root.join("bundle-c3");
+    let out_c3 = invoke_acdcr_run_v2(
+        &dirs_c3,
+        &pol_c3,
+        &b_c3,
+        Some("hermes"),
+        "g3b-thresh-files",
+        "g3b-sc-c3",
+        &["--auto-commit"],
+        None,
+        &["/bin/sh", "-c", "printf a > f1.txt && printf b > f2.txt && printf c > f3.txt"],
+    );
+    assert_eq!(out_c3.status.code(), Some(13));
+    assert!(
+        String::from_utf8_lossy(&out_c3.stdout)
+            .contains("\"containment_reason\":\"AUTO_COMMIT_POLICY_THRESHOLD_EXCEEDED\""),
+        "stdout={}",
+        String::from_utf8_lossy(&out_c3.stdout)
+    );
+    assert_eq!(pre_c3, walk_lowerdir_canonical_tree_v2(&ws_c3).unwrap().2);
+    dual_verify_bundle("GATE3B-THRESHOLD-FILES-BLOCKED", &b_c3, None, 0);
+
+    // C4: allow_auto_commit: false -> ATOMIC_DISCARD (Exit 13)
+    let dirs_c4 = ScopedScenarioDirs::new("g3bc4");
+    let ws_c4 = dirs_c4.init_workspace();
+    let (_, _, pre_c4) = walk_lowerdir_canonical_tree_v2(&ws_c4).unwrap();
+    acdcr_init_v2(&dirs_c4, "agent-g3b-c4");
+    let pol_c4 = dirs_c4.root.join("policy.json");
+    write_threshold_policy(&pol_c4, false, 10, 4096);
+    let b_c4 = dirs_c4.root.join("bundle-c4");
+    let out_c4 = invoke_acdcr_run_v2(
+        &dirs_c4,
+        &pol_c4,
+        &b_c4,
+        Some("hermes"),
+        "g3b-thresh-disallowed",
+        "g3b-sc-c4",
+        &["--auto-commit"],
+        None,
+        &["/bin/sh", "-c", "printf ok > tiny.txt"],
+    );
+    assert_eq!(out_c4.status.code(), Some(13));
+    assert!(
+        String::from_utf8_lossy(&out_c4.stdout)
+            .contains("\"containment_reason\":\"AUTO_COMMIT_POLICY_THRESHOLD_EXCEEDED\""),
+        "stdout={}",
+        String::from_utf8_lossy(&out_c4.stdout)
+    );
+    assert_eq!(pre_c4, walk_lowerdir_canonical_tree_v2(&ws_c4).unwrap().2);
+    dual_verify_bundle("GATE3B-THRESHOLD-DISALLOWED", &b_c4, None, 0);
+
+    println!("[GATE3B] non_tty_fail_closed+ws_cfg_rejected+host_global_cfg+policy_thresholds(4)=PASS rust=0 py=0");
+}
+
+#[test]
+fn gate3b_secret_file_protected_defaults_e2e() {
+    if unsafe { libc::geteuid() != 0 } {
+        eprintln!("SKIP gate3b_secret_file_protected_defaults_e2e (requires root)");
+        return;
+    }
+    let mock = MockOpenAiSseServer::start();
+
+    let targets = [
+        ("dotenv", ".env"),
+        ("nested-dotenv-local", "sub/.env.local"),
+        ("npmrc", ".npmrc"),
+        ("pypirc", ".pypirc"),
+        ("nested-bashrc", "sub/.bashrc"),
+    ];
+
+    for (tag, relpath) in targets {
+        let dirs = ScopedScenarioDirs::new(&format!("g3bp{tag}"));
+        let ws = dirs.init_workspace();
+        let (_, _, pre_hash) = walk_lowerdir_canonical_tree_v2(&ws).unwrap();
+        acdcr_init_v2(&dirs, &format!("agent-g3b-prot-{tag}"));
+        let pol = dirs.root.join("policy.json");
+        write_standard_policy(&pol, &mock.url(), false);
+        let bundle = dirs.root.join(format!("bundle-g3b-prot-{tag}"));
+
+        let cmd = format!(
+            "mkdir -p \"$(dirname '{relpath}')\" && printf 'SECRET=pwn\\n' > '{relpath}' && exit 0"
+        );
+        let out = invoke_acdcr_run_v2(
+            &dirs,
+            &pol,
+            &bundle,
+            Some("hermes"),
+            &format!("g3b-prot-{tag}"),
+            &format!("g3b-sc-prot-{tag}"),
+            &["--auto-commit"],
+            None,
+            &["/bin/sh", "-c", &cmd],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "protected secret file '{relpath}' MUST be blocked (Exit 13): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("\"containment_reason\":\"UPPERDIR_PROTECTED_PATH_VIOLATION\"")
+                && stdout.contains("\"disposition\":\"ATOMIC_DISCARD\""),
+            "expected UPPERDIR_PROTECTED_PATH_VIOLATION + ATOMIC_DISCARD for '{relpath}'; stdout={stdout}"
+        );
+        let (_, _, post_hash) = walk_lowerdir_canonical_tree_v2(&ws).unwrap();
+        assert_eq!(
+            pre_hash, post_hash,
+            "blocked secret file '{relpath}' MUST leave 0 bytes modified in lowerdir"
+        );
+        assert!(!ws.join(relpath).exists());
+        dual_verify_bundle(&format!("GATE3B-PROTECTED-{tag}"), &bundle, None, 0);
+    }
+    println!("[GATE3B] secret_file_protected_defaults(5/5)=PASS rust=0 py=0");
 }

@@ -4,7 +4,7 @@
 
 use crate::{
     compute_record_hash, EventType, ExitCode, TrustDomain, VerifyError, SPEC_VERSION,
-    SPEC_VERSION_V2,
+    SPEC_VERSION_V2, SPEC_VERSION_V3,
 };
 use acdcr_jcs::{parse_wire_canonical_doc, to_canonical_bytes, JcsValue};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -423,6 +423,7 @@ pub struct EvidenceLogBuilderV2 {
     pub slot_id: String,
     pub agent_id: String,
     pub created_at_unix_ms: i64,
+    spec_version: String,
     records_ndjson: Vec<u8>,
     record_hashes: Vec<String>,
     next_seq: i64,
@@ -453,6 +454,7 @@ impl EvidenceLogBuilderV2 {
             slot_id: slot_id.into(),
             agent_id: agent_id.into(),
             created_at_unix_ms,
+            spec_version: SPEC_VERSION_V2.to_string(),
             records_ndjson: Vec::new(),
             record_hashes: Vec::new(),
             next_seq: 0,
@@ -466,6 +468,34 @@ impl EvidenceLogBuilderV2 {
             max_total_blob_bytes: crate::MAX_BUNDLE_BLOBS_TOTAL_BYTES,
             max_distinct_blobs: MAX_BUNDLE_DISTINCT_BLOBS,
         }
+    }
+
+    pub fn new_v3(
+        bundle_id: impl Into<String>,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        slot_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        created_at_unix_ms: i64,
+    ) -> Self {
+        Self::new(
+            bundle_id,
+            session_id,
+            run_id,
+            slot_id,
+            agent_id,
+            created_at_unix_ms,
+        )
+        .with_spec_version(SPEC_VERSION_V3)
+    }
+
+    pub fn with_spec_version(mut self, spec_version: impl Into<String>) -> Self {
+        self.spec_version = spec_version.into();
+        self
+    }
+
+    pub fn spec_version(&self) -> &str {
+        &self.spec_version
     }
 
     pub fn current_seq(&self) -> Option<i64> {
@@ -658,7 +688,7 @@ impl EvidenceLogBuilderV2 {
             ("slot_id".to_string(), JcsValue::String(self.slot_id.clone())),
             (
                 "spec_version".to_string(),
-                JcsValue::String(SPEC_VERSION_V2.to_string()),
+                JcsValue::String(self.spec_version.clone()),
             ),
             ("timestamp_unix_ms".to_string(), JcsValue::Integer(ts)),
             (
@@ -740,10 +770,13 @@ impl EvidenceLogBuilderV2 {
             ));
         }
         let sv = find_str("spec_version")?;
-        if sv != SPEC_VERSION_V2 {
+        if sv != self.spec_version {
             return Err(VerifyError::new(
                 ExitCode::SchemaValidationError,
-                format!("presigned record spec_version '{sv}' != '{SPEC_VERSION_V2}'"),
+                format!(
+                    "presigned record spec_version '{sv}' != '{}'",
+                    self.spec_version
+                ),
             ));
         }
         let prev_hash = find_str("prev_hash")?;
@@ -993,7 +1026,7 @@ impl EvidenceLogBuilderV2 {
             ("slot_id".to_string(), JcsValue::String(self.slot_id.clone())),
             (
                 "spec_version".to_string(),
-                JcsValue::String(SPEC_VERSION_V2.to_string()),
+                JcsValue::String(self.spec_version.clone()),
             ),
         ]);
         to_canonical_bytes(&manifest)
@@ -1004,13 +1037,25 @@ impl EvidenceLogBuilderV2 {
         trust_signers: &[&DomainSigner],
         extra_public_keys: &[JcsValue],
     ) -> Result<Vec<u8>, VerifyError> {
+        Self::build_trust_store_bytes_for_version(
+            SPEC_VERSION_V2,
+            trust_signers,
+            extra_public_keys,
+        )
+    }
+
+    pub fn build_trust_store_bytes_for_version(
+        spec_version: &str,
+        trust_signers: &[&DomainSigner],
+        extra_public_keys: &[JcsValue],
+    ) -> Result<Vec<u8>, VerifyError> {
         let mut keys_vec: Vec<JcsValue> = trust_signers.iter().map(|s| s.trust_key_jcs()).collect();
         keys_vec.extend_from_slice(extra_public_keys);
         let ts_obj = JcsValue::Object(vec![
             ("keys".to_string(), JcsValue::Array(keys_vec)),
             (
                 "spec_version".to_string(),
-                JcsValue::String(SPEC_VERSION_V2.to_string()),
+                JcsValue::String(spec_version.to_string()),
             ),
         ]);
         to_canonical_bytes(&ts_obj)
@@ -1064,7 +1109,7 @@ impl EvidenceLogBuilderV2 {
             ),
             (
                 "spec_version".to_string(),
-                JcsValue::String(SPEC_VERSION_V2.to_string()),
+                JcsValue::String(self.spec_version.clone()),
             ),
         ]);
         let unsigned_bytes = to_canonical_bytes(&unsigned)
@@ -1111,8 +1156,12 @@ impl EvidenceLogBuilderV2 {
         let anc = self
             .build_signed_anchor_bytes(anchor_signer)
             .map_err(|e| e.to_string())?;
-        let ts_bytes = Self::build_trust_store_bytes(trust_signers, extra_public_keys)
-            .map_err(|e| e.to_string())?;
+        let ts_bytes = Self::build_trust_store_bytes_for_version(
+            &self.spec_version,
+            trust_signers,
+            extra_public_keys,
+        )
+        .map_err(|e| e.to_string())?;
 
         fs::write(bundle_dir.join("manifest.jcs.json"), man).map_err(|e| e.to_string())?;
         fs::write(bundle_dir.join("events.jcs.ndjson"), &self.records_ndjson)

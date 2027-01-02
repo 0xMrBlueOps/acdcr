@@ -11,19 +11,23 @@
 
 pub mod v2_overlay;
 pub use v2_overlay::{
-    check_protected_subtree_wipe, check_protected_workspace_path, compute_expected_post_tree_v2,
-    detect_linux_kernel_version, inspect_upperdir_for_commit,
+    check_protected_subtree_wipe, check_protected_workspace_path,
+    compute_canonical_staged_changeset_v3, compute_expected_post_tree_v2,
+    detect_linux_kernel_version, format_rfc3339_utc_ms, inspect_upperdir_for_commit,
     inspect_upperdir_for_commit_with_lowerdir, match_workspace_pattern,
     promote_validated_upperdir_to_lowerdir, promote_validated_upperdir_to_lowerdir_with_fault,
     promote_validated_upperdir_to_pinned_lowerdir_with_fault,
-    statfs_magic, sys_openat2, validate_scratch_root_filesystem, walk_lowerdir_canonical_tree_v2,
-    walk_lowerdir_pinned_fd_canonical_tree_v2, ActiveOverlaySlot, InSlotShellExecConfig,
-    InSlotShellExecReceipt, OpenHow, OverlayDispositionReceipt, OverlaySlotConfig,
-    PinnedWorkspaceRoot, PreCommitStageReceipt, PromoteFaultInjection, QuiescenceReceipt,
-    UpperdirInspectionReport, UpperdirViolation, V2SelfTestAttestation, V2SelfTestFaultInjection,
-    WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES, DEFAULT_SLOT_PIDS_MAX,
-    EXT4_SUPER_MAGIC, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
-    RESOLVE_NO_XDEV, SO_PEERPIDFD, STRICT_RESOLVE_FLAGS, SYS_OPENAT2, TMPFS_MAGIC, V9FS_MAGIC,
+    render_pinned_staged_diff_for_terminal, sanitize_terminal_text, statfs_magic, sys_openat2,
+    validate_scratch_root_filesystem, walk_lowerdir_canonical_tree_v2,
+    walk_lowerdir_pinned_fd_canonical_tree_v2, ActiveOverlaySlot, CanonicalStagedChangesetResult,
+    InSlotShellExecConfig, InSlotShellExecReceipt, OpenHow, OverlayDispositionReceipt,
+    OverlaySlotConfig, PinnedWorkspaceRoot, PreCommitStageReceipt, PromoteFaultInjection,
+    QuiescenceReceipt, StagedChangeKind, StagedChangesetEntry, UpperdirInspectionReport,
+    UpperdirViolation, V2SelfTestAttestation, V2SelfTestFaultInjection, V3PreCommitReviewRecord,
+    WorkspaceCommitPolicy, DEFAULT_SLOT_MEMORY_MAX_BYTES, DEFAULT_SLOT_PIDS_MAX, EXT4_SUPER_MAGIC,
+    MAX_DIFF_READ_FILE_BYTES, MAX_RENDERED_DIFF_BYTES, MAX_RENDERED_FILE_LINES, RESOLVE_BENEATH,
+    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, SO_PEERPIDFD,
+    STRICT_RESOLVE_FLAGS, SYS_OPENAT2, TMPFS_MAGIC, V9FS_MAGIC,
 };
 
 use acdcr_custody::{CustodyKeyRegistry, CustodyLayout};
